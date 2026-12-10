@@ -252,7 +252,8 @@ impl SpliceEnv {
                 }
                 let d = &self.snap.insts[i as usize];
                 let effect = matches!(d.op, OpDef::Store(..) | OpDef::AtomicRmw(..) | OpDef::CmpXchg(..))
-                    || matches!(d.op, OpDef::Call(f, _) if Some(d.ty) == void && self.snap.funcs[f as usize].attr != Some(1));
+                    || matches!(d.op, OpDef::Call(f, _) if Some(d.ty) == void && self.snap.funcs[f as usize].attr != Some(1))
+                    || matches!(d.op, OpDef::Call(f, _) if self.snap.funcs[f as usize].name.starts_with("dx.op.atomic"));
                 if effect {
                     out.push(i);
                 }
@@ -263,6 +264,24 @@ impl SpliceEnv {
 }
 
 impl Env for SpliceEnv {
+    fn type_ok(&self, s: Scalar) -> bool {
+        let want = match s {
+            Scalar::F16 => TyDef::Half,
+            Scalar::I16 => TyDef::Int(16),
+            Scalar::I64 => TyDef::Int(64),
+            Scalar::F64 => TyDef::Double,
+            _ => return true,
+        };
+        let Some(t) = self.snap.types.iter().position(|x| *x == want) else { return false };
+        self.snap.insts.iter().any(|i| i.ty as usize == t)
+    }
+
+    fn reset(&mut self) {
+        self.copied.clear();
+        self.copied_insts = 0;
+        self.spliced = 0;
+    }
+
     /// The lowering's prologue memory writes, copied first and in the reference's order,
     /// whether or not anything the body emits reads their results.
     fn prologue(&mut self, e: &mut Emitter<'_, '_>) -> Result<()> {
@@ -313,7 +332,9 @@ impl SpliceEnv {
             }
             // A message or fence the reference lowered to nothing (`s_sendmsg` of a done or
             // dealloc message, a cache invalidate): nothing here either.
-            if calls.is_empty() && matches!(inst.op, Op::Message { .. } | Op::Fence(_)) {
+            // Likewise a barrier the reference dropped (a group of one wave) and an export
+            // of an output the reference cut: the reference has no code there.
+            if calls.is_empty() && matches!(inst.op, Op::Message { .. } | Op::Fence(_) | Op::Barrier | Op::Export { .. }) {
                 return Ok(Vec::new());
             }
             if calls.is_empty() {
