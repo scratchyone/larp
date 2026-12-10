@@ -101,6 +101,11 @@ pub enum Tiny {
     AfterRounding,
     /// The exact result is below the smallest normal.
     BeforeRounding,
+    /// The result rounded in the format (denormal precision) is a denormal. Measured
+    /// for f32 fma with a nonzero addend (AnyPS5 `F32FmaDenormalMode1`, RDNA2):
+    /// −(2^-126 − 2^-150 + 2^-173) is kept as −2^-126, which
+    /// [`Tiny::AfterRounding`] would flush.
+    InFormat,
 }
 
 /// The policies above, in one place. [`Policy::RDNA2`] is the model's claim about
@@ -109,12 +114,15 @@ pub enum Tiny {
 pub struct Policy {
     pub nan: NanRule,
     pub tiny: Tiny,
+    /// Tininess of [`fma`]'s fused result (a zero addend takes [`mul`]'s, `tiny`).
+    pub fma_tiny: Tiny,
 }
 
 impl Policy {
-    pub const RDNA2: Policy = Policy { nan: NanRule::FirstQuieted, tiny: Tiny::AfterRounding };
+    pub const RDNA2: Policy = Policy { nan: NanRule::FirstQuieted, tiny: Tiny::AfterRounding, fma_tiny: Tiny::InFormat };
     /// Plain IEEE 754 with default-NaN results: what the soft-float tests compare to.
-    pub const IEEE_DEFAULT_NAN: Policy = Policy { nan: NanRule::Default, tiny: Tiny::AfterRounding };
+    pub const IEEE_DEFAULT_NAN: Policy =
+        Policy { nan: NanRule::Default, tiny: Tiny::AfterRounding, fma_tiny: Tiny::AfterRounding };
 }
 
 /// The float controls an operation reads, as 1- and 2-bit vectors (so they may be
@@ -346,6 +354,7 @@ pub fn round_pack<B: Bv>(f: Fmt, sign: &B, exp: &B, sig: &B, c: &Ctl<B>) -> B {
             e2.slt(&emin).band(&sig.any())
         }
         Tiny::BeforeRounding => below.band(&sig.any()),
+        Tiny::InFormat => is_denorm(f, &out),
     };
     B::ite(&tiny.band(&c.den_out.not()), &zero_of(f, sign), &out)
 }
@@ -393,10 +402,9 @@ pub fn add<B: Bv>(f: Fmt, a: &B, b: &B, c: &Ctl<B>) -> B {
 }
 
 pub fn sub<B: Bv>(f: Fmt, a: &B, b: &B, c: &Ctl<B>) -> B {
-    // Negating a NaN would change the payload's sign; the NaN rule reads the
-    // operand as given, so negate only non-NaNs.
-    let nb = B::ite(&is_nan(f, b), b, &neg(f, b));
-    add(f, a, &nb, c)
+    // The subtrahend is negated before the NaN rule reads it: a NaN `b` comes out
+    // with its sign flipped (measured, AnyPS5 `F32ArithmeticNan`/`F16ArithmeticNan`).
+    add(f, a, &neg(f, b), c)
 }
 
 /// a × b.
@@ -458,15 +466,19 @@ pub fn fma<B: Bv>(f: Fmt, a: &B, b: &B, cc: &B, c: &Ctl<B>) -> B {
     let neg_diff = diff.msb().band(&same.not());
     let sum = B::ite(&same, &hm.add(&lm), &B::ite(&neg_diff, &lm.sub(&hm), &diff));
     let rs = B::ite(&neg_diff, &ls, &hs);
-    let r = round_pack(f, &rs, &he.addi(1), &sum, c);
+    let fc = Ctl { policy: Policy { tiny: c.policy.fma_tiny, ..c.policy }, ..c.clone() };
+    let r = round_pack(f, &rs, &he.addi(1), &sum, &fc);
     let r = B::ite(&sum.is_zero(), &zero_of(f, &cancel_sign(c)), &r);
     // product zero: result is z (+ signed zero rules)
     let zero_sum_sign = B::ite(&ps.eq(&zs), &ps, &cancel_sign(c));
     let r = B::ite(&pzero.band(&zz), &zero_of(f, &zero_sum_sign), &B::ite(&pzero, &z, &r));
     let r = B::ite(&zz.band(&pzero.not()), &mul(f, &a, &b, &Ctl { den_in: B::t(), ..c.clone() }), &r);
     let r = B::ite(&pinf, &inf_of(f, &ps), &B::ite(&iz, &z, &r));
-    let r = B::ite(&invalid, &B::lit(f.w(), f.default_nan()), &r);
-    B::ite(&any_nan, &nan, &flush_out(f, &r, &c.den_out))
+    // An invalid product (0 × ∞) gives the default NaN even when the addend is a NaN
+    // (measured on RDNA2, AnyPS5 `F32ArithmeticNan`: ∞ × 0 + qNaN = 0xffc00000).
+    let inv_prod = ia.band(&zb).bor(&ib.band(&za));
+    let r = B::ite(&any_nan, &nan, &flush_out(f, &r, &c.den_out));
+    B::ite(&invalid.bor(&inv_prod), &B::lit(f.w(), f.default_nan()), &r)
 }
 
 /// Converts between formats (widening is exact; narrowing rounds by `c.round`).
