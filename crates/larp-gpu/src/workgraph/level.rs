@@ -570,7 +570,6 @@ impl ListArena {
             unsafe { back.Map(0, None, Some(&mut p)) }.ok()?;
             c.made = Some((counters, back, p.cast()));
         }
-        let (counters, _, _) = c.made.as_ref()?;
         if c.programs.is_empty() {
             // Zeroed from upload memory of the list's.
             drop(c);
