@@ -728,7 +728,7 @@ fn span(column: u16, text: impl Into<String>, tone: Tone) -> Span {
 fn right(text: impl Into<String>, tone: Tone) -> Span {
     let text = text.into();
     let w = larp_core::i18n::display_width(&text) as u16;
-    Span { column: COLUMNS.saturating_sub(w + 1), text, tone }
+    Span { column: COLUMNS.saturating_sub(w), text, tone }
 }
 
 fn plain(spans: Vec<Span>) -> Row {
