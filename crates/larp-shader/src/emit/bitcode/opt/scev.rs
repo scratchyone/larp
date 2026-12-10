@@ -89,6 +89,9 @@ impl Module {
             return false;
         }
         let (idom, depth, loops, order, preds) = self.natural_loops();
+        if loops.iter().all(Vec::is_empty) {
+            return false;
+        }
         let doms = |a: usize, mut b: usize| -> bool {
             if a == usize::MAX || b == usize::MAX || idom[b] == usize::MAX && b != 0 {
                 return false;

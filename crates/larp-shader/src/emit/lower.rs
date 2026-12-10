@@ -1209,6 +1209,28 @@ pub(super) fn scalar_escapes(p: &Program, st: &Structured) -> Option<Vec<(usize,
             }
         }
     }
+    // Per block: whether it joins a scalar, and the blocks defining the
+    // scalars it reads (the same for every region).
+    let joins: Vec<bool> = p
+        .blocks
+        .iter()
+        .map(|block| block.phis.iter().any(|phi| scalar(phi.reg, phi.value)))
+        .collect();
+    let read_from: Vec<Vec<usize>> = p
+        .blocks
+        .iter()
+        .map(|block| {
+            let mut from: Vec<usize> = block
+                .insts
+                .iter()
+                .flat_map(|inst| &inst.reads)
+                .filter_map(|(_, v)| def.get(v).copied())
+                .collect();
+            from.sort_unstable();
+            from.dedup();
+            from
+        })
+        .collect();
     let mut out = Vec::new();
     for (_, region) in lane_regions(st)? {
         let inside = |b: usize| region.get(b).copied().unwrap_or(false);
@@ -1216,21 +1238,17 @@ pub(super) fn scalar_escapes(p: &Program, st: &Structured) -> Option<Vec<(usize,
             if inside(b) {
                 continue;
             }
-            for phi in &block.phis {
+            if joins[b] {
                 // (a join outside the region takes what the region's edges bring)
                 for &q in &block.preds {
-                    if inside(q) && scalar(phi.reg, phi.value) {
+                    if inside(q) {
                         out.push((p.blocks[q].offset, p.blocks[b].offset));
                     }
                 }
             }
-            for inst in &block.insts {
-                for &(_, v) in &inst.reads {
-                    if let Some(&d) = def.get(&v)
-                        && inside(d)
-                    {
-                        out.push((p.blocks[d].offset, p.blocks[b].offset));
-                    }
+            for &d in &read_from[b] {
+                if inside(d) {
+                    out.push((p.blocks[d].offset, p.blocks[b].offset));
                 }
             }
         }
