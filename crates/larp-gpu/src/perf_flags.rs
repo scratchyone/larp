@@ -38,7 +38,8 @@ pub(crate) fn opt_copy_batch() -> bool {
 /// The copy queue's batch of a submission (fed heap, taken buffers and
 /// buffer objects, pieces) planned, recorded and sent by the copy sender
 /// thread (`crate::host`'s `copy_async`), not the submitting thread.
-/// Opt-in (`LARP_OPT_ASYNC_COPY=1`) until it has passed an in-world session.
+/// On by default (Rachel, 2026-12-10, after the visual smoke A/B);
+/// `LARP_OPT_ASYNC_COPY=0` sends the batch from the submitting thread.
 #[inline]
 pub(crate) fn opt_async_copy() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -51,10 +52,9 @@ pub(crate) fn opt_async_copy() -> bool {
 }
 
 /// `LARP_OPT_ASYNC_COPY`'s value read with the shared switch words
-/// (`larp_core::switch`): `1`/`on`/`true`/`yes` on, unset or
-/// `0`/`off`/`false`/`no` off.
+/// (`larp_core::switch`): unset or empty on, `0`/`off`/`false`/`no` off.
 fn async_copy_said(value: Option<&std::ffi::OsStr>) -> bool {
-    larp_core::switch::value_on("LARP_OPT_ASYNC_COPY", value)
+    larp_core::switch::value_flag("LARP_OPT_ASYNC_COPY", value, true)
 }
 
 #[inline]
@@ -277,17 +277,17 @@ mod tests {
     use super::{flag_on, flag_on_default_off};
     use std::ffi::OsStr;
 
-    /// `LARP_OPT_ASYNC_COPY` reads the shared switch words: `off`/`false`/`no` are off,
-    /// `true`/`yes`/`on`/`1` on, unset off (HOME-3118).
+    /// `LARP_OPT_ASYNC_COPY` is on by default and reads the shared switch
+    /// words: `off`/`false`/`no`/`0` off, `true`/`yes`/`on`/`1` on.
     #[test]
     fn async_copy_reads_the_shared_switch_words() {
-        for off in ["0", "off", "OFF", "false", "no", " 0 ", ""] {
+        for off in ["0", "off", "OFF", "false", "no", " 0 "] {
             assert!(!super::async_copy_said(Some(OsStr::new(off))), "{off:?} should read off");
         }
-        for on in ["1", "on", "true", "TRUE", "yes", " 1 "] {
+        for on in ["1", "on", "true", "TRUE", "yes", " 1 ", ""] {
             assert!(super::async_copy_said(Some(OsStr::new(on))), "{on:?} should read on");
         }
-        assert!(!super::async_copy_said(None), "unset is off");
+        assert!(super::async_copy_said(None), "unset is on (the default)");
     }
 
     #[test]
