@@ -178,6 +178,8 @@ pub(crate) const PASSES: &[PassInfo] = &[
     ),
     // DXC's LLVM optimizer over the written DXIL, in process.
     opt_in("dxc-o3", opt::DXC_O3, Stage::Output, "LARP_OPT_DXC_O3"),
+    // Title-memory page lookups shared by accesses from one base.
+    opt_in("mem-groups", opt::MEM_GROUPS, Stage::Lowering, "LARP_OPT_MEM_GROUPS"),
 ];
 
 const fn same(a: &str, b: &str) -> bool {

@@ -290,6 +290,11 @@ pub const CS_COARSEN: u64 = 1 << 35;
 /// (`LARP_OPT_DXC_O3=1`, [`crate::emit::shader_opt`]): not a pass of
 /// [`MODULE`]; it runs over the DXIL the clean-up wrote.
 pub const DXC_O3: u64 = 1 << 36;
+/// Not a pass over the module: title-memory accesses that read the same base at offsets
+/// within 64 KiB look their pages up once, where the base is known (`lower::memory`), and
+/// a handle from a base every lane shares is uniform. Opt-in, not in [`ALL`]:
+/// `LARP_OPT_MEM_GROUPS=1`.
+pub const MEM_GROUPS: u64 = 1 << 37;
 /// The passes over the module.
 pub const MODULE: u64 = DEAD
     | FOLD
@@ -323,7 +328,7 @@ pub const MODULE: u64 = DEAD
 pub const ALL: u64 = MODULE | FIRST | F16_HW_NEAREST | NATIVE_BFE | NATIVE_16BIT | LANE_REACH;
 /// The opt-in passes: off by default, each on with its `LARP_OPT_*` switch
 /// (`compiler::registry`), `LARP_SHADER_PASSES` or `LARP_SHADER_OPT`.
-pub const OPT_IN: u64 = ROOT_CBV | GUARD_REGIONS | CS_COARSEN | DXC_O3;
+pub const OPT_IN: u64 = ROOT_CBV | GUARD_REGIONS | CS_COARSEN | DXC_O3 | MEM_GROUPS;
 /// The opt-in passes over the module ([`Module::optimise`] runs them with [`MODULE`]).
 pub const OPT_IN_MODULE: u64 = GUARD_REGIONS;
 /// Every pass `LARP_SHADER_OPT` can name.
@@ -12372,7 +12377,7 @@ mod tests {
             MINCUT_RETYPE, GUARDED_FUSE, MS_PS_HOT, CS_HOT, MESH_PSO_OPT, MS_PS_REMAT, MS_PS_UNIFORM,
             WIDEN_LOADS, MESH_COUNTS, PAGES, BARRIER_FENCES, FINITE_SRC, SCEV, LANE_REACH, LIVE_RANGE,
         ];
-        let opt_in = [ROOT_CBV, GUARD_REGIONS, CS_COARSEN, DXC_O3];
+        let opt_in = [ROOT_CBV, GUARD_REGIONS, CS_COARSEN, DXC_O3, MEM_GROUPS];
         let mut seen = 0u64;
         for bit in passes.into_iter().chain(opt_in) {
             assert_eq!(bit.count_ones(), 1, "{bit:#x} is not one bit");
