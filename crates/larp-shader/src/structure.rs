@@ -660,7 +660,7 @@ impl Bools {
     fn narrowed(&mut self, b: Bool, known: Bool, memo: &mut Map<(Bool, Bool), Bool>) -> Bool {
         let g = self.given(b, known);
         let w = self.within(b, known, memo);
-        if self.size(w) <= self.size(g) { w } else { g }
+        if w == g || self.size(w) <= self.size(g) { w } else { g }
     }
 
     /// The nodes of `b` but the constants.

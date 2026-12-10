@@ -117,17 +117,21 @@ impl Module {
         let mut folds: Vec<(u32, bool)> = Vec::new();
         // (a join, the join it is a constant from, and that constant)
         let mut shifts: Vec<(u32, u32, u32)> = Vec::new();
-        // Who reads each value, in the blocks reached.
-        let mut users: Vec<Vec<u32>> = vec![Vec::new(); self.insts.len()];
-        for &b in &order {
-            for &id in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
-                for_each_operand(&self.insts[id as usize].op, |v| {
-                    if let V::Inst(u) = v {
-                        users[u as usize].push(id);
-                    }
-                });
+        // Who reads each value, in the blocks reached (made when first asked for).
+        let mut users: Option<Vec<Vec<u32>>> = None;
+        let readers = |m: &Module| {
+            let mut users: Vec<Vec<u32>> = vec![Vec::new(); m.insts.len()];
+            for &b in &order {
+                for &id in m.blocks[b].phis.iter().chain(&m.blocks[b].body) {
+                    for_each_operand(&m.insts[id as usize].op, |v| {
+                        if let V::Inst(u) = v {
+                            users[u as usize].push(id);
+                        }
+                    });
+                }
             }
-        }
+            users
+        };
         for &hdr in &order {
             let body = &loops[hdr];
             if body.is_empty() {
@@ -172,7 +176,11 @@ impl Module {
                 let Some(si) = start(&ivs[i]) else {
                     continue;
                 };
-                if involved[i] || !users[ivs[i].join as usize].iter().all(|&u| self.adds_constant(u, ivs[i].join)) {
+                if involved[i]
+                    || !users.get_or_insert_with(|| readers(self))[ivs[i].join as usize]
+                        .iter()
+                        .all(|&u| self.adds_constant(u, ivs[i].join))
+                {
                     continue;
                 }
                 let Some(j) = (0..ivs.len()).find(|&j| {
@@ -257,6 +265,7 @@ impl Module {
         if folds.is_empty() && shifts.is_empty() && repl.iter().all(Option::is_none) {
             return false;
         }
+        let users = if shifts.is_empty() { Vec::new() } else { users.unwrap_or_else(|| readers(self)) };
         for &(id, v) in &folds {
             repl[id as usize] = Some(self.bool(v));
         }

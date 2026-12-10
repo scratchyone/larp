@@ -3332,7 +3332,7 @@ impl Module {
         let mut moved: Vec<Vec<u32>> = vec![Vec::new(); n];
         // Per value: the instructions that make it, one per group of blocks
         // a block above them all could serve.
-        let mut made: std::collections::HashMap<Moved, Vec<u32>> = std::collections::HashMap::new();
+        let mut made: FxHashMap<Moved, Vec<u32>> = FxHashMap::default();
         let mut changed = false;
         for &b in &tree.order {
             for k in 0..self.blocks[b].body.len() {

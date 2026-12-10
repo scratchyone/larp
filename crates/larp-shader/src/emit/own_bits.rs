@@ -40,6 +40,8 @@
 
 use std::collections::{HashMap, HashSet};
 
+use super::bitcode::FxHashMap;
+
 use super::wave::{self, Op, Shape};
 use crate::gfx10::{Fields, NULL, Operand};
 use crate::ir::{EXEC, Exit, Inst, Program, Reg, Value};
@@ -308,7 +310,7 @@ impl Ctx<'_> {
     }
 
     /// Whether `b` holds only in lanes where `a` does.
-    fn implied(&self, b: Bool, a: Atom, memo: &mut HashMap<Bool, bool>) -> bool {
+    fn implied(&self, b: Bool, a: Atom, memo: &mut FxHashMap<Bool, bool>) -> bool {
         if b == Bool::FALSE {
             return true;
         }
@@ -620,7 +622,7 @@ impl Ctx<'_> {
         if tests.is_empty() {
             return Err((head, TEST));
         }
-        let mut memo: Vec<HashMap<Bool, bool>> = vec![HashMap::new(); tests.len()];
+        let mut memo: Vec<FxHashMap<Bool, bool>> = vec![FxHashMap::default(); tests.len()];
         // what a lane only reaches with its own bit set, in the round of that test
         let mut body_block = vec![false; n];
         for b in (0..n).filter(|&b| lp[b]) {
@@ -628,7 +630,7 @@ impl Ctx<'_> {
                 b != tb && self.dominates(tb, b) && self.implied(st.reach[b], a, &mut memo[j])
             });
         }
-        let body_inst = |b: usize, i: usize, memo: &mut Vec<HashMap<Bool, bool>>| {
+        let body_inst = |b: usize, i: usize, memo: &mut Vec<FxHashMap<Bool, bool>>| {
             body_block[b]
                 || lp[b]
                     && st.guards[b][i].is_some_and(|g| {
@@ -706,7 +708,7 @@ impl Ctx<'_> {
                 }
             }
         }
-        let mut seen: HashMap<Bool, bool> = HashMap::new();
+        let mut seen: FxHashMap<Bool, bool> = FxHashMap::default();
         let mut tainted = |b: Bool| -> bool {
             *seen
                 .entry(b)
