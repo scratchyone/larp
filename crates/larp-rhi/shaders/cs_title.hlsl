@@ -1,4 +1,5 @@
-// Vulkan only: the title layout (V1-abi v2), as a translated program binds it.
+// Vulkan only: the title layout (V1-abi v3), as a translated program binds it:
+// every image type aliases set 0 binding 0 (sampled) or 1 (storage).
 // Results go out by pointer, as title memory does.
 struct P {
     uint2 out_addr;
@@ -10,9 +11,9 @@ struct P {
 };
 [[vk::push_constant]] P p;
 [[vk::binding(0, 0)]] Texture2D<float4> t2d[];
-[[vk::binding(16, 0)]] Texture2D<uint4> t2du[];
-[[vk::binding(3, 0)]] RWTexture2D<float4> s2d[];
-[[vk::binding(10, 0)]] SamplerState smp[];
+[[vk::binding(0, 0)]] Texture2D<uint4> t2du[];
+[[vk::binding(1, 0)]] RWTexture2D<float4> s2d[];
+[[vk::binding(2, 0)]] SamplerState smp[];
 [[vk::binding(0, 1)]] SamplerState stat[1];
 [numthreads(8, 8, 1)]
 void main(uint2 id : SV_DispatchThreadID) {
