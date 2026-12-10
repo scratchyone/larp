@@ -12309,6 +12309,7 @@ mod command_bench {
             quad_stage: false,
             card_name: std::sync::OnceLock::new(),
             group_base: None,
+            pointwise: std::sync::OnceLock::new(),
         })
     }
 
