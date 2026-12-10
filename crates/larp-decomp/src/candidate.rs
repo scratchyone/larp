@@ -55,6 +55,11 @@ pub enum CandidateError {
     Translate(ShaderError),
     /// The emitter refused (the shader falls back whole).
     Emit(EmitError),
+    /// The program writes a value other pipelines must reproduce bit for bit (a vertex or
+    /// mesh program's position, a pixel program's depth): until the invariant slice is
+    /// proven identical in DXIL to the reference's, such programs keep the reference
+    /// (Rachel's cross-pipeline invariance rule; z-fighting otherwise).
+    Invariant(&'static str),
     /// The hook never ran (the translation took a path without the bridge, e.g. a
     /// shader with no clean-up passes).
     NoBridge,
@@ -146,6 +151,9 @@ pub fn candidate_spliced(container: &[u8], func: Function, opt: Opt) -> Result<C
 
 fn finish(container: &[u8], hook: EmitHook, out: Rc<RefCell<Option<HookOut>>>) -> Result<Candidate, CandidateError> {
     let fin = hook.final_insts.clone();
+    if let Some(why) = invariant_outputs(container) {
+        return Err(CandidateError::Invariant(why));
+    }
     let (r, _) = with_hook(Box::new(hook), || larp_shader::emit::translate(container));
     let shader = r.map_err(CandidateError::Translate)?;
     let got = out.borrow_mut().take();
@@ -248,4 +256,19 @@ pub fn histogram(br: &Bridge<'_>) -> String {
         }
     }
     h.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(" ")
+}
+
+/// Whether `container`'s program writes cross-pipeline invariant values (see
+/// [`CandidateError::Invariant`]).
+pub fn invariant_outputs(container: &[u8]) -> Option<&'static str> {
+    let (native, _) = larp_shader::emit::decomp_input(container).ok()?;
+    match native.stage {
+        larp_shader::native::HwStage::Vs | larp_shader::native::HwStage::Ms => Some("a position export"),
+        larp_shader::native::HwStage::Ps => {
+            let c = Container::parse(container).ok()?;
+            let osg = c.parts.iter().find(|p| &p.fourcc.0 == b"OSG1")?;
+            osg.data.windows(8).any(|w| w == b"SV_Depth").then_some("a depth export")
+        }
+        _ => None,
+    }
 }
