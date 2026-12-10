@@ -713,11 +713,8 @@ impl Module {
                 let mut walk = vec![b];
                 while let Some(y) = walk.pop() {
                     for &p in &preds[y] {
-                        if p == b {
-                            debug_split(|| format!("join {i} in a loop (block {b})"));
-                            return None;
-                        }
-                        if region.insert(p) && p != top {
+                        // (a loop through `b`: its branches are in the region)
+                        if p != b && region.insert(p) && p != top {
                             walk.push(p);
                         }
                     }
@@ -1000,11 +997,14 @@ impl Module {
     fn lane_free_op(&self, i: u32) -> bool {
         match &self.insts[i as usize].op {
             Op::Bin(..) | Op::Cmp(..) | Op::Cast(..) | Op::Select(..) | Op::Extract(..) => true,
+            // a function of its arguments alone, but the thread's ids
             Op::Call(f, _) => {
-                let name = self.funcs[*f as usize].name.as_str();
-                let s = name.strip_prefix("dx.op.").unwrap_or(name);
-                self.funcs[*f as usize].attr == Some(Attr::ReadNone)
-                    && ["unary.", "unaryBits.", "binary.", "tertiary.", "quaternary."].iter().any(|p| s.starts_with(p))
+                effect(&self.funcs[*f as usize]) == Effect::Pure
+                    && !matches!(
+                        role(&self.funcs[*f as usize].name),
+                        Role::Flat | Role::ThreadInGroup | Role::Group | Role::Thread
+                    )
+                    && !self.funcs[*f as usize].name.contains("waveGetLane")
             }
             _ => false,
         }
