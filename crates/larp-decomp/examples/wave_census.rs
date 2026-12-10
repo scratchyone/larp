@@ -72,7 +72,7 @@ fn row(i: usize, c: &[u8], dir: Option<&str>) -> String {
         kinds.join("+"),
         seen.join("+"),
         prof.firstlane_from.join("+"),
-        prof.lds_private,
+        if lds > 0 { larp_decomp::wave::lds::why(&p, threads).err().unwrap_or_else(|| "private".into()) } else { String::new() },
     )
 }
 

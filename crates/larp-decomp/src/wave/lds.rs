@@ -81,6 +81,12 @@ fn shape(name: &str, offset0: u8, offset1: u8) -> Option<Vec<(i64, i64)>> {
 
 /// Whether every LDS access of `p` is private to its thread, in a group of `threads`.
 pub fn private(p: &Program, threads: [u32; 3]) -> bool {
+    why(p, threads).is_ok()
+}
+
+/// [`private`], with what stopped it: the opcode that made an address that is not affine, or
+/// the kind of mismatch.
+pub fn why(p: &Program, threads: [u32; 3]) -> Result<(), String> {
     // thread id components: v0, v1, v2 of a compute program's inputs (as many as the group uses)
     let mut aff: HashMap<Value, Aff> = HashMap::new();
     for &(r, v) in &p.inputs {
@@ -150,17 +156,29 @@ pub fn private(p: &Program, threads: [u32; 3]) -> bool {
                     }
                 }
                 Fields::Ds { addr, offset0, offset1, gds: false, .. } if !n.starts_with("ds_swizzle") && !n.contains("permute") && !n.starts_with("ds_nop") => {
-                    let Some(a) = addr.as_ref().and_then(|o| get(o, &aff)) else { return false };
-                    let Some(sh) = shape(n, *offset0, *offset1) else { return false };
+                    let Some(a) = addr.as_ref().and_then(|o| get(o, &aff)) else {
+                        let v = match addr {
+                            Some(Operand::Vector { reg, .. }) => inst.read(Reg::V(*reg)),
+                            _ => None,
+                        };
+                        let def = v.and_then(|v| {
+                            p.blocks.iter().flat_map(|b| &b.insts).find(|i| i.writes.iter().any(|&(_, w)| w == v)).map(|i| i.name())
+                        });
+                        return Err(format!("addr:{}", def.unwrap_or("phi/input")));
+                    };
+                    let Some(sh) = shape(n, *offset0, *offset1) else { return Err(format!("shape:{n}")) };
                     accesses.push((a, sh));
                 }
                 _ => {}
             }
         }
     }
-    let Some(&(first, _)) = accesses.first() else { return true };
-    if accesses.iter().any(|(a, _)| a.coef != first.coef || a.base != first.base) {
-        return false;
+    let Some(&(first, _)) = accesses.first() else { return Ok(()) };
+    if accesses.iter().any(|(a, _)| a.coef != first.coef) {
+        return Err("coef".into());
+    }
+    if accesses.iter().any(|(a, _)| a.base != first.base) {
+        return Err("base".into());
     }
     // byte span of [k + off, k + off + size) over all accesses
     let lo = accesses.iter().flat_map(|(a, sh)| sh.iter().map(move |&(o, _)| a.k + o)).min().unwrap_or(0);
@@ -177,5 +195,5 @@ pub fn private(p: &Program, threads: [u32; 3]) -> bool {
     }
     ls.sort_unstable();
     let min_gap = ls.windows(2).map(|w| w[1] - w[0]).min().unwrap_or(i64::MAX);
-    min_gap >= span && min_gap > 0
+    if min_gap >= span && min_gap > 0 { Ok(()) } else { Err(format!("gap {min_gap} span {span}")) }
 }
