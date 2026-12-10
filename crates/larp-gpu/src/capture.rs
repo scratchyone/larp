@@ -19,6 +19,14 @@ pub(crate) fn folder() -> Option<&'static PathBuf> {
         .as_ref()
 }
 
+/// The step between the pixels a saved picture keeps, in both directions:
+/// 2 (half size) by default, 1 (every pixel, the output's full size) with
+/// `LARP_CAPTURE_FULL=1`, for before/after pictures compared at 1:1.
+fn step() -> usize {
+    static STEP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *STEP.get_or_init(|| if larp_core::switch::on("LARP_CAPTURE_FULL") { 1 } else { 2 })
+}
+
 /// The frame asked for on demand ([`listed`]), `u64::MAX` for none.
 static NOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
 
@@ -335,20 +343,21 @@ pub(crate) fn save(n: u64, width: u32, height: u32, pitch: usize, bgra: bool, ro
     save_as(&file_stem(n), width, height, pitch, bgra, rows);
 }
 
-/// Saves 8-bit RGBA or BGRA rows as `<name>.png`, at half size. The rows
+/// Saves 8-bit RGBA or BGRA rows as `<name>.png`, at half size ([`step`]). The rows
 /// are taken here; the picture is compressed and written by a thread of
 /// its own (on the submitting thread that was 18% of its time with every
 /// 8th frame saved: a run's profile).
 fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
     let Some(folder) = folder() else { return };
-    let (w, h) = ((width / 2).max(1), (height / 2).max(1));
-    // Filter byte 0 per row, then RGB of every other pixel of every other row.
+    let k = step();
+    let (w, h) = ((width / k as u32).max(1), (height / k as u32).max(1));
+    // Filter byte 0 per row, then RGB of every k-th pixel of every k-th row.
     let mut raw = Vec::with_capacity((w as usize * 3 + 1) * h as usize);
     for y in 0..h as usize {
         raw.push(0);
-        let row = &rows[(2 * y).min(height as usize - 1) * pitch..];
+        let row = &rows[(k * y).min(height as usize - 1) * pitch..];
         for x in 0..w as usize {
-            let p = &row[(2 * x).min(width as usize - 1) * 4..][..3];
+            let p = &row[(k * x).min(width as usize - 1) * 4..][..3];
             if bgra {
                 raw.extend([p[2], p[1], p[0]]);
             } else {
@@ -380,7 +389,7 @@ fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: 
 }
 
 /// Saves 10-bit RGB rows (`R10G10B10A2`) as frame `n`: a 16-bit PNG at
-/// half size, the codes as they are (shifted to 16 bits). On an HDR10 swap
+/// half size ([`step`]), the codes as they are (shifted to 16 bits). On an HDR10 swap
 /// chain (`pq`) the file is tagged PQ over BT.2020 (`cICP` 9/16/0/1), and
 /// the frame's light is measured from every pixel's PQ code and said in the
 /// log: the brightest and the 99th percentile pixel in nits, and the parts
@@ -433,12 +442,13 @@ fn save_rgb10(n: u64, width: u32, height: u32, pitch: usize, rows: &[u8], pq: bo
                 "capture: HDR10 frame measured from its PQ codes"
             );
         }
-        let (w, h) = ((width / 2).max(1), (height / 2).max(1));
+        let k = step();
+        let (w, h) = ((width / k as u32).max(1), (height / k as u32).max(1));
         let mut raw = Vec::with_capacity((w as usize * 6 + 1) * h as usize);
         for y in 0..h as usize {
             raw.push(0);
             for x in 0..w as usize {
-                for c in texel((2 * x).min(width as usize - 1), (2 * y).min(height as usize - 1)) {
+                for c in texel((k * x).min(width as usize - 1), (k * y).min(height as usize - 1)) {
                     raw.extend((c << 6 | c >> 4).to_be_bytes());
                 }
             }
