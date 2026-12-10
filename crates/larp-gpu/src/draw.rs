@@ -9238,6 +9238,19 @@ impl State {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         crate::cardzones::work(list, || Work::indirect(max));
+        if crate::cardzones::capturing(list) {
+            crate::cardzones::indirect(
+                list,
+                crate::cardzones::Indirect {
+                    kind,
+                    stride,
+                    max,
+                    records: (&args.buffer, offset),
+                    count: counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at))),
+                    group_threads: if kind == DISPATCH { group_threads(&p) } else { None },
+                },
+            );
+        }
         Prepare::Ready
     }
 }

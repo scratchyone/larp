@@ -232,6 +232,13 @@ fn synthetic() -> (Capture, Taken) {
     dispatches.add(&Work::dispatch([8, 8, 2], Some(256)));
     let mut unknown = Work::dispatch([4, 1, 1], None);
     unknown.add(&Work::indirect(64));
+    let records: Vec<u8> = [16u32, 1, 1, 0, 0, 0].iter().flat_map(|w| w.to_le_bytes()).collect();
+    let layout = crate::gpuprof::args::Layout {
+        kind: crate::gpuprof::args::ArgKind::Dispatch,
+        stride: 12,
+        at: 0,
+    };
+    unknown.add(&crate::gpuprof::args::decode(layout, &records, 64, Some(2), Some(64)));
     let base = 1_234_567_890_123_456_789u64;
     let capture = Capture {
         frame: 4242,
@@ -479,7 +486,7 @@ fn gpuprof_export_json_round_trips_with_every_field_of_the_schema() {
             for (name, n) in w.work.fields() {
                 assert_eq!(work.get(name).int(), n, "{name}");
             }
-            assert_eq!(work.keys().len(), 12);
+            assert_eq!(work.keys().len(), 15);
         }
     }
     let title = runs[0].get("stretches").arr();
@@ -540,6 +547,7 @@ fn gpuprof_export_work_sums_draws_dispatches_mesh_and_indirect() {
             mesh_groups: 1024,
             indirect: 2,
             indirect_max: 64,
+            ..Work::default()
         }
     );
     // Products of u32 counts do not overflow, and sums saturate.

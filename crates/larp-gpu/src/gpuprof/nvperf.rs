@@ -64,12 +64,18 @@ pub(crate) const METRICS: &[&str] = &[
 /// What the JSON says about how the counters were taken.
 pub(crate) const NOTE: &str = "The range profiler serializes ranges: the driver waits for the GPU to go idle at each push and pop, so a stretch's gpu__time_duration is its work alone, and its start/end ticks (taken in the same, serialized frame) can differ from it and from a capture without counters; both are kept. Counters are device-wide, so async compute work beside a direct-queue range counts in it; compute-queue stretches have no range.";
 
+/// The prefix of gpuprof's own marks (`super::args::COPIES`): no range is
+/// pushed for them, so their stretches keep `counters: null`.
+pub(crate) const OWN: &str = "gpuprof:";
+
 const ENV: &str = "LARP_GPU_PROFILE_COUNTERS";
 const DLL_ENV: &str = "LARP_NVPERF_DLL";
 const DLL: &str = "nvperf_grfx_host.dll";
 const NSYS: &str = r"C:\larp\tools\nsys";
-/// Ranges a pass may hold: as many as the capture has timestamps.
-const MAX_RANGES: usize = super::STAMPS as usize;
+/// Ranges a pass may hold (the profiler drops and counts any past it,
+/// `ranges_dropped`): a gameplay frame takes some 6500 marks, and the
+/// counter data grows with this.
+const MAX_RANGES: usize = 16_384;
 /// The longest range name, with its NUL.
 const NAME_MAX: usize = 128;
 const TRACE_BUFFERS: usize = 2;
@@ -960,6 +966,7 @@ mod tests {
 
     #[test]
     fn nvperf_range_names_fit_and_join_by_key() {
+        assert!(super::super::args::COPIES.starts_with(OWN));
         let long = format!("L3.7 {}é", "x".repeat(200));
         let n = range_name(&long);
         assert!(n.as_bytes().len() < NAME_MAX);
