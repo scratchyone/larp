@@ -174,6 +174,8 @@ pub struct Emitter<'b, 'm> {
     func: *const Function,
     pub stats: EmitStats,
     tys: BTreeMap<TyDefKey, u32>,
+    /// DIR values the environment could not give, with why.
+    poisoned: BTreeMap<u32, EmitError>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -362,6 +364,9 @@ impl<'b, 'm> Emitter<'b, 'm> {
 
     /// The elements already emitted for DIR value `v`.
     pub fn emitted(&self, v: V) -> Option<&Vec<Val>> {
+        if self.poisoned.contains_key(&v.0) {
+            return None;
+        }
         self.vals.get(v.0 as usize).and_then(|x| x.as_ref())
     }
 
@@ -450,6 +455,9 @@ impl<'b, 'm> Emitter<'b, 'm> {
                 }
             }
             Region::If { cond, then, els } => {
+                if let Some(why) = self.poisoned.get(&cond.0) {
+                    return Err(why.clone());
+                }
                 let c = *self.val(*cond)?.first().ok_or_else(|| EmitError::Malformed("empty cond".into()))?;
                 let (tb, eb, join) = (self.new_block(), self.new_block(), self.new_block());
                 self.terminate(TermDef::CondBr(c, tb, eb));
@@ -545,11 +553,27 @@ impl<'b, 'm> Emitter<'b, 'm> {
     // ---- instructions ----
 
     fn inst(&mut self, i: &Inst, env: &mut dyn Env) -> Result<()> {
+        let to_env = goes_to_env(&i.op);
         let mut args = Vec::with_capacity(i.args.len());
         for &a in &i.args {
+            if !to_env && let Some(why) = self.poisoned.get(&a.0) {
+                return Err(why.clone());
+            }
             args.push(self.val(a)?.clone());
         }
-        let out = self.op(i, &args, env)?;
+        let out = match self.op(i, &args, env) {
+            Ok(out) => out,
+            // A value the environment cannot give stays unresolved until something other
+            // than the environment reads it (the environment's splices read the reference's
+            // operands, not these): a descriptor dword the reference turned into a handle.
+            Err(why) if to_env && !i.op.has_effect() && i.dst.is_some() => {
+                let d = i.dst.unwrap();
+                self.poisoned.insert(d.0, why);
+                let t = self.scalar_ty(i.ty.scalar);
+                vec![self.undef_of(t); usize::from(i.ty.lanes.max(1))]
+            }
+            Err(e) => return Err(e),
+        };
         if let Some(d) = i.dst {
             let want = usize::from(i.ty.lanes.max(1));
             if out.len() != want {
@@ -1244,6 +1268,30 @@ impl<'b, 'm> Emitter<'b, 'm> {
     }
 }
 
+/// Whether the emitter hands `op` to the [`Env`].
+fn goes_to_env(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::SysVal(_)
+            | Op::Load { .. }
+            | Op::Store { .. }
+            | Op::Atomic { .. }
+            | Op::Sample { .. }
+            | Op::Gather { .. }
+            | Op::ImageLoad { .. }
+            | Op::ImageStore { .. }
+            | Op::ImageAtomic { .. }
+            | Op::Query { .. }
+            | Op::BvhIntersect { .. }
+            | Op::Interp { .. }
+            | Op::Export { .. }
+            | Op::Lanes(_)
+            | Op::Fence(_)
+            | Op::Message { .. }
+            | Op::Machine(_)
+    )
+}
+
 fn int_of(bits: u32) -> Scalar {
     match bits {
         16 => Scalar::I16,
@@ -1325,6 +1373,7 @@ pub fn emit(f: &Function, br: &mut Bridge<'_>, env: &mut dyn Env) -> Result<Emit
         func: f as *const Function,
         stats: EmitStats::default(),
         tys: BTreeMap::new(),
+        poisoned: BTreeMap::new(),
     };
     e.regions(&f.body, env)?;
     e.terminate(TermDef::Ret);
