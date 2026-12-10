@@ -707,9 +707,37 @@ static EARLY_WAITS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 fn early_waited(waited: std::time::Duration) {
     let ns = u64::try_from(waited.as_nanos()).unwrap_or(u64::MAX);
+    if crate::streamtape::on() {
+        TAPE[6].fetch_add(1, Relaxed);
+        TAPE[7].fetch_add(ns / 1000, Relaxed);
+    }
     EARLY_WAITS[0].fetch_add(1, Relaxed);
     EARLY_WAITS[1].fetch_add(ns, Relaxed);
     EARLY_WAITS[2].fetch_max(ns, Relaxed);
+}
+
+/// Host textures made since the start, by [`Maker`], and their
+/// microseconds; then drains that waited for one made early, and their
+/// microseconds (the stream tape's, only with it on).
+static TAPE: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+const TAPE_NAMES: [&str; 8] = [
+    "made_thread", "made_drain", "made_slot", "make_us_thread", "make_us_drain", "make_us_slot", "early_waits", "early_wait_us",
+];
+
+/// Times a host texture's making by its maker for the stream tape.
+struct TapeMade(Maker, std::time::Instant);
+
+impl Drop for TapeMade {
+    fn drop(&mut self) {
+        let i = self.0 as usize;
+        TAPE[i].fetch_add(1, Relaxed);
+        TAPE[3 + i].fetch_add(self.1.elapsed().as_micros() as u64, Relaxed);
+    }
+}
+
+/// Puts the host textures' makings on the stream tape.
+pub(crate) fn tape_group() {
+    crate::streamtape::group("tex", &TAPE, &TAPE_NAMES);
 }
 
 /// Drains that waited for a making early under way since the last call:
@@ -1005,6 +1033,7 @@ impl Hosted {
     /// [`Hosted::make_early`]. `None`: the host had no memory for it.
     fn make_texture(&self, by: Maker) -> Option<(ID3D12Resource, u64)> {
         let _zone = larp_tracy::zone!("texture events: a host texture for the placement");
+        let _taped = crate::streamtape::on().then(|| TapeMade(by, std::time::Instant::now()));
         let host = crate::host::host()?;
         let texture = if self.kind == MIP_HANDLE && crate::perf_flags::copy_queue_mips() {
             crate::resource::placed_host_texture_in_state(&self.title, 0, self.transient)
