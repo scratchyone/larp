@@ -17066,6 +17066,13 @@ mod int_image_load_tests {
     }
 
     fn lower_image_load_cs_with(load: [u32; 2], body: &[u32]) -> super::Lowered {
+        try_lower_image_load_cs_with(load, body).expect("lower")
+    }
+
+    fn try_lower_image_load_cs_with(
+        load: [u32; 2],
+        body: &[u32],
+    ) -> Result<super::Lowered, crate::ShaderError> {
         // s0..s3: root constants -> v1..v4 (v1,v2 = 2D coords, v3 = mip/aux, v4 = aux2)
         // s4: UAV output table -> s[8:11]
         // s6: SRV image table  -> s[16:23]
@@ -17154,7 +17161,6 @@ mod int_image_load_tests {
             prims: Vec::new(),
             mesh_stride: 0,
         })
-        .expect("lower")
     }
 
     /// The program's user data and DXIL, lowered with user-data rows adding the host's zero
@@ -17820,6 +17826,90 @@ mod int_image_load_tests {
         ]));
         assert!(names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
         assert!(!names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
+    }
+
+    /// The integer constants of the emitted DXIL, at their full 64-bit width.
+    fn dxil_int_constants64(dxil: &[u8]) -> Vec<u64> {
+        let mut ks = Vec::new();
+        dxil_records(dxil, |blk, code, ops| {
+            if blk == Some(11) && code == 4 && !ops.is_empty() {
+                let v = ops[0] >> 1;
+                ks.push(if ops[0] & 1 != 0 { v.wrapping_neg() } else { v });
+            }
+        });
+        ks
+    }
+
+    const fn sop1(op: u8, sdst: u8, ssrc0: u8) -> u32 {
+        0xBE80_0000 | (sdst as u32) << 16 | (op as u32) << 8 | ssrc0 as u32
+    }
+
+    /// VOP3B (`v_add_co_u32`, `v_mad_u64_u32`...): sdst in [14:8], clamp in [15].
+    const fn vop3b(op: u16, vdst: u8, sdst: u8, clamp: bool, src: [u16; 3]) -> [u32; 2] {
+        [
+            0x35 << 26 | (op as u32 & 0x3FF) << 16 | (clamp as u32) << 15 | (sdst as u32) << 8 | vdst as u32,
+            (src[2] as u32 & 0x1FF) << 18 | (src[1] as u32 & 0x1FF) << 9 | (src[0] as u32 & 0x1FF),
+        ]
+    }
+
+    // HOME-3117 (ISA audit, integer & 64-bit ops). Each test below fails on
+    // 2784159e and documents a semantic mismatch with the RDNA2 ISA.
+
+    #[test]
+    #[ignore = "HOME-3117: open bug (upstream larpcity/larp#4903, fix in PR #4915)"]
+    fn s_mov_b64_reads_an_inline_float_as_a_double() {
+        // s_mov_b64 s[24:25], 1.0; v_mov_b32 v0, s25. A 64-bit operand reads codes
+        // 240..248 as doubles (RDNA2 ISA 5.2 "single or double floats"; LLVM
+        // getInlineImmVal64), so s25 = 0x3FF00000 and s24 = 0.
+        let dxil = emit_image_load_cs(&[sop1(0x04, 24, 242), vop1(0x001, 0, 25)]);
+        let ks = dxil_int_constants(&dxil);
+        assert!(ks.contains(&0x3FF0_0000), "{ks:x?}");
+        assert!(!ks.contains(&0x3F80_0000), "{ks:x?}");
+    }
+
+    #[test]
+    #[ignore = "HOME-3117: open bug (upstream larpcity/larp#4903, fix in PR #4915)"]
+    fn vector_64_bit_shift_reads_an_inline_float_as_a_double() {
+        // v_lshrrev_b64 v[6:7], 32, -1.0; v_mov_b32 v0, v6: -1.0 as a double is
+        // 0xBFF00000_00000000, so v6 = 0xBFF00000. src64 zero-extends the f32 bits.
+        let mut body = vop3(0x300, 6, 128 + 32, 243, 128).to_vec();
+        body.push(vop1(0x001, 0, 256 + 6));
+        let dxil = emit_image_load_cs(&body);
+        let ks = dxil_int_constants64(&dxil);
+        assert!(
+            ks.iter().any(|&k| k == 0xBFF0_0000 || k == 0xBFF0_0000_0000_0000),
+            "{ks:x?}"
+        );
+    }
+
+    #[test]
+    #[ignore = "HOME-3117: open bug (upstream larpcity/larp#4903 notes it)"]
+    fn f64_inline_inv_2pi_is_the_hardware_double() {
+        // v_cvt_f32_f64 v0, 1/(2pi): RDNA2 ISA 5.2 gives the double as
+        // 0x3FC45F30_6DC9C882; Rust's 1.0 / TAU rounds to ...C883.
+        let dxil = emit_image_load_cs(&[vop1(0x00F, 0, 248)]);
+        let ks = dxil_int_constants(&dxil);
+        assert!(!ks.contains(&0x6DC9_C883), "{ks:x?}");
+    }
+
+    #[test]
+    #[ignore = "HOME-3117: open bug, v_mad_u64_u32 drops the clamp bit"]
+    fn mad_u64_u32_clamp_is_not_dropped() {
+        // v_mad_u64_u32 v[6:7], vcc_lo, v1, v2, v[3:4] clamp; v_mov_b32 v0, v7.
+        // RDNA2 ISA 6.5: on an integer operation clamp saturates the result
+        // (here to 2^64 - 1). The lowering ignores the bit, so the clamped and
+        // unclamped programs translate alike. Either refusing the clamp or
+        // saturating passes this test.
+        let run = |clamp: bool| {
+            let mut body = vop3b(0x176, 6, 106, clamp, [256 + 1, 256 + 2, 256 + 3]).to_vec();
+            body.push(vop1(0x001, 0, 256 + 7));
+            try_lower_image_load_cs_with(image_load_2d(5, 1, 16, 1), &body).map(|l| l.dxil)
+        };
+        let plain = run(false).expect("an unclamped v_mad_u64_u32 lowers");
+        match run(true) {
+            Err(_) => {}
+            Ok(clamped) => assert_ne!(plain, clamped, "clamp ignored"),
+        }
     }
 }
 
