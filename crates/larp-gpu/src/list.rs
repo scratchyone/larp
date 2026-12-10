@@ -603,10 +603,7 @@ fn cut_with(
     let Some(current) = list.host.as_ref() else {
         return;
     };
-    list.state
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .flush_kept(current);
+    list.state.lock().flush_kept(current);
     if current.untouched() {
         list.gate.push(wait);
         return;
@@ -632,10 +629,7 @@ fn cut_with(
     }
     // What the title set so far, on the new host list.
     if let Some(host) = list.host.as_ref() {
-        list.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .replay(host);
+        list.state.lock().replay(host);
         crate::query::take_over(host, open);
         replay_open_pix_if(list, host, forward_pix);
     }
@@ -715,10 +709,7 @@ fn end_at_write_with(
     let Some(current) = list.host.as_ref() else {
         return;
     };
-    list.state
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .flush_kept(current);
+    list.state.lock().flush_kept(current);
     if list.gate.is_empty()
         && current.untouched()
         && let Some(last) = list.earlier.last()
@@ -758,10 +749,7 @@ fn end_at_write_with(
     }
     // What the title set so far, on the new host list.
     if let Some(host) = list.host.as_ref() {
-        list.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .replay(host);
+        list.state.lock().replay(host);
         crate::query::take_over(host, open);
         replay_open_pix_if(list, host, forward_pix);
     }
