@@ -319,6 +319,8 @@ fn synthetic() -> (Capture, Taken) {
         stamps_cap: 4096,
         retro: None,
         window: None,
+        calibration: [None, None],
+        cpu_hz: 0,
     };
     let taken = Taken {
         trigger: Some(Trigger {
