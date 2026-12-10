@@ -309,7 +309,7 @@ static QUEUED: AtomicBool = AtomicBool::new(false);
 /// writes and their bytes, the nanoseconds its thread was busy, host
 /// submissions and those that found blocks still marked, and the
 /// nanoseconds submissions waited for the blocks ([`feeder`]).
-static COUNTS: [AtomicU64; 2 * EVENTS + 18] = [const { AtomicU64::new(0) }; 2 * EVENTS + 18];
+static COUNTS: [AtomicU64; 2 * EVENTS + 20] = [const { AtomicU64::new(0) }; 2 * EVENTS + 20];
 const REFUSED: usize = 2 * EVENTS;
 const DROPPED: usize = 2 * EVENTS + 2;
 const FAULTED: usize = 2 * EVENTS + 4;
@@ -322,6 +322,9 @@ const FLUSH_NS: usize = 2 * EVENTS + 12;
 /// The delta mirror's counts (`feeder`'s `write_delta`): bytes looked at, changed at 16, 64 and 256
 /// bytes, and bytes written.
 const DELTA: usize = 2 * EVENTS + 13;
+/// The feeder's writes into the BAR (card memory the CPU maps): bytes and nanoseconds (`feeder`'s
+/// `stream`).
+const BAR: usize = 2 * EVENTS + 18;
 
 fn count(at: usize, n: u64) {
     COUNTS[at].fetch_add(n, Ordering::Relaxed);
@@ -1703,7 +1706,7 @@ pub(crate) fn report(frames: f64) {
 /// queue was sent, and the submissions put behind it: `crate::host`
 /// `copy_line`.)
 pub(crate) fn line(frames: f64) {
-    let c: [u64; 2 * EVENTS + 18] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
+    let c: [u64; 2 * EVENTS + 20] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
     if !made() {
         return;
     }
@@ -2041,6 +2044,15 @@ fn verify_report(c: &[u64], frames: f64) {
             n(c[DELTA + 2]) / 1e6,
             n(c[DELTA + 3]) / 1e6,
             n(c[DELTA + 4]) / 1e6,
+        );
+    }
+    if c[BAR] > 0 {
+        tracing::info!(
+            "the fed graphics heap's writes into card memory through the BAR, per frame: {:.2} MB in {:.0} microseconds \
+             ({:.2} GB/s while writing), 64-byte lines with non-temporal stores, never read",
+            n(c[BAR]) / 1e6,
+            n(c[BAR + 1]) / 1e3,
+            c[BAR] as f64 / (c[BAR + 1].max(1) as f64),
         );
     }
     let out = VERIFY_OUT.load(Ordering::Acquire);
