@@ -330,6 +330,24 @@ mod tests {
     }
 }
 
+/// [`set_resource`] for a host buffer of either backend: on Vulkan the same
+/// tier through VK_EXT_pageable_device_local_memory (committed buffers only,
+/// as on D3D12; placed ones take their heap's).
+#[cfg(feature = "vulkan")]
+pub(crate) fn set_host_buffer(device: &ID3D12Device, buffer: &crate::host_handle::HostBuffer, priority: Priority) {
+    use larp_rhi::Device;
+    match buffer {
+        crate::host_handle::HostBuffer::D3d12(r) => set_resource(device, r, priority),
+        crate::host_handle::HostBuffer::Vk(b) => {
+            if enabled()
+                && let Some(w) = crate::vkmem::get()
+            {
+                w.dev.set_buffer_residency(b, crate::vkmem::residency(priority));
+            }
+        }
+    }
+}
+
 /// The Vulkan host sets the same tiers in the same order (`crate::vkmem`).
 #[cfg(all(test, feature = "vulkan"))]
 mod vk_twin {

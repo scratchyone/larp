@@ -590,6 +590,37 @@ mod tests {
     }
 }
 
+/// [`buffer`] on the backend the host device was made on (`host_handle`):
+/// a piece of a heap of ours either way. On Vulkan the piece is
+/// larp-rhi-mem's (same sizes and rules) and comes with its mapping for the
+/// mapped kinds; it goes back once no handle holds the buffer
+/// (`vkmem::sweep`). `None`: the caller commits, as before.
+#[cfg(feature = "vulkan")]
+#[track_caller]
+pub(crate) fn host_buffer(
+    device: &ID3D12Device,
+    kind: Kind,
+    pool: crate::hostmem::Pool,
+    size: u64,
+    state: D3D12_RESOURCE_STATES,
+    flags: D3D12_RESOURCE_FLAGS,
+) -> Option<(crate::host_handle::HostBuffer, Option<*mut u8>)> {
+    use crate::host_handle::{Backend, HostBuffer};
+    match crate::host_handle::backend() {
+        Backend::D3d12 => buffer(device, kind, pool, size, state, flags).map(|b| (HostBuffer::D3d12(b), None)),
+        Backend::Vulkan => {
+            use larp_rhi::BufferUsage as U;
+            let mut usage = U::COPY_SRC | U::COPY_DST;
+            if flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) {
+                usage |= U::STORAGE | U::INDIRECT | U::INDEX | U::VERTEX;
+            }
+            // Not counted in `crate::hostmem` yet (P5-memory.md, open items).
+            let _ = pool;
+            crate::vkmem::piece(kind, size, usage)
+        }
+    }
+}
+
 /// The Vulkan host's heaps (`larp_rhi_mem::pool`) decide as these do.
 #[cfg(all(test, feature = "vulkan"))]
 mod vk_twin {

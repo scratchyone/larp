@@ -654,6 +654,68 @@ mod span_tests {
     }
 }
 
+/// A reserved buffer on the backend the host device was made on
+/// (`host_handle`): this module's [`Sparse`] on D3D12, larp-rhi-mem's on
+/// Vulkan (same chunks, spans, idle unbinding; binds through
+/// `vkQueueBindSparse`, ordered by a timeline value, [`host_send`]).
+#[cfg(feature = "vulkan")]
+pub(crate) enum HostSparse {
+    D3d12(Arc<Sparse>),
+    Vk(crate::host_handle::HostBuffer, Arc<larp_rhi_mem::sparse::Sparse<larp_rhi::vk::VkDevice>>),
+}
+
+/// A span of a [`HostSparse`].
+#[cfg(feature = "vulkan")]
+pub(crate) enum HostSpan {
+    D3d12(Span),
+    Vk(larp_rhi_mem::sparse::Span<larp_rhi::vk::VkDevice>),
+}
+
+#[cfg(feature = "vulkan")]
+impl HostSparse {
+    /// [`Sparse::new`] on the host's backend. `None`: the caller makes the
+    /// buffer whole, as before.
+    pub(crate) fn new(size: u64, chunk: u64, state: D3D12_RESOURCE_STATES, class: Class) -> Option<HostSparse> {
+        match crate::host_handle::backend() {
+            crate::host_handle::Backend::D3d12 => Sparse::new(size, chunk, state, class).map(HostSparse::D3d12),
+            crate::host_handle::Backend::Vulkan => {
+                if chunk == 0 || !chunk.is_multiple_of(TILE) {
+                    return None;
+                }
+                crate::vkmem::reserved(size, chunk, class).map(|(h, s)| HostSparse::Vk(h, s))
+            }
+        }
+    }
+
+    /// The buffer (its width the size asked for, on its chunk).
+    pub(crate) fn buffer(&self) -> crate::host_handle::HostBuffer {
+        match self {
+            HostSparse::D3d12(s) => crate::host_handle::HostBuffer::D3d12(s.resource().clone()),
+            HostSparse::Vk(h, _) => h.clone(),
+        }
+    }
+
+    /// [`Sparse::span`] on the host's backend.
+    pub(crate) fn span(&self, at: u64, len: u64) -> Option<HostSpan> {
+        match self {
+            HostSparse::D3d12(s) => s.span(at, len).map(HostSpan::D3d12),
+            HostSparse::Vk(_, s) => crate::vkmem::span(s, at, len).map(HostSpan::Vk),
+        }
+    }
+}
+
+/// [`send`] on Vulkan: the pending binds go to the graphics queue; the
+/// submission being prepared waits on the returned value on
+/// `vkmem::binds_timeline()`, and the `Sent`'s pieces and buffers go to the
+/// layer's retire. `None`: nothing pending, or a D3D12 host (use [`send`]).
+#[cfg(feature = "vulkan")]
+pub(crate) fn host_send() -> Option<larp_rhi_mem::sparse::Sent<larp_rhi::vk::VkDevice>> {
+    match crate::host_handle::backend() {
+        crate::host_handle::Backend::D3d12 => None,
+        crate::host_handle::Backend::Vulkan => crate::vkmem::send_binds(),
+    }
+}
+
 /// The Vulkan host's reserved buffers (`larp_rhi_mem::sparse`) cut spans and
 /// widths as these do.
 #[cfg(all(test, feature = "vulkan"))]
