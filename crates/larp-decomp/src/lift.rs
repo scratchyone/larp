@@ -119,6 +119,7 @@ pub fn lift(input: &LiftInput<'_>) -> Result<Lifted, LiftError> {
     if let Some(b) = scalar_out_of_divergent_loop(p, st) {
         return Err(LiftError::Lanes(format!("b{b}: a scalar value out of a divergent loop")));
     }
+    l.classify_wave_phis();
     l.entry_inputs();
     let (body, report) = structurize::structurize(&mut l, &cfg).map_err(|e| {
         if let Some(e) = e.strip_prefix("lanes: ") { LiftError::Lanes(e.to_string()) } else { LiftError::Unstructured(e) }
@@ -167,6 +168,8 @@ struct L<'a> {
     /// Values some instruction or phi reads as data (not as a lane mask).
     data_reads: HashSet<Value>,
     casts: HashMap<(V, Ty), V>,
+    /// Scalar phis at divergent joins: the variable each edge sets to its way's rank.
+    wave_phis: HashMap<Value, Var>,
     /// Masks whose lane bit is being made ([`Self::mask_bit`]), against cycles.
     in_mask: HashSet<Value>,
     /// The SDWA fields of the VALU instruction being lifted.
@@ -211,6 +214,7 @@ impl<'a> L<'a> {
             halves: HashMap::new(),
             sdwa: None,
             in_mask: HashSet::new(),
+            wave_phis: HashMap::new(),
             bools: HashMap::new(),
             consts: HashMap::new(),
             lane_id: None,
@@ -224,7 +228,7 @@ impl<'a> L<'a> {
 
     fn uniformity(&self, op: &Op, args: &[V]) -> Uniformity {
         match op {
-            Op::ReadFirstLane | Op::ReadLane | Op::Ballot | Op::WaveAny | Op::WaveAll | Op::Const(_) => {
+            Op::ReadFirstLane | Op::ReadLane | Op::Ballot | Op::WaveAny | Op::WaveAll | Op::WaveMax | Op::ReadFirstWhere | Op::Const(_) => {
                 Uniformity::Uniform
             }
             Op::LaneId | Op::Lanes(_) | Op::Derivative { .. } | Op::Interp { .. } | Op::Undef | Op::Machine(_) => {
@@ -820,6 +824,33 @@ impl<'a> L<'a> {
         Ok(())
     }
 
+    /// Scalar phis lanes reach by different ways: each edge also records its way, so the
+    /// join can pick the wave's value ([`Op::ReadFirstWhere`]).
+    fn classify_wave_phis(&mut self) {
+        for b in 0..self.p.blocks.len() {
+            let block = &self.p.blocks[b];
+            for ph in &block.phis {
+                if !self.scalar_phi(ph) || ph.args.iter().all(|&a| a == ph.args[0]) {
+                    continue;
+                }
+                if block.preds.iter().any(|&p| self.divergent_edge(p, b)) {
+                    let ord = self.f.new_var(Ty::I32, VarKind::Flag);
+                    self.wave_phis.insert(ph.value, ord);
+                }
+            }
+        }
+    }
+
+    /// A phi of a wave (scalar) register that holds data (not EXEC, not a lane mask).
+    fn scalar_phi(&self, ph: &larp_shader::ir::Phi) -> bool {
+        !matches!(ph.reg, Reg::V(_))
+            && !is_exec(ph.reg)
+            && !self.st.phi_masks.contains_key(&ph.value)
+            && !self.st.masks.contains_key(&ph.value)
+            && !self.st.highs.contains_key(&ph.value)
+            && !self.nodata.contains(&ph.value)
+    }
+
     /// Whether lanes that come along `from` -> `to` are set apart from the others that
     /// reach `to` by a lane condition that is not the wave's (a non-uniform atom).
     fn divergent_edge(&self, from: usize, to: usize) -> bool {
@@ -862,6 +893,22 @@ impl<'a> L<'a> {
                     if matches!(ph.reg, Reg::V(_)) { Uniformity::Varying } else { Uniformity::Uniform };
             }
             self.code.push(i);
+            let d = match self.wave_phis.get(&ph.value).copied() {
+                // a scalar through a divergent join: the wave's value is the one of the
+                // way it took last, the arriving way latest in the code
+                Some(ord) => {
+                    if let Some(dst) = Some(d) {
+                        self.f.values[dst.0 as usize].uniformity = Uniformity::Varying;
+                    }
+                    let o = self.inst(Op::VarGet(ord), Ty::I32, vec![]);
+                    let ov = o.dst.expect("a result");
+                    self.code.push(o);
+                    let last = self.emit(Op::WaveMax, Ty::I32, vec![ov]);
+                    let mine = self.emit(Op::ICmp(Cc::Eq), Ty::I1, vec![ov, last]);
+                    self.emit(Op::ReadFirstWhere, ty, vec![mine, d])
+                }
+                None => d,
+            };
             self.data.insert(ph.value, d);
             self.f.map.values.insert(ph.value.0, Piece { value: d, elem: 0 });
         }
@@ -2612,17 +2659,18 @@ impl Emit for L<'_> {
                 // A scalar is the wave's: where lanes reach the join by different ways (not
                 // by uniform conditions), the console's wave ran the scalar code of every
                 // way some lane took, so a lane's own way does not give the value.
-                let scalar = !matches!(ph.reg, Reg::V(_))
-                    && !is_exec(ph.reg)
-                    && !self.st.phi_masks.contains_key(&ph.value)
-                    && !self.st.masks.contains_key(&ph.value)
-                    && !self.st.highs.contains_key(&ph.value);
-                if scalar
-                    && !self.nodata.contains(&ph.value)
-                    && ph.args.iter().any(|&a| a != arg)
-                    && self.divergent_edge(from, to)
-                {
-                    return Err(format!("lanes: b{to}: a scalar value through a divergent join"));
+                if self.scalar_phi(ph) && ph.args.iter().any(|&a| a != arg) && self.divergent_edge(from, to) {
+                    // a join the lift has not seen yet (a loop header's back edge): its
+                    // phis were classified when the header was lifted
+                    if !self.wave_phis.contains_key(&ph.value) {
+                        return Err(format!("lanes: b{to}: a scalar value through a divergent join"));
+                    }
+                }
+                if let Some(&ord) = self.wave_phis.get(&ph.value) {
+                    let rank = (self.p.blocks[from].offset as u32).wrapping_mul(1024).wrapping_add(from.min(1023) as u32);
+                    let k = self.k32(rank);
+                    let i = self.inst(Op::VarSet(ord), Ty::VOID, vec![k]);
+                    self.code.push(i);
                 }
                 match self.dword(arg) {
                     Ok(x) => {

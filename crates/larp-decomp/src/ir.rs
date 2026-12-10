@@ -471,6 +471,12 @@ pub enum Op {
     WriteLane,
     /// Mask of active lanes whose I1 arg is set; `ty` is I32 (wave32) or I64 (wave64).
     Ballot,
+    /// The largest (unsigned) arg over the active lanes.
+    WaveMax,
+    /// (cond: I1, x): `x` of the lowest active lane whose `cond` is set, in every lane
+    /// (undefined when none is). What a wave (scalar) register holds after a join lanes
+    /// reach by different ways: the value of the way the console's wave took last.
+    ReadFirstWhere,
     /// Lane's bit: is any active lane's I1 arg set / are all of them.
     WaveAny,
     WaveAll,
