@@ -9,6 +9,6 @@ fn copies_through_looping_phis_settle() {
     let container = include_bytes!("fuzz_repros/seed100289-reduced.dxbc");
     larp_shader::emit::set_host_max_wave(32);
     if let Err(e) = larp_shader::emit::translate(container) {
-        assert!(!e.to_string().contains("copies that do not settle"), "{e}");
+        panic!("{e}");
     }
 }
