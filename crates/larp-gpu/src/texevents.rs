@@ -195,6 +195,7 @@ impl Shape {
 /// (or a 3D texture) every subresource from `first`; of several slices the
 /// levels from `first` of each slice.
 fn footprints(d: &D3D12_RESOURCE_DESC, first: u32, base: u32) -> Option<Footprints> {
+    #[cfg(feature = "vulkan")] if crate::vk_tex::on() { return footprints_vk(d, first, base); }
     let host = crate::host::host()?;
     let mips = u32::from(d.MipLevels).max(1);
     let three_d = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
@@ -366,6 +367,7 @@ fn hash_runs(bytes: &[u8], runs: &[(u64, u64)]) -> blake3::Hash {
 fn unaligned_blocks() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
+        #[cfg(feature = "vulkan")] if crate::vk_tex::on() { return crate::vk_tex::UNALIGNED_BLOCKS; }
         let Some(host) = crate::host::host() else { return false };
         let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS8::default();
         // SAFETY: a plain query into a struct of its size.
@@ -972,6 +974,7 @@ impl Hosted {
     /// before it is made: for the bytes made early ([`Undrained::has_room`]).
     /// `None`: no host, or the host would not say.
     pub(crate) fn bytes_estimate(&self) -> Option<u64> {
+        #[cfg(feature = "vulkan")] if crate::vk_tex::on() { return crate::vk_tex::allocation_bytes(&self.desc); }
         let host = crate::host::host()?;
         // SAFETY: a plain query on a live device.
         let info = unsafe { host.device.GetResourceAllocationInfo(0, &[self.desc]) };
@@ -5714,4 +5717,37 @@ mod early_tests {
         assert!(waited.is_some_and(|w| w >= std::time::Duration::from_millis(40)), "its wait is timed: {waited:?}");
         assert_eq!(makings.load(Relaxed), 1, "made once");
     }
+}
+
+/// [`footprints`] on a Vulkan host (lane P6): the same parts, line for line,
+/// with the footprints from `crate::vk_tex::footprints`.
+#[cfg(feature = "vulkan")]
+fn footprints_vk(d: &D3D12_RESOURCE_DESC, first: u32, base: u32) -> Option<Footprints> {
+    let mips = u32::from(d.MipLevels).max(1);
+    let three_d = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    let slices = if three_d { 1 } else { u32::from(d.DepthOrArraySize).max(1) };
+    let subresources = mips * slices;
+    let ranges: Vec<(u32, u32)> = if first == 0 || slices == 1 {
+        let first = first.min(subresources - 1);
+        vec![(first, subresources - first)]
+    } else {
+        let first = first.min(mips - 1);
+        (0..slices).map(|s| (s * mips + first, mips - first)).collect()
+    };
+    let mut parts = Vec::with_capacity(subresources as usize);
+    let mut subs = Vec::with_capacity(subresources as usize);
+    let mut total = 0u64;
+    for (start, count) in ranges {
+        total = total.next_multiple_of(PLACEMENT);
+        let (footprints, rows, _, bytes) = crate::vk_tex::footprints(d, start, count, 0)?;
+        for (i, (mut footprint, rows)) in footprints.into_iter().zip(rows).enumerate() {
+            footprint.Offset += total;
+            let sub = start + i as u32;
+            let (mip, slice) = if three_d { (sub, 0) } else { (sub % mips, sub / mips) };
+            parts.push(crate::texture::Part { mip: base + mip, slice, footprint, rows });
+            subs.push(sub);
+        }
+        total += bytes;
+    }
+    Some(Footprints { parts, subresources: subs, total })
 }

@@ -243,3 +243,18 @@ pub mod host_handle;
 #[cfg(feature = "vulkan")]
 #[allow(dead_code)]
 mod vkmem;
+
+/// Host views as `larp_rhi::TextureView`s (lane P6).
+#[cfg(feature = "vulkan")]
+#[allow(dead_code)]
+mod vk_views;
+
+/// The Vulkan arms of lane P6's texture queries.
+#[cfg(feature = "vulkan")]
+#[allow(dead_code)]
+mod vk_tex;
+
+/// Lane P6's part of the Vulkan recording's world (`draw::vk_sink::VkWorld`).
+#[cfg(feature = "vulkan")]
+#[allow(dead_code)]
+mod vk_world;

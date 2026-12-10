@@ -227,28 +227,49 @@ fn vask(resource: u32, format: u32, kind: ViewKind, shape: Shape) -> ViewAsk {
 }
 
 #[test]
-fn views_go_into_every_array_their_dims_can_read() {
+fn one_view_of_the_t_sharp_type_per_slot_abi_v3() {
     let v = view::plan(&vask(28, 0, ViewKind::Srv, Shape::D2)).unwrap();
-    let b: Vec<_> = v.iter().map(|v| v.binding).collect();
-    assert_eq!(b, vec![Some(0), Some(1)]);
-    assert_eq!(v[1].view_type, vk::ImageViewType::TYPE_2D_ARRAY);
+    assert_eq!(v.len(), 1);
+    assert_eq!(
+        (v[0].binding, v[0].view_type),
+        (Some(0), vk::ImageViewType::TYPE_2D)
+    );
+    let a = view::plan(&vask(28, 0, ViewKind::Srv, Shape::D2Array)).unwrap();
+    assert_eq!(
+        (a.len(), a[0].view_type),
+        (1, vk::ImageViewType::TYPE_2D_ARRAY)
+    );
 
+    // A UAV: its sampled view in binding 0 and its storage view in binding 1,
+    // both one mip, integer formats in the same aliased bindings.
     let u = view::plan(&vask(42, 0, ViewKind::Uav, Shape::D2)).unwrap();
-    let b: Vec<_> = u.iter().map(|v| v.binding).collect();
-    assert_eq!(b, vec![Some(16), Some(17), Some(19), Some(20)]);
-    assert!(u[2].usage == vk::ImageUsageFlags::STORAGE);
+    let b: Vec<_> = u.iter().map(|v| (v.binding, v.usage, v.mips)).collect();
+    assert_eq!(
+        b,
+        vec![
+            (Some(0), vk::ImageUsageFlags::SAMPLED, 1),
+            (Some(1), vk::ImageUsageFlags::STORAGE, 1)
+        ]
+    );
 
     let s = view::plan(&vask(40, 41, ViewKind::Srv, Shape::D3)).unwrap();
-    assert_eq!(s[0].binding, Some(2));
+    assert_eq!(
+        (s[0].binding, s[0].view_type),
+        (Some(0), vk::ImageViewType::TYPE_3D)
+    );
     assert_eq!(s[0].aspect, vk::ImageAspectFlags::DEPTH);
     assert_eq!(s[0].format, vk::Format::D32_SFLOAT);
 
     let c = view::plan(&ViewAsk {
+        layer: 1,
         layers: 2,
         ..vask(28, 0, ViewKind::Srv, Shape::CubeArray)
     })
     .unwrap();
-    assert_eq!((c[0].binding, c[0].layers), (Some(1), 12));
+    assert_eq!(
+        (c[0].view_type, c[0].layer, c[0].layers),
+        (vk::ImageViewType::TYPE_2D_ARRAY, 6, 12)
+    );
 
     let ms = view::plan(&vask(28, 0, ViewKind::Srv, Shape::D2Ms)).unwrap();
     assert_eq!(ms[0].binding, None);
@@ -260,7 +281,7 @@ fn stencil_views_read_the_stencil_in_green_as_uint() {
         let v = view::plan(&vask(res, view, ViewKind::Srv, Shape::D2)).unwrap();
         assert_eq!(v[0].aspect, vk::ImageAspectFlags::STENCIL);
         assert_eq!(v[0].swizzle, Swizzle::StencilInGreen);
-        assert_eq!(v[0].binding, Some(16));
+        assert_eq!(v[0].binding, Some(0));
         let m = v[0].swizzle.mapping();
         assert_eq!(
             (m.r, m.g, m.b, m.a),

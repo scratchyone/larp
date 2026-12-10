@@ -39,6 +39,8 @@ larp-rhi-rec = { path = "../larp-rhi-rec", optional = true }
 larp-rhi-prof = { path = "../larp-rhi-prof", optional = true }
 larp-vkpipe = { path = "../larp-vkpipe", optional = true }
 larp-rhi-mem = { path = "../larp-rhi-mem", optional = true }
+larp-vkfmt = { path = "../larp-vkfmt", optional = true }
+larp-rhi-tex = { path = "../larp-rhi-tex", optional = true }
 
 # D3D12 Memory Allocator (`d3d12ma/`, `build.rs`).
 [build-dependencies]
@@ -63,7 +65,7 @@ test-shim = []
 # `LARP_BACKEND=vulkan`): recording (`draw/vk_sink.rs`), profiling and VRS
 # (`gpuprof`, `vrs`), host memory (`vkmem.rs`, larp-rhi-mem) and larp's own passes as SPIR-V (`spirv/`). Off: the D3D12
 # build's sections are unchanged (DESIGN §7's masked bar).
-vulkan = ["dep:larp-rhi", "dep:larp-rhi-rec", "dep:larp-rhi-prof", "dep:larp-vkpipe", "dep:larp-rhi-mem"]
+vulkan = ["dep:larp-rhi", "dep:larp-rhi-rec", "dep:larp-rhi-prof", "dep:larp-vkpipe", "dep:larp-rhi-mem", "dep:larp-vkfmt", "dep:larp-rhi-tex"]
 
 [lints]
 workspace = true

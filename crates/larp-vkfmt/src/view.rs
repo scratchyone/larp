@@ -1,45 +1,18 @@
 //! Views: a title SRV/UAV/RTV/DSV as the Vulkan image views it needs, and for
 //! shader views, the descriptor-buffer arrays each must be written into
-//! (V1-abi.md §3a/§6: one array per image shape and kind, all indexed by the
-//! title slot; larp-spirv picks the array from the instruction's dim, so a 2D
-//! view is also written as a one-layer 2D array, a cube as a 6n-layer 2D
-//! array, and a UAV into the sampled arrays as well as the storage ones).
+//! (V1-abi.md §3c, v3: all sampled images alias binding 0 and all storage
+//! images binding 1, indexed by the title slot; one view of the T#'s type per
+//! slot, a cube as a 6n-layer 2D array, and a UAV in both bindings).
 
 use ash::vk;
 
 use crate::table::{self, Info, Kind, Num, Swizzle};
 
-/// larp-spirv's image array classes (`larp-spirv` `image::Class`): the binding
-/// of an array is its class plus 16 (unsigned) or 32 (signed integer views).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Class {
-    Sampled2d = 0,
-    Sampled2dArray = 1,
-    Sampled3d = 2,
-    Storage2d = 3,
-    Storage2dArray = 4,
-    Storage3d = 5,
-    Sampled1d = 6,
-    Sampled1dArray = 7,
-    Storage1d = 8,
-    Storage1dArray = 9,
-}
-
-impl Class {
-    pub fn binding(self, num: Num) -> u32 {
-        self as u32 + 16 * num as u32
-    }
-    pub fn storage(self) -> bool {
-        matches!(
-            self,
-            Class::Storage2d
-                | Class::Storage2dArray
-                | Class::Storage3d
-                | Class::Storage1d
-                | Class::Storage1dArray
-        )
-    }
-}
+/// The title layout's bindings (V1-abi §3c, v3): every sampled image of any
+/// shape and numeric type aliases binding 0, every storage image binding 1,
+/// each indexed by the title slot.
+pub const SAMPLED_BINDING: u32 = 0;
+pub const STORAGE_BINDING: u32 = 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ViewKind {
@@ -227,118 +200,36 @@ pub fn plan(ask: &ViewAsk) -> Result<Vec<ImageView>, ViewError> {
             Ok(vec![v])
         }
         ViewKind::Srv | ViewKind::Uav => {
-            let b = |c: Class| Some(c.binding(num));
-            let mut out = Vec::new();
-            // The sampled arrays (every shader view, UAVs included).
-            match ask.shape {
-                Shape::D1 => {
-                    out.push(one(T::TYPE_1D, sampled, l, 1, b(Class::Sampled1d)));
-                    out.push(one(
-                        T::TYPE_1D_ARRAY,
-                        sampled,
-                        l,
-                        1,
-                        b(Class::Sampled1dArray),
-                    ));
-                }
-                Shape::D1Array => {
-                    if n == 1 {
-                        out.push(one(T::TYPE_1D, sampled, l, 1, b(Class::Sampled1d)));
-                    }
-                    out.push(one(
-                        T::TYPE_1D_ARRAY,
-                        sampled,
-                        l,
-                        n,
-                        b(Class::Sampled1dArray),
-                    ));
-                }
-                Shape::D2 => {
-                    out.push(one(T::TYPE_2D, sampled, l, 1, b(Class::Sampled2d)));
-                    out.push(one(
-                        T::TYPE_2D_ARRAY,
-                        sampled,
-                        l,
-                        1,
-                        b(Class::Sampled2dArray),
-                    ));
-                }
-                Shape::D2Array => {
-                    if n == 1 {
-                        out.push(one(T::TYPE_2D, sampled, l, 1, b(Class::Sampled2d)));
-                    }
-                    out.push(one(
-                        T::TYPE_2D_ARRAY,
-                        sampled,
-                        l,
-                        n,
-                        b(Class::Sampled2dArray),
-                    ));
-                }
-                Shape::Cube | Shape::CubeArray => {
-                    out.push(one(
-                        T::TYPE_2D_ARRAY,
-                        sampled,
-                        l * 6,
-                        n * 6,
-                        b(Class::Sampled2dArray),
-                    ));
-                }
-                Shape::D3 => out.push(one(T::TYPE_3D, sampled, 0, 1, b(Class::Sampled3d))),
-                Shape::D2Ms | Shape::D2MsArray => {
-                    let vt = if ask.shape == Shape::D2Ms {
-                        T::TYPE_2D
-                    } else {
-                        T::TYPE_2D_ARRAY
-                    };
-                    out.push(one(vt, sampled, l, n, None));
-                }
-            }
+            // One view of the T#'s own type per slot (no copies into other
+            // shapes: an element holds one view); cubes as 6n-layer 2D arrays.
+            let (vt, layer, layers) = match ask.shape {
+                Shape::D1 => (T::TYPE_1D, l, 1),
+                Shape::D1Array => (T::TYPE_1D_ARRAY, l, n),
+                Shape::D2 => (T::TYPE_2D, l, 1),
+                Shape::D2Array => (T::TYPE_2D_ARRAY, l, n),
+                Shape::Cube | Shape::CubeArray => (T::TYPE_2D_ARRAY, l * 6, n * 6),
+                Shape::D3 => (T::TYPE_3D, 0, 1),
+                Shape::D2Ms => (T::TYPE_2D, l, 1),
+                Shape::D2MsArray => (T::TYPE_2D_ARRAY, l, n),
+            };
+            // larp-spirv takes no multisampled dims: no binding.
+            let ms = matches!(ask.shape, Shape::D2Ms | Shape::D2MsArray);
+            let mut out = vec![one(
+                vt,
+                sampled,
+                layer,
+                layers,
+                (!ms).then_some(SAMPLED_BINDING),
+            )];
             if ask.kind == ViewKind::Uav {
-                for v in &mut out {
-                    v.mips = 1;
-                }
-                match ask.shape {
-                    Shape::D1 => out.push(one(T::TYPE_1D, storage, l, 1, b(Class::Storage1d))),
-                    Shape::D1Array => out.push(one(
-                        T::TYPE_1D_ARRAY,
-                        storage,
-                        l,
-                        n,
-                        b(Class::Storage1dArray),
-                    )),
-                    Shape::D2 => {
-                        out.push(one(T::TYPE_2D, storage, l, 1, b(Class::Storage2d)));
-                        out.push(one(
-                            T::TYPE_2D_ARRAY,
-                            storage,
-                            l,
-                            1,
-                            b(Class::Storage2dArray),
-                        ));
-                    }
-                    Shape::D2Array => {
-                        if n == 1 {
-                            out.push(one(T::TYPE_2D, storage, l, 1, b(Class::Storage2d)));
-                        }
-                        out.push(one(
-                            T::TYPE_2D_ARRAY,
-                            storage,
-                            l,
-                            n,
-                            b(Class::Storage2dArray),
-                        ));
-                    }
-                    // A UAV of a volume's W slices: the whole volume (D3D12's
-                    // FirstWSlice/WSize are a bound larp-spirv does not apply).
-                    Shape::D3 => out.push(one(T::TYPE_3D, storage, 0, 1, b(Class::Storage3d))),
-                    _ => {}
-                }
+                out[0].mips = 1;
+                let mut st = one(vt, storage, layer, layers, (!ms).then_some(STORAGE_BINDING));
+                st.mips = 1;
                 // Storage views take no swizzle (B8G8R8X8's alpha is written as is).
-                for v in out.iter_mut().filter(|v| v.usage == storage) {
-                    v.swizzle = Swizzle::Identity;
-                }
+                st.swizzle = Swizzle::Identity;
+                out.push(st);
             }
+            let _ = num;
             Ok(out)
         }
     }
