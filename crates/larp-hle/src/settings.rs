@@ -464,6 +464,9 @@ fn display_choice(target: Target, text: &str) -> String {
         "1 level down" => Some("menu.choice.1_level_down"),
         "2 levels down" => Some("menu.choice.2_levels_down"),
         "auto" => Some("menu.choice.auto"),
+        "custom" => Some("menu.choice.custom"),
+        "daily" => Some("menu.choice.daily"),
+        "frame cap" => Some("menu.choice.frame_cap"),
         _ => None,
     };
     key.map_or_else(|| text.to_owned(), |k| larp_core::i18n::text(k).to_owned())
