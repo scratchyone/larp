@@ -89,6 +89,8 @@ pub struct Reflect {
     pub position_invariant: bool,
     /// S# words of the samplers the program builds from constants: set 1 binding 0, in order.
     pub static_samplers: Vec<[u32; 4]>,
+    /// Implicit-LOD sampling in compute: needs `computeDerivativeGroupLinear`.
+    pub compute_derivatives: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -509,6 +511,7 @@ pub struct SpirvEmitter<'f> {
     images: HashMap<(u32, u32, bool, u32, u32), (Id, Id)>,
     samplers: HashMap<u32, (Id, Id)>,
     static_samplers: Vec<[u32; 4]>,
+    derivatives: bool,
 }
 
 impl<'f> SpirvEmitter<'f> {
@@ -2871,6 +2874,7 @@ pub fn emit_compute(f: &Function, setup: ComputeSetup, opts: Options) -> Result<
         images: HashMap::new(),
         samplers: HashMap::new(),
         static_samplers: Vec::new(),
+        derivatives: false,
         reflect: Reflect { int64: true, workgroup: setup.threads, push_bytes: 32 + 4 * u32::from(setup.user_sgprs), lds_bytes: setup.lds_bytes, ..Default::default() },
     };
     let entry = e.new_block();
@@ -2951,6 +2955,15 @@ pub fn emit_compute(f: &Function, setup: ComputeSetup, opts: Options) -> Result<
     e.m.entry_point(5, func, "main", &iface);
     let [x, y, z] = setup.threads;
     e.m.execution_mode(func, 17, &[x.max(1), y.max(1), z.max(1)]);
+    if e.derivatives && !setup.threads.iter().product::<u32>().is_multiple_of(4) {
+        return Err(EmitError::Unsupported("implicit LOD in a group not a multiple of 4".into()));
+    }
+    if e.derivatives {
+        e.m.extension("SPV_KHR_compute_shader_derivatives");
+        e.m.capability(5350); // ComputeDerivativeGroupLinearKHR
+        e.m.execution_mode(func, 5290, &[]); // DerivativeGroupLinearKHR
+        e.reflect.compute_derivatives = true;
+    }
     if opts.fp32_denorm == Fp32Denorm::FlushToZero {
         e.m.capability(4465);
         e.m.execution_mode(func, 4460, &[32]);
@@ -3342,7 +3355,7 @@ impl SpirvEmitter<'_> {
             Op::ImageLoad { info, mip, .. } => (*info, if *mip { 1 } else { 0 }),
             Op::ImageStore { info, mip, .. } => (*info, if *mip { 3 } else { 2 }),
             Op::Sample { info, mode, .. } => {
-                if mode.bias || mode.derivs || mode.offset || mode.clamp || !(mode.lz || mode.lod) {
+                if mode.derivs || mode.offset || mode.clamp || (mode.bias && (mode.lz || mode.lod)) {
                     return Err(EmitError::Unsupported("sample variant".into()));
                 }
                 (*info, 4)
@@ -3496,7 +3509,10 @@ impl SpirvEmitter<'_> {
                     _ => unreachable!(),
                 };
                 let cmp = mode.compare;
-                let at = usize::from(cmp);
+                // ISA address order: bias, depth reference, coordinates, LOD.
+                let implicit = kind == 4 && !mode.lz && !mode.lod;
+                let bias_at = usize::from(mode.bias);
+                let at = usize::from(cmp) + bias_at;
                 if addr.len() < at + coords + usize::from(mode.lod) {
                     return Err(EmitError::Malformed("sample address too short".into()));
                 }
@@ -3505,7 +3521,8 @@ impl SpirvEmitter<'_> {
                     cs.push(to_f(self, addr[at + k], addr_s[at + k])?);
                 }
                 let c = vec_of(self, &cs, f)?;
-                let dref = if cmp { Some(to_f(self, addr[0], addr_s[0])?) } else { None };
+                let dref = if cmp { Some(to_f(self, addr[bias_at], addr_s[bias_at])?) } else { None };
+                let bias = if mode.bias { Some(to_f(self, addr[0], addr_s[0])?) } else { None };
                 let lod = if mode.lod { to_f(self, addr[at + coords], addr_s[at + coords])? } else { self.m.constant(f, 0) };
                 // Sampler: static (constant S#) or from the sampler heap.
                 let sv = i.args[1];
@@ -3538,6 +3555,26 @@ impl SpirvEmitter<'_> {
                             self.i(96, v4f, &[si, c, comp])?
                         }
                         Some(d) => self.i(97, v4f, &[si, c, d])?,
+                    }
+                } else if implicit {
+                    // Level from the quad's derivatives: compute derivative groups of four
+                    // consecutive lanes (VK_KHR_compute_shader_derivatives), the console's quads.
+                    self.derivatives = true;
+                    let mut ops = vec![si, c];
+                    if let Some(d) = dref {
+                        ops.push(d);
+                    }
+                    if let Some(bv) = bias {
+                        ops.extend([0x1, bv]);
+                    }
+                    match dref {
+                        None => self.i(87, v4f, &ops)?,
+                        Some(_) => {
+                            let x = self.i(89, f, &ops)?;
+                            let z = self.m.constant(f, 0);
+                            let one = self.m.constant(f, 0x3f80_0000);
+                            self.i(80, v4f, &[x, z, z, one])?
+                        }
                     }
                 } else {
                     match dref {
