@@ -6967,7 +6967,7 @@ impl State {
             self.flush_split(list);
         }
         if self.sent.has_batch() {
-            self.sent.flush_batch(list);
+            self.sent.flush_batch(list, Why::Kind);
         }
         self.sent.split_binding = true;
         let bound = self.bind(list, &split.gfx, false) && self.input_buffers(list, split.gfx.slots, false);
