@@ -60,6 +60,41 @@ impl Fallback {
     pub(crate) const COUNT: usize = 5;
 }
 
+/// Mesh programs (by the first 8 bytes of their BLAKE3, `Shader::hash`)
+/// that run as mesh programs for the rest of the run, in every pipeline:
+/// some pipeline or dispatch of theirs could not be drawn split. A program
+/// is drawn one way only, so what its pipelines write for a position (a
+/// depth pre-pass and the pass after it, a shadow pass) stays the same bits
+/// whichever pipeline draws it: the split is proven equal to the mesh
+/// program on the DXIL, not in the driver's code for the two stages.
+static MESH_ONLY: std::sync::RwLock<Vec<u64>> = std::sync::RwLock::new(Vec::new());
+static MESH_ONLY_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The class of a mesh program `hash` ([`MESH_ONLY`]).
+pub(crate) fn class_of(hash: &str) -> u64 {
+    u64::from_str_radix(hash.get(..16).unwrap_or(hash), 16).unwrap_or_else(|_| {
+        let h = blake3::hash(hash.as_bytes());
+        u64::from_le_bytes(h.as_bytes()[..8].try_into().expect("8 bytes"))
+    })
+}
+
+/// Mesh program `class` runs as a mesh program from here on, in every
+/// pipeline (said once a program).
+pub(crate) fn mesh_only(class: u64, why: &str) {
+    let mut set = MESH_ONLY.write().unwrap_or_else(|e| e.into_inner());
+    if !set.contains(&class) {
+        set.push(class);
+        MESH_ONLY_ANY.store(true, Relaxed);
+        tracing::info!(program = format!("{class:016x}"), why, "mesh as vs: program kept on the mesh path in every pipeline");
+    }
+}
+
+/// Whether mesh program `class` runs as a mesh program everywhere.
+#[inline]
+pub(crate) fn is_mesh_only(class: u64) -> bool {
+    MESH_ONLY_ANY.load(Relaxed) && MESH_ONLY.read().unwrap_or_else(|e| e.into_inner()).contains(&class)
+}
+
 /// Counts a mesh dispatch run as one for `why`, said once a reason.
 pub(crate) fn fell_back(why: Fallback) {
     let n = FELL_BACK[why as usize].fetch_add(1, Relaxed);
@@ -118,6 +153,8 @@ pub(crate) struct SplitHost {
     pub(crate) params: u32,
     /// The triangle slots a group writes.
     pub(crate) max_prims: u32,
+    /// The mesh program's class ([`class_of`]).
+    pub(crate) class: u64,
 }
 
 // SAFETY: D3D12 pipeline states and root signatures are free-threaded.
@@ -701,5 +738,19 @@ mod tests {
             ]
         );
         assert!(Segment::default().plan().is_empty());
+    }
+
+    #[test]
+    fn mesh_split_program_once_refused_runs_as_mesh_everywhere() {
+        let c = class_of("0123456789abcdef");
+        assert_eq!(c, 0x0123_4567_89ab_cdef);
+        assert_ne!(class_of("not a hash"), class_of("not a hash either"));
+        assert!(!is_mesh_only(c));
+        mesh_only(c, "test");
+        mesh_only(c, "test again");
+        assert!(is_mesh_only(c));
+        assert!(!is_mesh_only(c ^ 1));
+        let kept = MESH_ONLY.read().unwrap().iter().filter(|&&k| k == c).count();
+        assert_eq!(kept, 1);
     }
 }
