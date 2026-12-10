@@ -305,6 +305,12 @@ pub fn view_title_limit() -> u32 {
     TITLE_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+#[cfg(any(test, feature = "harness"))]
+thread_local! {
+    /// For tests on this thread: the module the last [`Shader::finish`] wrote.
+    pub(crate) static LAST_MODULE: std::cell::RefCell<Option<Module>> = const { std::cell::RefCell::new(None) };
+}
+
 pub(crate) struct Shader {
     pub m: Module,
     pub t: Types,
@@ -1262,6 +1268,8 @@ impl Shader {
         dxil.extend(16u32.to_le_bytes());
         dxil.extend((bitcode.len() as u32).to_le_bytes());
         dxil.extend(&bitcode);
+        #[cfg(feature = "harness")]
+        LAST_MODULE.with(|last| *last.borrow_mut() = Some(std::mem::take(&mut self.m)));
 
         let mut features = 0u64;
         if self.flags & flags::DOUBLES != 0 {

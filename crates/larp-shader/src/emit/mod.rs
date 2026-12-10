@@ -97,6 +97,8 @@
 //!   It binds nothing.
 
 mod alike;
+#[cfg(feature = "harness")]
+pub mod harness;
 mod bitcode;
 /// Typed buffer accesses run on the host GPU (normalized codes, d16 data).
 #[cfg(test)]

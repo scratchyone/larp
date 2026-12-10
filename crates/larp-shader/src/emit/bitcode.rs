@@ -8,6 +8,8 @@
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
+#[cfg(feature = "harness")]
+pub(crate) mod exec;
 pub mod opt;
 mod pairs;
 #[cfg(test)]
