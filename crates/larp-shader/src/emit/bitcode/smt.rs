@@ -719,7 +719,7 @@ fn reads_memory(m: &Module) -> bool {
 }
 
 /// The SMT-LIB 2 query whose `unsat` proves `x` does what `r` does, under `den`.
-pub fn query(r: &Module, x: &Module, den: Denorm) -> Result<String, String> {
+pub(crate) fn query(r: &Module, x: &Module, den: Denorm) -> Result<String, String> {
     if size(r) + size(x) > MAX_TERMS {
         return Err(format!("{} instructions", size(r) + size(x)));
     }
@@ -810,7 +810,7 @@ pub fn query(r: &Module, x: &Module, den: Denorm) -> Result<String, String> {
 
 /// Runs `query` through `z3` (the `LARP_SMT` program, else `z3` on the path)
 /// with a limit of `timeout_ms`.
-pub fn prove(r: &Module, x: &Module, den: Denorm, timeout_ms: u64) -> Smt {
+pub(crate) fn prove(r: &Module, x: &Module, den: Denorm, timeout_ms: u64) -> Smt {
     let q = match query(r, x, den) {
         Ok(q) => q,
         Err(e) => return Smt::Unsupported(e),

@@ -7,7 +7,7 @@ use super::Module;
 use super::interp::{self, Record, Semantics};
 
 /// Seeds and block limit of a differential check.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Plan {
     pub seeds: u64,
     pub limit: usize,
@@ -33,7 +33,7 @@ pub enum Diff {
 /// The modes every seed runs in: both f32 denormal modes; plain and
 /// edge-biased made-up values; full-width, byte-wide and one-bit values
 /// (flags, lane indices and EXEC-like masks both ways).
-pub fn modes() -> Vec<(String, Semantics, u64)> {
+pub(crate) fn modes() -> Vec<(String, Semantics, u64)> {
     let mut out = Vec::new();
     for ftz in [false, true] {
         for edge in [false, true] {
@@ -54,7 +54,7 @@ fn observed(r: &Record) -> (&[(u64, Vec<u64>)], Vec<&Vec<u64>>) {
 
 /// Runs `reference` and `candidate` on the same made-up inputs in every
 /// mode of [`modes`] for `plan.seeds` seeds, with [`Semantics::strict`].
-pub fn differential(reference: &Module, candidate: &Module, plan: Plan) -> Diff {
+pub(crate) fn differential(reference: &Module, candidate: &Module, plan: Plan) -> Diff {
     let mut runs = 0;
     for (mode, sem, narrow) in modes() {
         for seed in 0..plan.seeds {
@@ -89,6 +89,158 @@ fn first_difference(a: &Record, b: &Record) -> String {
 }
 
 /// Instructions in `m` (for budgets and reports).
-pub fn instructions(m: &Module) -> usize {
+pub(crate) fn instructions(m: &Module) -> usize {
     m.insts.len()
+}
+
+/// A copy of the module a translation made, kept to check a rewrite of it against.
+#[cfg(feature = "decomp")]
+#[derive(Clone)]
+pub struct Kept(Module);
+
+#[cfg(feature = "decomp")]
+impl Kept {
+    /// The module as it is now.
+    pub fn of(bridge: &super::bridge::Bridge<'_>) -> Kept {
+        Kept(bridge.module().clone())
+    }
+    pub fn instructions(&self) -> usize {
+        instructions(&self.0)
+    }
+}
+
+/// The SMT proof of `candidate` against `reference` in both f32 denormal
+/// modes ([`super::smt::prove`]), each with `timeout_ms`.
+#[cfg(feature = "decomp")]
+pub fn prove_kept(reference: &Kept, candidate: &Kept, timeout_ms: u64) -> [super::smt::Smt; 2] {
+    use super::smt::{Denorm, prove};
+    [
+        prove(&reference.0, &candidate.0, Denorm::Preserve, timeout_ms),
+        prove(&reference.0, &candidate.0, Denorm::FlushToZero, timeout_ms),
+    ]
+}
+
+/// [`differential`] of two kept modules.
+#[cfg(feature = "decomp")]
+pub fn differential_kept(reference: &Kept, candidate: &Kept, plan: Plan) -> Diff {
+    differential(&reference.0, &candidate.0, plan)
+}
+
+/// The module's interface as text: its named metadata (entry point,
+/// signatures, resources, shader flags, numthreads), with every value named
+/// by what it is rather than by its index, and the type of each global.
+pub(crate) fn interface(m: &Module) -> String {
+    use super::{Const, MdDef, TypeDef};
+    use std::fmt::Write as _;
+    fn ty(m: &Module, t: super::Ty, out: &mut String) {
+        match &m.types[t.0 as usize] {
+            TypeDef::Struct(n, f) => {
+                let _ = write!(out, "{{{n:?}");
+                for &x in f {
+                    out.push(' ');
+                    ty(m, x, out);
+                }
+                out.push('}');
+            }
+            TypeDef::Array(n, e) => {
+                let _ = write!(out, "[{n} x ");
+                ty(m, *e, out);
+                out.push(']');
+            }
+            TypeDef::Ptr(p, s) => {
+                ty(m, *p, out);
+                let _ = write!(out, " addrspace({s})*");
+            }
+            TypeDef::Func(r, a) => {
+                ty(m, *r, out);
+                out.push('(');
+                for &x in a {
+                    ty(m, x, out);
+                    out.push(',');
+                }
+                out.push(')');
+            }
+            d => {
+                let _ = write!(out, "{d:?}");
+            }
+        }
+    }
+    fn konst(m: &Module, c: u32, out: &mut String) {
+        let (t, k) = &m.consts[c as usize];
+        ty(m, *t, out);
+        match k {
+            Const::Aggregate(xs) => {
+                out.push('<');
+                for &x in xs {
+                    konst(m, x, out);
+                    out.push(',');
+                }
+                out.push('>');
+            }
+            k => {
+                let _ = write!(out, " {k:?}");
+            }
+        }
+    }
+    fn md(m: &Module, k: super::Md, depth: u32, out: &mut String) {
+        if depth > 64 {
+            out.push_str("...");
+            return;
+        }
+        match &m.mds[k.0 as usize] {
+            MdDef::Str(s) => {
+                let _ = write!(out, "!{s:?}");
+            }
+            MdDef::Value(t, v) => {
+                ty(m, *t, out);
+                out.push(' ');
+                match v {
+                    super::V::Func(f) => out.push_str(&m.funcs[*f as usize].name),
+                    super::V::Global(g) => out.push_str(&m.globals[*g as usize].name),
+                    super::V::Const(c) => konst(m, *c, out),
+                    super::V::Inst(i) => {
+                        let _ = write!(out, "%inst{i}");
+                    }
+                }
+            }
+            MdDef::Node(xs) => {
+                out.push_str("!{");
+                for x in xs {
+                    match x {
+                        Some(x) => md(m, *x, depth + 1, out),
+                        None => out.push_str("null"),
+                    }
+                    out.push_str(", ");
+                }
+                out.push('}');
+            }
+        }
+    }
+    let mut out = String::new();
+    for (name, nodes) in &m.named {
+        let _ = write!(out, "!{name} = ");
+        for &n in nodes {
+            md(m, n, 0, &mut out);
+            out.push(' ');
+        }
+        out.push('\n');
+    }
+    for g in &m.globals {
+        let _ = write!(out, "@{} space {} : ", g.name, g.space);
+        ty(m, g.ty, &mut out);
+        if let Some(i) = g.init {
+            out.push_str(" = ");
+            konst(m, i, &mut out);
+        }
+        out.push('\n');
+    }
+    out
+}
+
+#[cfg(feature = "decomp")]
+impl Kept {
+    /// [`interface`] of the kept module.
+    pub fn interface(&self) -> String {
+        interface(&self.0)
+    }
 }

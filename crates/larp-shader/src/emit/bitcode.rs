@@ -12,7 +12,10 @@ pub(crate) mod compiler;
 pub mod opt;
 mod pairs;
 #[cfg(any(test, feature = "decomp"))]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod interp;
+#[cfg(feature = "decomp")]
+pub mod bridge;
 #[cfg(any(test, feature = "decomp"))]
 pub mod smt;
 #[cfg(any(test, feature = "decomp"))]
@@ -339,7 +342,7 @@ enum MdDef {
 }
 
 #[derive(Default, Clone)]
-pub struct Module {
+pub(crate) struct Module {
     types: Vec<TypeDef>,
     type_ids: FxHashMap<TypeDef, u32>,
     /// Cached primitive type ids, populated on first insertion so `types` order

@@ -135,7 +135,10 @@ fn reassociation_is_refuted() {
         k.m.bin(b, Bin::Add, x, s)
     });
     refuted(&r, &c);
-    assert!(matches!(differential(&r, &c, Plan::default()), Diff::Differ { .. }));
+    // The runs find it only now and then (about 2% of edge-biased inputs):
+    // why runs alone never prove a shader.
+    let plan = Plan { seeds: 256, ..Plan::default() };
+    assert!(matches!(differential(&r, &c, plan), Diff::Differ { .. }));
 }
 
 #[test]
@@ -289,25 +292,4 @@ fn integer_shifts_past_the_width_are_poison() {
     // masking the amount is not provably what an unmasked shift does
     refuted(&build(true), &build(false));
     proven(&build(true), &build(true));
-}
-
-#[test]
-fn zz_debug() {
-    let r = straight(|k, b, x, y, z| {
-        let s = k.m.bin(b, Bin::Add, x, y);
-        k.m.bin(b, Bin::Add, s, z)
-    });
-    let c = straight(|k, b, x, y, z| {
-        let s = k.m.bin(b, Bin::Add, y, z);
-        k.m.bin(b, Bin::Add, x, s)
-    });
-    let sem = super::interp::Semantics { strict: true, ftz: false, edge: true };
-    let mut n = 0;
-    for seed in 0..400 {
-        let a = super::interp::run_sem(&r, seed, 1000, !0, sem);
-        let b = super::interp::run_sem(&c, seed, 1000, !0, sem);
-        if a.effects != b.effects { n += 1; }
-        if seed < 6 { eprintln!("{:x?} {:x?}", a.effects[0], b.effects[0]); }
-    }
-    eprintln!("differ {n}/400");
 }
