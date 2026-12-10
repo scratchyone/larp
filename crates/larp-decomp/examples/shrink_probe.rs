@@ -31,6 +31,16 @@ fn short(s: &str) -> String {
 }
 
 fn row(i: usize, c: &[u8], dump: Option<&str>, validate: bool) -> String {
+    let dump_ref = std::env::var_os("SHRINK_DUMP_REF").is_some();
+    if dump_ref
+        && let Some(d) = dump
+        && let Ok(r) = larp_shader::emit::translate(c)
+    {
+        let _ = std::fs::write(format!("{d}/{i}.ref.dxil"), &r.dxil);
+        if std::env::var_os("SHRINK_REF_ONLY").is_some() {
+            return format!("{i}\t{:?}\tref\t{}\t0\t", r.stage, r.dxil.len());
+        }
+    }
     if std::env::var_os("SHRINK_ALL").is_none()
         && let Some(why) = larp_decomp::candidate::invariant_outputs(c)
     {
@@ -53,6 +63,8 @@ fn row(i: usize, c: &[u8], dump: Option<&str>, validate: bool) -> String {
             Verdict::Tested { unproven } => unproven.join(";"),
             Verdict::Failed(w) | Verdict::Fallback(w) => w.clone(),
         };
+        let mm = m.rules.iter().filter(|r| r.contains("FMinMaxReference") || r.contains("FMed3Reference")).count();
+        let why = if mm > 0 { format!("[ref-minmax] {why}") } else { why };
         (kind, m.lifted_dxil, why)
     } else {
         match LiftEmit.make(c) {

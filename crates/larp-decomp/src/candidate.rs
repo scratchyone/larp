@@ -159,12 +159,14 @@ impl EmitHook {
             }
             // T3c: exact CFG clean-ups the emitter's region-by-region shape needs, and
             // the booleans the branches above a block already decide.
-            crate::shrink::cfg(br);
-            if std::env::var_os("SHRINK_NO_FACTS").is_none() {
-                crate::shrink::branch_facts(br);
-            }
-            if std::env::var_os("SHRINK_NO_IFCVT").is_none() && crate::shrink::if_convert(br) > 0 {
+            if !crate::shrink::has_slice_roots(br) {
                 crate::shrink::cfg(br);
+                if std::env::var_os("SHRINK_NO_FACTS").is_none() {
+                    crate::shrink::branch_facts(br);
+                }
+                if std::env::var_os("SHRINK_NO_IFCVT").is_none() && crate::shrink::if_convert(br) > 0 {
+                    crate::shrink::cfg(br);
+                }
             }
             if diff {
                 for (k, r) in seeds.clone().zip(&ref_runs) {
@@ -197,7 +199,7 @@ impl Hook for EmitHook {
         }
         // T3c: again on the cleaned-up body (the clean-up folds discard conditions to
         // constants and empties blocks).
-        if matches!(self.out.borrow().as_ref(), Some(Ok(_))) {
+        if matches!(self.out.borrow().as_ref(), Some(Ok(_))) && !crate::shrink::has_slice_roots(br) {
             if std::env::var_os("SHRINK_NO_FACTS").is_none() {
                 crate::shrink::branch_facts(br);
             }

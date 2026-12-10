@@ -233,6 +233,8 @@ pub struct Emitter<'b, 'm> {
     poisoned: BTreeMap<u32, EmitError>,
     /// The block a lane stopped by a loop's iteration limit leaves through.
     abort: Option<usize>,
+    /// The program has a kill (its branch conditions are in the invariant slice).
+    has_kill: bool,
     /// Variables set from unresolved values: their reads are unresolved too.
     poison_vars: BTreeMap<u32, EmitError>,
     /// A variable this attempt found set from an unresolved value.
@@ -563,13 +565,15 @@ impl<'b, 'm> Emitter<'b, 'm> {
                 let c = *self.val(*cond)?.first().ok_or_else(|| EmitError::Malformed("empty cond".into()))?;
                 let (tb, eb, join) = (self.new_block(), self.new_block(), self.new_block());
                 // a branch on `x ^ true` is the branch on `x` with its targets swapped
-                let negated = match c {
+                // (not where branch conditions are in the invariant slice: a program with a
+                // kill, whose conditions T4 compares instruction for instruction)
+                let negated = if self.has_kill { None } else { match c {
                     Val::Inst(i) => match self.insts[i as usize].op.clone() {
                         OpDef::Bin(12, x, k) if self.br.const_int(k).is_some_and(|k| k & 1 == 1) && self.type_of_val(x) == self.int_ty(1) => Some(x),
                         _ => None,
                     },
                     _ => None,
-                };
+                } };
                 self.terminate(match negated {
                     Some(x) => TermDef::CondBr(x, eb, tb),
                     None => TermDef::CondBr(c, tb, eb),
@@ -1059,7 +1063,7 @@ impl<'b, 'm> Emitter<'b, 'm> {
                     if neg {
                         let z = me.konst(s, 0);
                         me.bin(1, z, el(0, e))
-                    } else if s == Scalar::I1 {
+                    } else if s == Scalar::I1 && !me.has_kill {
                         me.not1(el(0, e))
                     } else {
                         let m = me.konst(s, u64::MAX);
@@ -1074,7 +1078,7 @@ impl<'b, 'm> Emitter<'b, 'm> {
                     let m = me.konst(s, u64::MAX);
                     match i.op {
                         Op::AndNot | Op::OrNot => {
-                            let nb = if s == Scalar::I1 { me.not1(el(1, e))? } else { me.bin(12, el(1, e), m)? };
+                            let nb = if s == Scalar::I1 && !me.has_kill { me.not1(el(1, e))? } else { me.bin(12, el(1, e), m)? };
                             me.bin(if matches!(i.op, Op::AndNot) { 10 } else { 11 }, el(0, e), nb)
                         }
                         Op::Nand => {
@@ -1895,6 +1899,7 @@ pub fn emit(f: &Function, br: &mut Bridge<'_>, env: &mut dyn Env) -> Result<Emit
             tys: BTreeMap::new(),
             poisoned: BTreeMap::new(),
             abort: None,
+            has_kill: has_kill(&f.body),
             poison_vars: poison_vars.clone(),
             want_poison: None,
         };
@@ -1922,4 +1927,13 @@ pub fn emit(f: &Function, br: &mut Bridge<'_>, env: &mut dyn Env) -> Result<Emit
         b.replace_code(insts, blocks);
         return Ok(stats);
     }
+}
+
+fn has_kill(rs: &[Region]) -> bool {
+    rs.iter().any(|r| match r {
+        Region::Block(is) => is.iter().any(|i| matches!(i.op, Op::Kill)),
+        Region::If { then, els, .. } => has_kill(then) || has_kill(els),
+        Region::Loop(b) => has_kill(b),
+        _ => false,
+    })
 }
