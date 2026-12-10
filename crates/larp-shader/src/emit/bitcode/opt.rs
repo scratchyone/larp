@@ -232,8 +232,10 @@ pub const PAGES: u32 = 134_217_728;
 /// (`LARP_OPT_ROOT_CBV=1`, [`crate::emit::shader_opt`]): the host binds the
 /// same bytes the raw loads read.
 pub const ROOT_CBV: u32 = 268_435_456;
-// Bit 29 (`BARRIER_SCOPE`) is taken by shader work landing next; a new
-// pass takes bit 31.
+/// Group barriers keep their UAV fence only where it orders a UAV access
+/// before them against one after them ([`Module::narrow_barrier_fences`]):
+/// elsewhere the barrier is the sync with the group-memory fence alone.
+pub const BARRIER_FENCES: u32 = 536_870_912;
 /// [`FINITE_MUL`] facts beyond arithmetic: a depth comparison's result
 /// (`sampleCmp*`, channel 0) is in `[0.0, 1.0]` and never NaN, and
 /// `max(x, +0.0)` with its signed-zero fixup maps NaN, `-0.0` and `+0.0` in
@@ -264,6 +266,7 @@ pub const MODULE: u32 = DEAD
     | WIDEN_LOADS
     | MESH_COUNTS
     | PAGES
+    | BARRIER_FENCES
     | FINITE_SRC;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST | F16_HW_NEAREST | NATIVE_BFE | NATIVE_16BIT;
@@ -992,6 +995,9 @@ impl Module {
             if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
                 self.merge(passes);
             }
+        }
+        if passes & BARRIER_FENCES != 0 {
+            self.narrow_barrier_fences();
         }
         if passes & WAVE_BARRIERS != 0 {
             if cs_hot {
@@ -10849,6 +10855,177 @@ impl Module {
         changed
     }
 
+    /// [`BARRIER_FENCES`]: drops the UAV fence (`UAVFenceGlobal`, bit 2) of a
+    /// group barrier that orders no pair of UAV accesses, keeping its sync and
+    /// its group-memory fence. The lowering gives every `s_barrier` of a
+    /// program that writes a view the UAV fence (`AllMemoryBarrierWithGroupSync`),
+    /// which waits for the thread's outstanding view stores to reach the
+    /// device; most such barriers only order group memory.
+    ///
+    /// A UAV access is a store, an atomic or any call with an effect (but the
+    /// barrier itself and mesh outputs), or a read whose handle is not a
+    /// read-only view ([`Self::is_readonly_srv`]); group memory and constant
+    /// tables are not. With `K` the barriers that have the fence:
+    /// 1. A barrier is entry-dirty when some path from the entry reaches it
+    ///    through a UAV access with no other barrier of `K` after the access.
+    /// 2. Of the entry-dirty barriers (`K'`), one is exit-dirty when some path
+    ///    from it reaches a UAV access with no barrier of `K'` before it.
+    /// 3. The fence stays only on barriers both entry- and exit-dirty (`K''`).
+    ///
+    /// Every path from a UAV access `a` to a UAV access `b` that crossed a
+    /// barrier of `K` still crosses one of `K''`: the first barrier of `K`
+    /// after `a` is entry-dirty, so in `K'`, and the last of `K'` before `b`
+    /// is exit-dirty. Barriers run uniformly over the group, so the pairs
+    /// split between two threads at one barrier are such paths too.
+    fn narrow_barrier_fences(&mut self) -> bool {
+        const SYNC: u32 = 1;
+        const UAV_GLOBAL: u32 = 2;
+        const UAV_GROUP: u32 = 4;
+        const TGSM: u32 = 8;
+        let Some(bar_fn) = self.funcs.iter().position(|f| f.name == "dx.op.barrier") else {
+            return false;
+        };
+        let n = self.blocks.len();
+        if n == 0 {
+            return false;
+        }
+        let effects = self.effects();
+        let not_view = |name: &str| {
+            matches!(
+                name,
+                "dx.op.storeVertexOutput.f32"
+                    | "dx.op.storeVertexOutput.i32"
+                    | "dx.op.storeVertexOutput.f16"
+                    | "dx.op.storeVertexOutput.i16"
+                    | "dx.op.storePrimitiveOutput.f32"
+                    | "dx.op.storePrimitiveOutput.i32"
+                    | "dx.op.storePrimitiveOutput.f16"
+                    | "dx.op.storePrimitiveOutput.i16"
+                    | "dx.op.emitIndices"
+                    | "dx.op.setMeshOutputCounts"
+            )
+        };
+        // Per block, in order: `Some(i)` for a barrier with the UAV fence (an
+        // index into `bars`), `None` for a UAV access.
+        let mut bars: Vec<(usize, usize, u32)> = Vec::new();
+        let reached = self.reached();
+        let mut events: Vec<Vec<Option<usize>>> = vec![Vec::new(); n];
+        for b in 0..n {
+            if !reached[b] {
+                continue;
+            }
+            for (pos, &id) in self.blocks[b].body.iter().enumerate() {
+                let Op::Call(f, ref args) = self.insts[id as usize].op else {
+                    continue;
+                };
+                if f as usize == bar_fn {
+                    let mode = args.get(1).and_then(|&a| self.int_k(a)).map(|(_, k)| k as u32);
+                    match mode {
+                        Some(mode) if mode & UAV_GLOBAL != 0 && mode & SYNC != 0 => {
+                            events[b].push(Some(bars.len()));
+                            bars.push((b, pos, mode));
+                        }
+                        Some(_) => {}
+                        None => events[b].push(None),
+                    }
+                    continue;
+                }
+                let view = match effects[f as usize] {
+                    Effect::Pure | Effect::Lanes => false,
+                    Effect::Reads => !args.get(1).is_some_and(|&h| self.is_readonly_srv(h)),
+                    Effect::Writes => !not_view(self.funcs[f as usize].name.as_str()),
+                };
+                if view {
+                    events[b].push(None);
+                }
+            }
+        }
+        if bars.is_empty() {
+            return false;
+        }
+        let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for b in 0..n {
+            if reached[b] {
+                for &s in successors(self.blocks[b].term).iter() {
+                    preds[s].push(b);
+                }
+            }
+        }
+
+        // 1. Forward: whether a UAV access lies behind, since the last barrier of `K`.
+        let mut entry_dirty = vec![false; bars.len()];
+        let mut out = vec![false; n];
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for b in 0..n {
+                if !reached[b] {
+                    continue;
+                }
+                let mut dirty = preds[b].iter().any(|&p| out[p]);
+                for e in &events[b] {
+                    match *e {
+                        None => dirty = true,
+                        Some(k) => {
+                            entry_dirty[k] |= dirty;
+                            dirty = false;
+                        }
+                    }
+                }
+                if dirty && !out[b] {
+                    out[b] = true;
+                    changed = true;
+                }
+            }
+        }
+
+        // 2. Backward over `K'`: whether a UAV access lies ahead, before the next barrier of `K'`.
+        let mut exit_dirty = vec![false; bars.len()];
+        let mut ins = vec![false; n];
+        changed = true;
+        while changed {
+            changed = false;
+            for b in (0..n).rev() {
+                if !reached[b] {
+                    continue;
+                }
+                let mut dirty = successors(self.blocks[b].term).iter().any(|&s| ins[s]);
+                for e in events[b].iter().rev() {
+                    match *e {
+                        None => dirty = true,
+                        Some(k) if entry_dirty[k] => {
+                            exit_dirty[k] |= dirty;
+                            dirty = false;
+                        }
+                        Some(_) => {}
+                    }
+                }
+                if dirty && !ins[b] {
+                    ins[b] = true;
+                    changed = true;
+                }
+            }
+        }
+
+        // 3. The fence goes where it orders nothing; the sync and the group-memory fence stay
+        // (a barrier that syncs needs a fence to be valid). Barriers without the sync (fences
+        // alone) are left as they are and order nothing here.
+        let mut any = false;
+        for (k, &(b, pos, mode)) in bars.iter().enumerate() {
+            if entry_dirty[k] && exit_dirty[k] {
+                continue;
+            }
+            let narrowed = (mode & !(UAV_GLOBAL | UAV_GROUP)) | TGSM;
+            let id = self.blocks[b].body[pos];
+            let new_mode = self.i32(narrowed);
+            if let Op::Call(_, args) = &mut self.insts[id as usize].op {
+                args[1] = new_mode;
+                any = true;
+            }
+        }
+        any
+    }
+
     /// [`CS_HOT`]: sinks pure, non-trapping instructions (including `urem`/`udiv`
     /// with a non-zero constant divisor) from a conditional-branch block into a
     /// single-predecessor successor when every use of the instruction lies inside
@@ -12165,7 +12342,7 @@ mod tests {
             DEAD, FOLD, REUSE, FACTS, LOADS, FIRST, FIXED, COALESCE, WRAP, FINITE_MUL, HOIST, CFG,
             WAVE_BARRIERS, F16_HW_NEAREST, BIT_ALG, NATIVE_BFE, NATIVE_16BIT, BITCAST_CARRIERS,
             MINCUT_RETYPE, GUARDED_FUSE, MS_PS_HOT, CS_HOT, MESH_PSO_OPT, MS_PS_REMAT, MS_PS_UNIFORM,
-            WIDEN_LOADS, MESH_COUNTS, PAGES, FINITE_SRC,
+            WIDEN_LOADS, MESH_COUNTS, PAGES, BARRIER_FENCES, FINITE_SRC,
         ];
         let mut seen = 0u32;
         for bit in passes {
@@ -12178,8 +12355,8 @@ mod tests {
         assert_eq!(ALL & ROOT_CBV, 0);
         assert_eq!((CS_HOT, MESH_PSO_OPT), (1 << 21, 1 << 22));
         assert_eq!(
-            (WIDEN_LOADS, MESH_COUNTS, PAGES, ROOT_CBV, FINITE_SRC),
-            (1 << 25, 1 << 26, 1 << 27, 1 << 28, 1 << 30)
+            (WIDEN_LOADS, MESH_COUNTS, PAGES, ROOT_CBV, BARRIER_FENCES, FINITE_SRC),
+            (1 << 25, 1 << 26, 1 << 27, 1 << 28, 1 << 29, 1 << 30)
         );
     }
 
@@ -16000,6 +16177,166 @@ mod cfg_tests {
         assert_eq!(cb_cnt, 0, "Countbits(a)==0 and Countbits(a)+Countbits(b)!=0 must fold away");
         assert_eq!(bar_cnt, 3, "B1 must be eliminated while B0, B2, and overlapping B3 stay");
         m.write();
+    }
+
+    /// A compute module with a read-only view, a writable one and group memory, for
+    /// [`BARRIER_FENCES`].
+    struct FenceKit {
+        m: Module,
+        bar: V,
+        raw_load: V,
+        raw_store: V,
+        h_srv: V,
+        h_uav: V,
+        lds: V,
+    }
+
+    fn fence_kit() -> (FenceKit, usize) {
+        let mut m = Module::default();
+        let i1t = m.ty(TypeDef::Int(1));
+        let i8t = m.ty(TypeDef::Int(8));
+        let i32t = m.ty(TypeDef::Int(32));
+        let voidt = m.ty(TypeDef::Void);
+        let i8ptr = m.ty(TypeDef::Ptr(i8t, 0));
+        let handle_ty = m.ty(TypeDef::Struct(Some("dx.types.Handle".into()), vec![i8ptr]));
+        let resret_i = m.ty(TypeDef::Struct(
+            Some("dx.types.ResRet.i32".into()),
+            vec![i32t, i32t, i32t, i32t, i32t],
+        ));
+        let props_ty = m.ty(TypeDef::Struct(
+            Some("dx.types.ResourceProperties".into()),
+            vec![i32t, i32t],
+        ));
+        let arr_ty = m.ty(TypeDef::Array(64, i32t));
+        let lds = m.global("lds", arr_ty, 3);
+        let heap_ty = m.ty(TypeDef::Func(handle_ty, vec![i32t, i32t, i1t, i1t]));
+        let heap = m.function("dx.op.createHandleFromHeap", heap_ty, Some(Attr::ReadNone), false);
+        let ann_ty = m.ty(TypeDef::Func(handle_ty, vec![i32t, handle_ty, props_ty]));
+        let ann = m.function("dx.op.annotateHandle", ann_ty, Some(Attr::ReadNone), false);
+        let raw_ty = m.ty(TypeDef::Func(resret_i, vec![i32t, handle_ty, i32t, i32t, i8t, i32t]));
+        let raw_load = m.function("dx.op.rawBufferLoad.i32", raw_ty, Some(Attr::ReadOnly), false);
+        let store_ty = m.ty(TypeDef::Func(
+            voidt,
+            vec![i32t, handle_ty, i32t, i32t, i32t, i32t, i32t, i32t, i8t, i32t],
+        ));
+        let raw_store = m.function("dx.op.rawBufferStore.i32", store_ty, Some(Attr::NoUnwind), false);
+        let bar_ty = m.ty(TypeDef::Func(voidt, vec![i32t, i32t]));
+        let bar = m.function("dx.op.barrier", bar_ty, Some(Attr::NoDuplicate), false);
+        let main_ty = m.ty(TypeDef::Func(voidt, vec![]));
+        m.function("main", main_ty, None, true);
+        let entry = m.new_block();
+        let (k0, k1, k11, k216, k218) = (m.i32(0), m.i32(1), m.i32(11), m.i32(216), m.i32(218));
+        let k_uav = m.i32(11 | 0x1000);
+        let no = m.bool(false);
+        let h0 = m.call(entry, heap, vec![k218, k0, no, no]);
+        let h1 = m.call(entry, heap, vec![k218, k1, no, no]);
+        let srv_props = m.aggregate(props_ty, &[k11, k0]);
+        let uav_props = m.aggregate(props_ty, &[k_uav, k0]);
+        let h_srv = m.call(entry, ann, vec![k216, h0, srv_props]);
+        let h_uav = m.call(entry, ann, vec![k216, h1, uav_props]);
+        (FenceKit { m, bar, raw_load, raw_store, h_srv, h_uav, lds }, entry)
+    }
+
+    impl FenceKit {
+        fn barrier(&mut self, b: usize, mode: u32) {
+            let (k80, mode) = (self.m.i32(80), self.m.i32(mode));
+            self.m.call(b, self.bar, vec![k80, mode]);
+        }
+        fn load(&mut self, b: usize, h: V, at: u32) -> V {
+            let i32t = self.m.int(32);
+            let (k139, at, k4) = (self.m.i32(139), self.m.i32(at), self.m.i32(4));
+            let (undef, mask) = (self.m.undef(i32t), self.m.i8(1));
+            let r = self.m.call(b, self.raw_load, vec![k139, h, at, undef, mask, k4]);
+            self.m.extract(b, r, 0)
+        }
+        fn store(&mut self, b: usize, at: u32, v: V) {
+            let i32t = self.m.int(32);
+            let (k140, at, k4) = (self.m.i32(140), self.m.i32(at), self.m.i32(4));
+            let (undef, mask) = (self.m.undef(i32t), self.m.i8(1));
+            let h = self.h_uav;
+            let args = vec![k140, h, at, undef, v, undef, undef, undef, mask, k4];
+            self.m.call(b, self.raw_store, args);
+        }
+        fn lds_at(&mut self, b: usize, at: u32) -> V {
+            let at = self.m.i32(at);
+            self.m.element(b, self.lds, at)
+        }
+        fn modes(&self) -> Vec<i64> {
+            let reached = self.m.reached();
+            let mut out = Vec::new();
+            for (b, blk) in self.m.blocks.iter().enumerate() {
+                if !reached[b] {
+                    continue;
+                }
+                for &id in &blk.body {
+                    if let Op::Call(f, ref args) = self.m.insts[id as usize].op
+                        && V::Func(f) == self.bar
+                    {
+                        out.push(self.m.int_value(args[1]).unwrap());
+                    }
+                }
+            }
+            out
+        }
+    }
+
+    #[test]
+    fn barrier_fences_drop_the_uav_fence_where_it_orders_no_uav_pair() {
+        let build = |passes: u32| {
+            let (mut k, e) = fence_kit();
+            let (h_srv, h_uav) = (k.h_srv, k.h_uav);
+            // B0: only a read-only view and group memory behind it: no UAV fence.
+            let x = k.load(e, h_srv, 0);
+            let p0 = k.lds_at(e, 0);
+            k.m.store(e, p0, x);
+            k.barrier(e, 11);
+            // B1: a view store behind, a view read ahead: kept.
+            let y = k.m.load(e, p0);
+            k.store(e, 0, y);
+            k.barrier(e, 11);
+            // B2: a view read behind, only group memory ahead: no UAV fence.
+            let z = k.load(e, h_uav, 4);
+            k.barrier(e, 11);
+            let p1 = k.lds_at(e, 1);
+            k.m.store(e, p1, z);
+            // B3: the sync and the UAV fence alone: it keeps a (group-memory) fence to stay valid.
+            k.barrier(e, 3);
+            k.m.terminate(e, Term::Ret);
+            k.m.optimise(passes);
+            k.m.write();
+            k.modes()
+        };
+        assert_eq!(build(BARRIER_FENCES), [9, 11, 9, 9]);
+        assert_eq!(build(MODULE & !BARRIER_FENCES), [11, 11, 11, 3], "without the pass the fences stay");
+    }
+
+    #[test]
+    fn barrier_fences_keep_the_fence_a_loop_back_edge_needs() {
+        let (mut k, e) = fence_kit();
+        let hdr = k.m.new_block();
+        let exit = k.m.new_block();
+        let i32t = k.m.int(32);
+        k.m.terminate(e, Term::Br(hdr));
+        // hdr: barrier, a group-memory read, then a view store: the store comes round to the
+        // barrier on the back edge and the next round's store follows it.
+        let iv = k.m.phi(hdr, i32t);
+        k.barrier(hdr, 11);
+        let p0 = k.lds_at(hdr, 0);
+        let v = k.m.load(hdr, p0);
+        k.store(hdr, 0, v);
+        let one = k.m.i32(1);
+        let next = k.m.bin(hdr, Bin::Add, iv, one);
+        let four = k.m.i32(4);
+        let cont = k.m.cmp(hdr, pred::IULT, next, four);
+        let zero = k.m.i32(0);
+        k.m.set_phi(iv, vec![(zero, e), (next, hdr)]);
+        k.m.terminate(hdr, Term::CondBr(cont, hdr, exit));
+        // exit: a barrier with only stores behind it and nothing ahead.
+        k.barrier(exit, 11);
+        k.m.terminate(exit, Term::Ret);
+        k.m.optimise(BARRIER_FENCES);
+        assert_eq!(k.modes(), [11, 9]);
+        k.m.write();
     }
 
     // Upstream #3758 / #3883 tests (larpcity/larp), on the merged passes (here

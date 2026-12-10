@@ -238,6 +238,8 @@ pub fn loop_report() -> bool {
 ///   134217728 title memory read field by field: page lookups of the fields
 ///   of an aligned node as one lookup, the paths of reads that cannot cross
 ///   a page left out, and a page fault noted again noted once.
+///   536870912 group barriers keep their UAV fence only where it orders a UAV
+///   access before them against one after them.
 ///   1073741824 sound float facts for 512 beyond arithmetic (a `sampleCmp*`
 ///   result is in [0, 1] and never NaN; `max(x, +0.0)` with its signed-zero
 ///   fixup reads NaN, -0.0 and +0.0 alike).
