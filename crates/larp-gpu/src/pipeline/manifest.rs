@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, and this switch
 /// itself.
-const RUNTIME_ONLY: [&str; 28] = [
+const RUNTIME_ONLY: [&str; 30] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -80,6 +80,8 @@ const RUNTIME_ONLY: [&str; 28] = [
     "LARP_TARGETING_DIAG",
     "LARP_LOOK_STAMP",
     "LARP_LOOKDIAG",
+    "LARP_DETILE_BANDS",
+    "LARP_RT_FAST_TRACE",
 ];
 /// Nor do those with these prefixes (the bench routes move the player and
 /// the clock, never a pipeline).
@@ -113,7 +115,7 @@ const PLACES: [&str; 11] = [
 /// `docs/switches.md`). Moving one to `RUNTIME_ONLY` changes the identity of
 /// every manifest made with it set, so it is a decision, not a tidy-up.
 #[cfg_attr(not(test), allow(dead_code))]
-const MANIFEST_AFFECTING: [&str; 173] = [
+const MANIFEST_AFFECTING: [&str; 174] = [
     "LARP_AFTERMATH",
     "LARP_AFTERMATH_PATH",
     "LARP_ALIAS_POOL_DUMP",
@@ -270,6 +272,7 @@ const MANIFEST_AFFECTING: [&str; 173] = [
     "LARP_SL_HUDLESS_COMPOSE",
     "LARP_SL_TAG_BACKBUFFER",
     "LARP_SPIN_PARK",
+    "LARP_STATIC_SAMPLERS_ALL",
     "LARP_STREAMED_FINAL_CHECK",
     "LARP_STREAMLINE_LOG",
     "LARP_STREAMLINE_VERIFY",
@@ -610,8 +613,9 @@ struct Parts {
     driver: Option<u32>,
     blackwell: bool,
     /// What the static samplers' places in a name are this run
-    /// (`super::samplers::identity`): the list's, none, or this run's own.
-    samplers: &'static [u8],
+    /// (`super::samplers::identity`): the list's, as many of them as were
+    /// placed, or unordered.
+    samplers: Vec<u8>,
     /// The loaded D3D12 runtime's modules: path, size and time.
     modules: [Vec<u8>; 2],
     /// The `LARP_` and `VKD3D_` variables that may change a description.
@@ -636,7 +640,7 @@ impl Parts {
         driver.extend_from_slice(&self.driver.unwrap_or(0).to_le_bytes());
         driver.push(u8::from(self.blackwell));
         part(&driver);
-        part(self.samplers);
+        part(&self.samplers);
         for module in &self.modules {
             part(module);
         }
@@ -867,7 +871,7 @@ mod tests {
             replacements: [3; 32],
             driver: Some(61664),
             blackwell: false,
-            samplers: b"title places",
+            samplers: b"title places".to_vec(),
             modules: [b"d3d12.dll: C:/w/d3d12.dll".to_vec(), b"D3D12Core.dll: not loaded".to_vec()],
             env: vec![(b"LARP_X".to_vec(), b"1".to_vec())],
         }
@@ -923,9 +927,11 @@ mod tests {
             ("driver version", |p| p.driver = Some(61665)),
             ("driver unknown", |p| p.driver = None),
             ("blackwell", |p| p.blackwell = true),
-            // The static samplers' places: a refused list, or no order kept.
-            ("samplers refused", |p| p.samplers = b"this run's places"),
-            ("samplers unordered", |p| p.samplers = b"unordered"),
+            // The static samplers' places: part of the list, or no order kept.
+            ("samplers in part", |p| {
+                p.samplers.extend(25u32.to_le_bytes())
+            }),
+            ("samplers unordered", |p| p.samplers = b"unordered".to_vec()),
             ("d3d12", |p| p.modules[0].push(b'!')),
             ("d3d12core", |p| p.modules[1] = b"D3D12Core.dll: C:/w/D3D12Core.dll".to_vec()),
             ("env value", |p| p.env[0].1 = b"2".to_vec()),
