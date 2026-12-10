@@ -410,6 +410,8 @@ pub(crate) fn closing(list: &HostList) {
             COUNTS[3].fetch_add(u64::from(p.layout.tiles()), Relaxed);
         }
     }
+    // Hashes go to the census's own arena (`crate::incr`: no title byte).
+    crate::incr::wrote(list, Some(Vec::new()));
     list.note_gpu_work();
 }
 
@@ -679,6 +681,7 @@ fn record(list: &HostList, g: &Gpu, copies: &Copies) {
     }
     crate::barriers::record_textures(l, &copies.back);
     crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
+    crate::incr::wrote(list, Some(Vec::new()));
     list.note_gpu_work();
     for (from, ..) in &copies.buffers {
         list.keep(from);

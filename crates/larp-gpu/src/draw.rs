@@ -4429,6 +4429,8 @@ impl State {
         self.vrs_bound_host = bound;
         if altered {
             // GPU tile downsample altered descriptor heap, compute root signature, and PSO.
+            // It writes the layer's shading-rate image alone (`crate::incr`).
+            crate::incr::wrote(list, Some(Vec::new()));
             list.note_gpu_work();
             self.host_pipeline = 0;
             self.host_roots[1] = 0;
