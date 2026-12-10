@@ -48,12 +48,19 @@
 //!   ([`forced_address`]).
 //! - Records are in the order the calls returned, across all threads.
 
+pub mod bench;
 pub(crate) mod card;
 mod custom;
 mod methods;
 pub(crate) mod mem;
 pub mod play;
 pub(crate) mod rec;
+pub mod oracle;
+pub mod png;
+pub mod ranges;
+pub mod timing;
+
+pub use bench::Bench;
 
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 

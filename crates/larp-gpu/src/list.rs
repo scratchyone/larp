@@ -3217,6 +3217,9 @@ fn apply_pix_marker_if(this: This, marker: crate::pix::DecodedMarker, forward: b
             }
             host.pix_begin_event(&marker.name);
             open.names.push(marker.name);
+            if crate::replay::replaying() {
+                crate::cardzones::title_records(crate::replay::bench::pass_scope(&open.names));
+            }
         }
         crate::pix::EventKind::EndEvent => {
             let mut open = list.open_events.lock().unwrap_or_else(|e| e.into_inner());
@@ -3226,6 +3229,9 @@ fn apply_pix_marker_if(this: This, marker: crate::pix::DecodedMarker, forward: b
             }
             if open.names.pop().is_some() {
                 host.pix_end_event();
+                if crate::replay::replaying() {
+                    crate::cardzones::title_records(crate::replay::bench::pass_scope(&open.names));
+                }
             }
         }
     }

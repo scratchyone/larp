@@ -111,6 +111,7 @@ pub(crate) fn returned(table: u8, slot: u16, was: u64, got: u64) {
 
 pub(crate) fn frame_presented() {
     FRAMES.fetch_add(1, Ordering::Relaxed);
+    super::bench::presented();
 }
 
 /// Commits `[at, at + len)` (reserved by the player before anything else,

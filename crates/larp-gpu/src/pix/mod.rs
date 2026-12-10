@@ -158,6 +158,11 @@ pub(crate) fn mark_attached() {
 /// for `TRACE` runs only when compiled with the `diagnostics` feature).
 #[inline]
 pub(crate) fn enabled() -> bool {
+    // While a capture plays the title's events name its passes
+    // (`crate::replay::timing`).
+    if crate::replay::replaying() {
+        return true;
+    }
     let f = flags();
     if f & FLAG_DISABLED != 0 {
         return false;
@@ -169,6 +174,9 @@ pub(crate) fn enabled() -> bool {
 /// Whether decoded markers should be forwarded to host D3D12 APIs.
 #[inline]
 pub(crate) fn forward_enabled() -> bool {
+    if crate::replay::replaying() {
+        return true;
+    }
     let f = flags();
     (f & FLAG_DISABLED) == 0 && (f & FLAG_FORWARD) != 0
 }

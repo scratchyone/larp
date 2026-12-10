@@ -301,7 +301,7 @@ pub(crate) fn top_shown() -> Option<u64> {
 
 /// Whether a panel is to be drawn.
 pub(crate) fn shown() -> bool {
-    SHOWN.load(Ordering::Acquire)
+    SHOWN.load(Ordering::Acquire) && !crate::replay::replaying()
 }
 
 /// A cell of the grid before scaling: the smoothed glyph (10 x 18) and a
