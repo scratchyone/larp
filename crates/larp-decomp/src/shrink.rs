@@ -435,7 +435,7 @@ fn dominators(blocks: &[BlockDef]) -> (Vec<usize>, Vec<usize>) {
 pub fn branch_facts(br: &mut Bridge<'_>) -> usize {
     let s = br.snapshot();
     let mut insts = s.insts;
-    let blocks = s.blocks;
+    let mut blocks = s.blocks;
     let n = blocks.len();
     if n < 2 {
         return 0;
@@ -518,7 +518,9 @@ pub fn branch_facts(br: &mut Bridge<'_>) -> usize {
                 }
             }
         }
-        for &i in &blocks[b].body {
+        let body = blocks[b].body.clone();
+        let mut new_body = Vec::with_capacity(body.len());
+        for &i in &body {
             let ty = insts[i as usize].ty;
             let mut op = insts[i as usize].op.clone();
             let use_facts = ty == i1 || matches!(op, OpDef::Select(..));
@@ -571,11 +573,30 @@ pub fn branch_facts(br: &mut Bridge<'_>) -> usize {
             if let Some(v) = folded {
                 alias.insert(i, v);
             }
+            // De Morgan: or(!x, !y) = !and(x, y), and(!x, !y) = !or(x, y) (one not for two)
+            if folded.is_none()
+                && ty == i1
+                && let OpDef::Bin(code @ (10 | 11), Val::Inst(l), Val::Inst(r)) = op
+            {
+                let not_of = |v: u32| match insts[v as usize].op {
+                    OpDef::Bin(12, x, k) if konst(k) == Some(true) => Some(x),
+                    OpDef::Bin(12, k, x) if konst(k) == Some(true) => Some(x),
+                    _ => None,
+                };
+                if let (Some(x), Some(y)) = (not_of(l), not_of(r)) {
+                    insts.push(InstDef { ty: i1, op: OpDef::Bin(if code == 10 { 11 } else { 10 }, x, y) });
+                    let id = insts.len() as u32 - 1;
+                    new_body.push(id);
+                    op = OpDef::Bin(12, Val::Inst(id), kt);
+                    count += 1;
+                }
+            }
             insts[i as usize].op = op;
+            new_body.push(i);
         }
+        blocks[b].body = new_body;
     }
     // phis read values defined anywhere: resolve aliases once more; terminators too
-    let mut blocks = blocks;
     for b in 0..n {
         for &ph in &blocks[b].phis.clone() {
             if let OpDef::Phi(xs) = &mut insts[ph as usize].op {
