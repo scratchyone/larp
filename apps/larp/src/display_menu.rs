@@ -678,7 +678,9 @@ unsafe fn build_item(base: usize, meta: &DisplayMenu, spec: &ItemSpec) -> Option
         ((addr + 0x20) as *mut u32).write(spec.desc_hash);
         ((addr + 0x2C) as *mut u32).write(spec.item_id);
         ((addr + 0x38) as *mut u8).write(0);
-        ((addr + 0x39) as *mut u8).write(1);
+        // `Enabled` (+0x39): a row an environment variable fixes is shown
+        // disabled, the title's own way, and cannot be changed.
+        ((addr + 0x39) as *mut u8).write(u8::from(!larp_hle::settings::setting_locked(spec.key)));
         ((addr + 0x58) as *mut u32).write(spec.item_id);
 
         match spec.kind {

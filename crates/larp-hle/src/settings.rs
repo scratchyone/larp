@@ -920,10 +920,24 @@ pub fn get_setting_choice(key: &str) -> Option<usize> {
     let guard = state();
     let s = guard.as_ref()?;
     let opt = s.opts.iter().find(|o| o.def.key == key)?;
+    // A row an environment variable fixes shows that variable's value, as F10 does.
+    if let Some((_, value)) = &opt.env {
+        return Some(opt.def.choices.iter().position(|c| c.value == *value).map_or(0, |i| i + 1));
+    }
     Some(match opt.wanted {
         None => 0,
         Some(i) => i + 1,
     })
+}
+
+/// Whether an environment variable fixes `key` for this run: F10 refuses to
+/// change such a row, and so does [`set_setting_choice`].
+pub fn setting_locked(key: &str) -> bool {
+    let guard = state();
+    guard
+        .as_ref()
+        .and_then(|s| s.opts.iter().find(|o| o.def.key == key))
+        .is_some_and(|o| o.env.is_some())
 }
 
 /// Applies and persists a choice index (`0` = default, `1..=len` = explicit
@@ -938,6 +952,9 @@ pub fn set_setting_choice(key: &str, idx: usize) -> bool {
     let Some(pos) = s.opts.iter().position(|o| o.def.key == key) else {
         return false;
     };
+    if s.opts[pos].env.is_some() {
+        return false;
+    }
     let max_idx = s.opts[pos].def.choices.len();
     if idx > max_idx {
         return false;
