@@ -600,6 +600,24 @@ pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'stati
     LAYERS.with(|l| l.borrow_mut().push(layer));
 }
 
+/// A further mark in `list`, a list of the layer's own that [`layer`] began
+/// and that is not closed yet: the work recorded from here on goes under
+/// `name`. Only while a capture records the list: the sums' lists keep a
+/// timestamp for one mark alone.
+pub(crate) fn layer_mark(list: &ID3D12GraphicsCommandList, name: &'static str) {
+    if !on() || !crate::gpuprof::recording() {
+        return;
+    }
+    let at = list.as_raw() as usize;
+    LAYERS.with(|layers| {
+        if let Some(layer) = layers.borrow().iter().rev().find(|x| x.list == at && x.zones.marks().closed == 0)
+            && layer.zones.marks().capture.is_some()
+        {
+            marked(list, &layer.zones, key(name), None, Cow::Borrowed(name), || None);
+        }
+    });
+}
+
 /// Before `list`, a list of the layer's own that [`layer`] began, is
 /// closed: [`close`] for it.
 pub(crate) fn layer_close(list: &ID3D12GraphicsCommandList) {

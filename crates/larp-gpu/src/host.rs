@@ -4337,6 +4337,17 @@ fn record_plane_pass(
 /// write it: textures of one size in one format family, which the host
 /// copies as they are; or, for the twin of a stencil plane, that plane
 /// alone and whole, through the twin's buffer.
+/// What the card's time in the present's pass that makes DLSS-G's
+/// interface (`crate::uicolour`) goes under, in the present's list.
+pub(crate) const CARD_INTERFACE: &str = "layer: the present's interface picture (UIColorAndAlpha)";
+
+/// What the card's time in a depth texture's copy into its colour twin goes
+/// under (`crate::cardzones`).
+pub(crate) const TWIN_IN: &str = "layer: depth textures into their twins";
+/// What the card's time in a twin's copy and pass back into its depth
+/// texture goes under.
+pub(crate) const TWIN_OUT: &str = "layer: twins back into their depth textures";
+
 fn record_twin_copy(
     list: &ID3D12GraphicsCommandList,
     depth: &crate::resource::HostTexture,
@@ -14247,7 +14258,7 @@ impl HostList {
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
             named.entry(std::sync::Arc::as_ptr(depth) as usize).or_insert_with(|| Named::of(depth)).write = true;
         }
-        crate::cardzones::own(self, "layer: depth textures and their twins");
+        crate::cardzones::own(self, if colour { TWIN_IN } else { TWIN_OUT });
         self.own_use(&twin.colour, if colour { COPY_DEST } else { COPY_SOURCE });
         record_twin_copy(&self.list, depth, twin, sub, colour);
         self.own_use(&twin.colour, UNORDERED_ACCESS);
@@ -19686,6 +19697,7 @@ impl Host {
                             D3D12_RESOURCE_STATE_COPY_SOURCE,
                         )]);
                     }
+                    crate::cardzones::layer_mark(list, CARD_INTERFACE);
                     let made = hudless_output.interface(self, list, [width, height], texture, bare, under, panels);
                     if panels.is_some() {
                         list.ResourceBarrier(&[transition(

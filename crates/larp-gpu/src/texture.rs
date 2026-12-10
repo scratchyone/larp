@@ -189,6 +189,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         D3D12_RESOURCE_STATE_COPY_DEST,
     );
     crate::formatviews::add(crate::formatviews::N::Copies, 1);
+    crate::cardzones::own(list, CARD_ALIAS);
     #[cfg(feature = "diagnostics")]
     list.note_op(|| format!("alias copy of {source:?} into {placed:?}"));
     // The timing run's slowest programs: what this copy moves.
@@ -247,6 +248,10 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     list.keep(&through.buffer);
     true
 }
+
+/// What the card's time in [`alias`]'s copies through a buffer goes under
+/// (`crate::cardzones`).
+pub(crate) const CARD_ALIAS: &str = "layer: format views' copies through a buffer";
 
 /// A host copy or resolve writes `resource`: its contents are on the host,
 /// not in title memory, which stays as it was (a flag on the resource,

@@ -787,6 +787,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_layers_own_passes_named_since_build_13_go_where_their_work_is() {
+        assert_eq!(Category::of(None, crate::hudless::CARD_HDR_SCENE), Category::FrameGeneration);
+        assert_eq!(Category::of(None, crate::texture::CARD_ALIAS), Category::Copies);
+        assert_eq!(Category::of(None, crate::host::TWIN_IN), Category::Other);
+        assert_eq!(Category::of(None, crate::host::TWIN_OUT), Category::Other);
+        assert_eq!(Category::of(None, crate::host::CARD_INTERFACE), Category::Present);
+    }
+
+    #[test]
     fn the_titles_work_after_its_upscaler_is_not_counted_as_dlss() {
         assert_eq!(Category::of(None, crate::cardzones::AFTER_UPSCALER), Category::Other);
         assert_eq!(Category::of(None, "layer: upscaler (DLSS-RR)"), Category::Upscale);
