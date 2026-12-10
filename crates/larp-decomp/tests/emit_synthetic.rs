@@ -136,7 +136,7 @@ fn alu_program() -> Function {
     let s = b.op(Op::IAdd, Ty::I32, &[x, y]);
     let sh = b.op(Op::Shl, Ty::I32, &[s, y]);
     let e = b.op(Op::Bfe { signed: false }, Ty::I32, &[sh, y, y]);
-    let hi = b.op(Op::IMul { hi: true, signed: false }, Ty::I32, &[e, x]);
+    let hi = b.op(Op::IMul { hi: false, signed: false }, Ty::I32, &[e, x]);
     let c = b.op(Op::AddCarry, Ty::I1, &[hi, x]);
     let f = b.op(Op::IToF { signed: false }, Ty::F32, &[hi]);
     let half = b.kf(0.5);
@@ -217,6 +217,7 @@ fn new_features_show_in_the_interface_diff() {
     let as64 = b.op(Op::Bitcast, Ty::I64, &[vec]);
     let back = b.op(Op::Bitcast, Ty::v(Scalar::F16, 4), &[as64]);
     let _ = b.op(Op::Extract(3), Ty::F16, &[back]);
+    let _ = b.op(Op::IMul { hi: true, signed: true }, Ty::I32, &[x, x]);
     let c = reference_container();
     let reference = larp_shader::emit::translate(&c).unwrap();
     let cand = candidate_alu(&c, b.finish(), At::AfterCleanUp).expect("candidate");
