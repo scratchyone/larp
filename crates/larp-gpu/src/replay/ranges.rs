@@ -237,7 +237,8 @@ fn starts(arg: &[u16], s: &str) -> bool {
 /// global one), `--frames`, `--repeat` and `--out` take a value, as the
 /// next argument or after `=`.
 pub fn peek_replay_dir(line: &[u16], out: &mut [u16]) -> Option<usize> {
-    const TAKES_VALUE: [&str; 5] = ["--lang", "--frames", "--repeat", "--out", "--repeat-index"];
+    const TAKES_VALUE: [&str; 9] =
+        ["--lang", "--frames", "--repeat", "--out", "--repeat-index", "--micro", "--micro-arm", "--micro-reps", "--micro-base"];
     let mut at = 0;
     next_arg(line, &mut at, out)?;
     let mut in_replay = false;
@@ -714,6 +715,7 @@ mod tests {
         assert_eq!(peek("larp.exe run game.exe replay"), None);
         assert_eq!(peek("larp.exe replay-diff a b"), None);
         assert_eq!(peek("larp.exe replay --frames 0:4"), None);
+        assert_eq!(peek(r#"larp.exe replay --micro "frame=1,nth=3" --micro-arm pre --micro-reps 9 --micro-base b cap"#), Some("cap".into()));
         assert_eq!(peek("larp.exe"), None);
     }
 

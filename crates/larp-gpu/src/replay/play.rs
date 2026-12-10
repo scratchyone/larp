@@ -126,6 +126,11 @@ pub(crate) fn returned(table: u8, slot: u16, was: u64, got: u64) {
     }
 }
 
+/// Presents played so far: the frame the next call is in.
+pub(crate) fn frames() -> u64 {
+    FRAMES.load(Ordering::Relaxed)
+}
+
 pub(crate) fn frame_presented() {
     FRAMES.fetch_add(1, Ordering::Relaxed);
     if crate::host::replay_hide_window() {
@@ -298,11 +303,26 @@ pub fn play(dir: &std::path::Path, options: &Options) -> anyhow::Result<Report> 
             report(|rep| *rep.notes.entry("references not played (objects kept)").or_default() += 1);
             continue;
         }
+        let mut last = None;
+        if super::micro::on() {
+            let list = matches!(r.table, rec::T_LIST | rec::T_NEWER_LIST)
+                .then(|| r.payload.get(..8).map_or(0, |b| u64::from_le_bytes(b.try_into().unwrap_or_default())))
+                .unwrap_or(0);
+            super::micro::playing(list, r.seq);
+            match super::micro::step(r.table, r.slot, r.payload) {
+                super::micro::Step::Play => {}
+                super::micro::Step::Skip => {
+                    report(|rep| *rep.notes.entry("micro: records of the cut list after the call (skipped)").or_default() += 1);
+                    continue;
+                }
+                super::micro::Step::Last(payload) => last = Some(payload),
+            }
+        }
         calls += 1;
         *PLAYING.lock().unwrap_or_else(|e| e.into_inner()) = (r.seq, r.table, r.slot);
         let blocks = pending.remove(&r.thread).unwrap_or_default();
         BLOCKS.with(|b| *b.borrow_mut() = blocks);
-        let mut rd = Rd::new(r.payload);
+        let mut rd = Rd::new(last.as_deref().unwrap_or(r.payload));
         if let Err(why) = super::methods::play(r.table, r.slot, &mut rd) {
             report(|rep| {
                 let e = rep.failed.entry((r.table, r.slot)).or_insert((0, why));
@@ -312,6 +332,10 @@ pub fn play(dir: &std::path::Path, options: &Options) -> anyhow::Result<Report> 
         let left = BLOCKS.with(|b| std::mem::take(&mut *b.borrow_mut()));
         if !left.is_empty() {
             report(|rep| rep.blocks_left += left.len() as u64);
+        }
+        if last.is_some() {
+            tracing::info!(seq = r.seq, "replay micro: the cut list's submission played; the player stops");
+            break;
         }
         if options.last_frame != 0 && FRAMES.load(Ordering::Relaxed) >= options.last_frame {
             break;

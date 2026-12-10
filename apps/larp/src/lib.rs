@@ -186,6 +186,34 @@ enum Command {
         /// Which repeat this process plays (set when it runs itself again).
         #[arg(long, default_value_t = 0, hide = true)]
         repeat_index: u32,
+        /// Micro-bench (HOME-3151): the calls to take, `;` between them:
+        /// `frame=F,nth=N[,kind=dispatch|draw|indexed|mesh]` or
+        /// `program=<16 hex>[,occurrence=K][,frame=F]`; `list` writes
+        /// `calls.tsv` of every call played instead.
+        #[arg(long, value_name = "SELECTORS")]
+        micro: Option<String>,
+        /// What is done at the call: `time` (repeat it, timed), `pre` (cut
+        /// the frame before it and hash the card's state) or `run` (the same
+        /// after running it once).
+        #[arg(long, default_value = "time")]
+        micro_arm: String,
+        /// Timed runs of the call (`time`).
+        #[arg(long, default_value_t = 1000)]
+        micro_reps: u32,
+        /// A `pre` arm's output: a `run` arm keeps the bytes of the pieces
+        /// that differ from it (`micro.pack`).
+        #[arg(long)]
+        micro_base: Option<PathBuf>,
+    },
+    /// Compare micro-bench outputs (`larp replay --micro`): a `pre` output
+    /// then `run` outputs (what each wrote, and whether all left the same
+    /// card state, byte for byte), or `time` outputs (median, p10, p90 per
+    /// call). Exits 0 when the runs are the same, 2 when not.
+    ReplayMicroDiff {
+        dirs: Vec<PathBuf>,
+        /// Where the report goes (default: printed only).
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
     /// Compare two replay outputs, or one and a capture's `golden/`: hashes
     /// per frame and key, pictures pixel by pixel, card time per pass.
@@ -333,9 +361,11 @@ fn run_cli_code() -> Result<i32> {
             }
             translate::run(paths, validate, pipelines, list, jobs.map(std::num::NonZeroUsize::get))
         }
-        Command::Replay { dir, frames, repeat, out, repeat_index } => {
-            return replay::run(&dir, frames, repeat, out, repeat_index);
+        Command::Replay { dir, frames, repeat, out, repeat_index, micro, micro_arm, micro_reps, micro_base } => {
+            let micro = micro.map(|m| replay::micro_plan(&m, &micro_arm, micro_reps, micro_base)).transpose()?;
+            return replay::run(&dir, frames, repeat, out, repeat_index, micro);
         }
+        Command::ReplayMicroDiff { dirs, out } => return replay::micro_diff(&dirs, out),
         Command::ReplayDiff { a, b, out, top } => return replay::diff(&a, &b, out, top),
         Command::Run {
             exe,

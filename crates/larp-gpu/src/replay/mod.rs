@@ -54,6 +54,7 @@ mod custom;
 mod gate;
 mod methods;
 pub(crate) mod mem;
+pub mod micro;
 pub mod play;
 pub(crate) mod rec;
 pub(crate) mod side;

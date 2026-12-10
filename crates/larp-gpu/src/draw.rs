@@ -2583,6 +2583,7 @@ pub(crate) fn batch_signature_made(ok: bool) {
 #[inline]
 fn batching() -> bool {
     !cfg!(feature = "diagnostics")
+        && !crate::replay::micro::on()
         && crate::perf_flags::opt_draw_batch()
         && !BATCH_TRIPPED.load(Ordering::Relaxed)
 }
@@ -6086,7 +6087,8 @@ impl State {
         list.note_program(|| format!("dispatch {}", p.name));
         #[cfg(feature = "diagnostics")]
         let recorded = self.record_before(list, true, || format!("dispatch {x}x{y}x{z}"));
-        match p.group_base {
+        let micro = crate::replay::micro::Kind::Dispatch;
+        crate::replay::micro::call(list, self.pipeline, micro, [x, y, z, 0, 0], || match p.group_base {
             Some((param, dword)) if x > crate::indirect::PART => {
                 // More than the host runs in one dimension: in parts.
                 // SAFETY: an open list with everything set; the parameter
@@ -6100,7 +6102,6 @@ impl State {
                     }
                     list.list.SetComputeRoot32BitConstant(param, 0, dword);
                 }
-                self.sent.forget(true, param);
             }
             _ => match &rays {
                 // SM 6.9 Shader Execution Reordering: the program's ray generation build.
@@ -6108,6 +6109,11 @@ impl State {
                 // SAFETY: an open list with everything set.
                 None => unsafe { list.list.Dispatch(x, y, z) },
             },
+        });
+        if let Some((param, _)) = p.group_base
+            && x > crate::indirect::PART
+        {
+            self.sent.forget(true, param);
         }
         list.note_gpu_work();
         self.invalidate_vrs_image();
@@ -6992,7 +6998,8 @@ impl State {
             #[cfg(feature = "diagnostics")]
             let recorded = self.record_before(list, false, || format!("mesh {x}"));
             // SAFETY: an open list7 (inherits ID3D12GraphicsCommandList6) with everything set.
-            unsafe { list.list7.DispatchMesh(x, 1, 1) };
+            let micro = crate::replay::micro::Kind::Mesh;
+            crate::replay::micro::call(list, self.pipeline, micro, [x, 1, 1, 0, 0], || unsafe { list.list7.DispatchMesh(x, 1, 1) });
             list.note_gpu_work();
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
@@ -8992,10 +8999,10 @@ impl State {
                 viewports(list, &[viewport]);
             }
             // SAFETY: an open list with everything set.
-            unsafe {
-                list.list
-                    .DrawInstanced(count, instances, from, first_instance)
-            };
+            let micro = crate::replay::micro::Kind::Draw;
+            crate::replay::micro::call(list, self.pipeline, micro, [count, instances, from, first_instance, 0], || unsafe {
+                list.list.DrawInstanced(count, instances, from, first_instance)
+            });
             list.note_gpu_work();
             let hudless = crate::hudless::wanted();
             if hudless {
@@ -9306,10 +9313,11 @@ impl State {
                 viewports(list, &[viewport]);
             }
             // SAFETY: an open list with everything set.
-            unsafe {
-                list.list
-                    .DrawIndexedInstanced(indices, instances, first, base, first_instance)
-            };
+            let micro = crate::replay::micro::Kind::Indexed;
+            let args = [indices, instances, first, base as u32, first_instance];
+            crate::replay::micro::call(list, self.pipeline, micro, args, || unsafe {
+                list.list.DrawIndexedInstanced(indices, instances, first, base, first_instance)
+            });
             list.note_gpu_work();
             if hud.is_some() {
                 scissors(list, &self.scissors);

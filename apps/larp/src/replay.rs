@@ -12,7 +12,42 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use larp_gpu::replay::{oracle, png, timing};
+use larp_gpu::replay::{micro, oracle, png, timing};
+
+/// Frames a `--micro list` (or a program selector with no frame) plays
+/// when `--frames` does not say.
+const MICRO_LIST_FRAMES: u64 = 5;
+
+/// The micro-bench's plan from `larp replay --micro ...`.
+pub(crate) fn micro_plan(selectors: &str, arm: &str, reps: u32, base: Option<PathBuf>) -> Result<micro::Plan> {
+    let arm = micro::Arm::parse(arm).ok_or_else(|| anyhow::anyhow!("replay: --micro-arm is time, pre or run (or --micro list), not {arm:?}"))?;
+    let (arm, selectors) = if selectors.trim() == "list" { (micro::Arm::List, Vec::new()) } else { (arm, micro::parse_selectors(selectors)?) };
+    anyhow::ensure!(arm != micro::Arm::List || selectors.is_empty(), "replay: the list arm is written --micro list");
+    anyhow::ensure!(
+        !matches!(arm, micro::Arm::Pre | micro::Arm::Run) || selectors.len() == 1,
+        "replay: a pre or run arm takes one call (it cuts the frame there)"
+    );
+    anyhow::ensure!(reps >= 1, "replay: --micro-reps is at least 1");
+    if let Some(b) = &base {
+        anyhow::ensure!(b.join("micro-oracle.tsv").is_file(), "replay: {} has no micro-oracle.tsv (a pre arm's output)", b.display());
+    }
+    Ok(micro::Plan { selectors, arm, reps, base })
+}
+
+/// `larp replay-micro-diff`: a pre output then run outputs, or time outputs.
+pub(crate) fn micro_diff(dirs: &[PathBuf], out: Option<PathBuf>) -> Result<i32> {
+    anyhow::ensure!(dirs.len() >= 2, "replay-micro-diff: two or more outputs");
+    let (text, same) = if dirs[0].join("micro-oracle.tsv").is_file() {
+        micro::compare(&dirs[0], &dirs[1..])?
+    } else {
+        (micro::timing_compare(dirs)?, true)
+    };
+    print!("{text}");
+    if let Some(out) = out {
+        std::fs::write(&out, &text).with_context(|| format!("writing {}", out.display()))?;
+    }
+    Ok(if same { 0 } else { 2 })
+}
 
 /// `[first, end)` from `a:b`, or one frame from `a`.
 pub(crate) fn parse_frames(text: &str) -> Result<(u64, u64), String> {
@@ -44,6 +79,7 @@ pub(crate) fn run(
     repeat: u32,
     out: Option<PathBuf>,
     repeat_index: u32,
+    micro: Option<micro::Plan>,
 ) -> Result<i32> {
     use larp_gpu::replay::ranges;
     anyhow::ensure!(dir.is_dir(), "replay: {} is not a capture folder", dir.display());
@@ -68,6 +104,22 @@ pub(crate) fn run(
         Err(e) => tracing::warn!(%e, "replay: the run's settings could not be read; this process's own hold"),
     }
     prepare()?;
+    if let Some(plan) = micro {
+        anyhow::ensure!(repeat <= 1, "replay: --micro plays once (run it again for another sample)");
+        let options = larp_gpu::replay::play::Options {
+            last_frame: frames.map(|(_, end)| end).or(plan.last_frame()).unwrap_or(MICRO_LIST_FRAMES),
+            trim: std::env::var_os("LARP_REPLAY_TRIM").is_some_and(|v| v == "1"),
+        };
+        micro::start(plan, &out)?;
+        let played = larp_gpu::replay::play::play(dir, &options);
+        let summary = micro::finish(&out);
+        let report = played?;
+        let text = report.text();
+        std::fs::write(out.join("play.txt"), &text)?;
+        let summary = summary?;
+        print!("{text}{}", summary.text);
+        return Ok(if summary.ok { 0 } else { 3 });
+    }
     larp_gpu::replay::bench::start(&out, frames, repeat_index)?;
     // `LARP_REPLAY_VERIFY=1`: the seed against the capture's card.pack, and
     // each frame against its golden oracle (`verify.tsv`).
