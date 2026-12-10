@@ -245,28 +245,28 @@ fn last_second() -> Option<Second> {
 
 pub(crate) use sampler::frame;
 
-mod figures {
+pub(crate) mod figures {
     /// The lows and percentiles have a figure from this many frames on.
-    pub(super) const LOWS_LEAST: usize = 100;
+    pub(crate) const LOWS_LEAST: usize = 100;
 
     /// A window of frames' times summed up, all in milliseconds.
     #[derive(Debug, Clone, Copy, PartialEq)]
-    pub(super) struct FrameStats {
-        pub(super) mean: f32,
+    pub(crate) struct FrameStats {
+        pub(crate) mean: f32,
         /// The time 95% (99%) of the frames are no longer than.
-        pub(super) p95: f32,
-        pub(super) p99: f32,
+        pub(crate) p95: f32,
+        pub(crate) p99: f32,
         /// The mean time of the slowest hundredth (thousandth) of the
         /// frames, at least one: the "1% low" ("0.1% low") as a time.
-        pub(super) low1: f32,
-        pub(super) low01: f32,
-        pub(super) longest: f32,
+        pub(crate) low1: f32,
+        pub(crate) low01: f32,
+        pub(crate) longest: f32,
     }
 
     /// `times` (milliseconds, reordered) summed up; none under
     /// [`LOWS_LEAST`] frames. Linear in the frames: only the slowest
     /// twentieth is sorted.
-    pub(super) fn frame_stats(times: &mut [f32]) -> Option<FrameStats> {
+    pub(crate) fn frame_stats(times: &mut [f32]) -> Option<FrameStats> {
         let n = times.len();
         if n < LOWS_LEAST {
             return None;
@@ -387,7 +387,7 @@ mod figures {
     /// of its last dispatch (none before the first): `DLSS RR` with the
     /// preset asked for (unless the default), `DLSS SR`, or the
     /// upscaler's own name.
-    pub(super) fn upscaler(name: &str, rr: Option<bool>, rr_preset: &str, sizes: [u32; 4]) -> (String, Option<String>) {
+    pub(crate) fn upscaler(name: &str, rr: Option<bool>, rr_preset: &str, sizes: [u32; 4]) -> (String, Option<String>) {
         let named = match (name, rr) {
             ("DLSS", Some(true)) if rr_preset != "default" => format!("DLSS RR  preset {rr_preset}"),
             ("DLSS", Some(true)) => "DLSS RR".to_owned(),

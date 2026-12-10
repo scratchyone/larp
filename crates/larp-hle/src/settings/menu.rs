@@ -265,7 +265,7 @@ fn on_page(s: &State, page: usize) -> Vec<usize> {
     // The first page ends with the menu's style (the way to the new look) and
     // the export and import of the settings.
     if page == TAB_PICTURE {
-        list.extend([STYLE_ROW, EXPORT_ROW, IMPORT_ROW]);
+        list.extend([BENCH_ROW, STYLE_ROW, EXPORT_ROW, IMPORT_ROW]);
     }
     list
 }
@@ -275,10 +275,50 @@ const STYLE_ROW: usize = usize::MAX;
 /// The settings export and import, rows of the classic panel after the style.
 const EXPORT_ROW: usize = usize::MAX - 1;
 const IMPORT_ROW: usize = usize::MAX - 2;
+/// The built-in benchmark's row, before the style.
+const BENCH_ROW: usize = usize::MAX - 3;
 
 /// Whether a row of a page is one of these and no option.
 fn special(o: usize) -> bool {
-    o >= IMPORT_ROW
+    o >= BENCH_ROW
+}
+
+/// The benchmark's row pressed (either look; the native settings page's
+/// "Run benchmark" asks [`crate::benchroute::benchmark::request`] the same
+/// way): cancels the run under way, or starts one and closes the menu so
+/// that nothing of it is in the picture.
+pub(super) fn benchmark_pressed(s: &mut State) {
+    use crate::benchroute::benchmark;
+    if benchmark::running() {
+        benchmark::cancel();
+        s.menu.note = Some(larp_core::i18n::text("bench.menu.cancelled").to_owned());
+        return;
+    }
+    match benchmark::request(None, super::snapshot_of(s)) {
+        Ok(()) => close(s),
+        Err(why) => s.menu.note = Some(why),
+    }
+}
+
+/// The benchmark's row's value: run, cancel, or not there.
+pub(super) fn benchmark_value() -> &'static str {
+    use crate::benchroute::benchmark;
+    larp_core::i18n::text(if !benchmark::available() {
+        "bench.menu.unavailable"
+    } else if benchmark::running() {
+        "bench.menu.cancel"
+    } else {
+        "bench.menu.run"
+    })
+}
+
+/// What the benchmark's row does, with its length.
+pub(super) fn benchmark_about() -> String {
+    use crate::benchroute::benchmark;
+    larp_core::i18n::format(
+        "bench.menu.about",
+        &[&benchmark::DEFAULT_ROUTE, &(benchmark::warmup_s() + benchmark::measure_s()).round()],
+    )
 }
 
 /// Where `pick` stands in an option's picks: the default first.
@@ -488,6 +528,16 @@ fn input_on(s: &mut State, held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool 
 
     let pressed = held & !s.menu.held;
     s.menu.held = held;
+    // The benchmark's results screen, over the game with the menu closed:
+    // the title gets no input until it is closed (Enter, Escape, F10; A or
+    // B on a pad), and nothing held then reaches it after.
+    if !s.menu.open && larp_gpu::benchrec::showing() {
+        if pressed & (CONFIRM | BACK | TOGGLE) != 0 {
+            larp_gpu::benchrec::close();
+            s.menu.swallow = Some(Swallow::start(held, pad_buttons, raw_vks, now));
+        }
+        return true;
+    }
     if pressed & FIRST_PERSON != 0
         && let Some(o) = s.opts.iter().position(|o| o.def.target == Target::FirstPerson)
     {
@@ -595,6 +645,10 @@ fn act_on(s: &mut State, act: u32) {
     }
     if o == EXPORT_ROW && act & CONFIRM != 0 {
         s.menu.note = Some(share::export(s));
+        return;
+    }
+    if o == BENCH_ROW && act & CONFIRM != 0 {
+        benchmark_pressed(s);
         return;
     }
     if o == IMPORT_ROW && act & CONFIRM != 0 {
@@ -1282,6 +1336,7 @@ fn show_classic(s: &State) {
         if special(o) {
             let tone = if selected { Tone::Heading } else { Tone::Text };
             let (label, value, when) = match o {
+                BENCH_ROW => ("bench.menu.label", "", "menu.when.now"),
                 STYLE_ROW => ("look.menu_style.label", "look.menu_style.classic", "menu.when.now"),
                 EXPORT_ROW => ("look.share.export.label", "look.share.export.value", "menu.when.now"),
                 _ => ("look.share.import.label", "look.share.import.value", "menu.when.now"),
@@ -1290,7 +1345,11 @@ fn show_classic(s: &State) {
                 if selected { Band::Selected } else { Band::Plain },
                 vec![
                     span(LABEL_AT, larp_core::i18n::text(label), tone),
-                    span(VALUE_AT, larp_core::i18n::text(value), Tone::Value),
+                    span(
+                        VALUE_AT,
+                        if o == BENCH_ROW { benchmark_value() } else { larp_core::i18n::text(value) },
+                        Tone::Value,
+                    ),
                     span(WHEN_AT, larp_core::i18n::text(when), Tone::Now),
                 ],
             ));
@@ -1342,6 +1401,7 @@ fn show_classic(s: &State) {
     let mut about = match (selected, special_row) {
         (Some(o), _) => wrap(setting_about(o.def), (COLUMNS - 2) as usize),
         (None, Some(STYLE_ROW)) => wrap(larp_core::i18n::text("look.menu_style.about"), (COLUMNS - 2) as usize),
+        (None, Some(BENCH_ROW)) => wrap(&benchmark_about(), (COLUMNS - 2) as usize),
         (None, Some(EXPORT_ROW)) => wrap(&larp_core::i18n::format("look.share.export.about", &[&share::FILE_NAME]), (COLUMNS - 2) as usize),
         (None, Some(_)) => wrap(larp_core::i18n::text("look.share.import.about"), (COLUMNS - 2) as usize),
         (None, None) => Vec::new(),

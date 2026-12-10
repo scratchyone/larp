@@ -739,6 +739,31 @@ mod saves {
 
 /// Waits for the menu's changes to be in their files: before the process
 /// ends (the title quits or is restarted).
+/// The Picture page's options as they stand, by the F10 menu's labels and
+/// values, for the benchmark's results. Empty while the menu's state is
+/// taken (a press being handled) or not read yet.
+pub fn snapshot() -> Vec<(String, String)> {
+    match STATE.try_lock() {
+        Ok(state) => state.as_ref().map(snapshot_of).unwrap_or_default(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// [`snapshot`] of `s`.
+fn snapshot_of(s: &State) -> Vec<(String, String)> {
+    s.opts
+        .iter()
+        .filter(|o| o.def.page == larp_game::settings::Page::Picture)
+        .map(|o| {
+            let value = match &o.env {
+                Some((text, _)) => text.clone(),
+                None => o.display_text(o.wanted),
+            };
+            (menu::setting_label(o.def).to_owned(), value)
+        })
+        .collect()
+}
+
 pub fn flush_saves() {
     if !saves::flush(std::time::Duration::from_secs(2)) {
         println!("settings       menu: a change not written in time, the process ends without it");
