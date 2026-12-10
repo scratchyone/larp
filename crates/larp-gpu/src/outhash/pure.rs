@@ -244,6 +244,8 @@ impl Room {
 pub(crate) enum Written {
     Span(u64, u64),
     Texture(usize),
+    /// Memory that is neither a known buffer range nor a known texture.
+    Unknown,
 }
 
 /// A write to hash: what, and the command (list, index) and its `w` index.
@@ -308,7 +310,7 @@ impl Pass {
             self.targets = self.next.clone().or(Some((Vec::new(), None)));
         }
         for w in writers {
-            self.writers.retain(|o| o.what != w.what);
+            self.writers.retain(|o| w.what == Written::Unknown || o.what != w.what);
             self.writers.push(w);
         }
     }
