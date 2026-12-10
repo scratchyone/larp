@@ -21,89 +21,77 @@ pub struct Compiled {
     pub full_subgroups: bool,
 }
 
-/// What the host gives a translated program (`larp-spirv` `compute/image.rs`): the image
-/// arrays by binding (integer views' arrays 16 and 32 past their float ones), the sampler
-/// heap and the static samplers.
-fn binding_type(b: u32) -> vk::DescriptorType {
-    match if b >= 16 { b % 16 } else { b } {
-        0..=2 | 6 | 7 => vk::DescriptorType::SAMPLED_IMAGE,
-        3..=5 | 8 | 9 => vk::DescriptorType::STORAGE_IMAGE,
-        _ => vk::DescriptorType::SAMPLER,
-    }
-}
-
-/// The bindings a module's variables are decorated with.
-fn bindings(words: &[u32]) -> Vec<u32> {
-    let mut out = Vec::new();
-    let mut at = 5;
-    while at < words.len() {
-        let n = (words[at] >> 16) as usize;
-        if n == 0 {
-            break;
-        }
-        // OpDecorate <target> Binding <n>
-        if words[at] & 0xFFFF == 71 && n == 4 && words[at + 2] == 33 {
-            out.push(words[at + 3]);
-        }
-        at += n;
-    }
-    out.sort_unstable();
-    out.dedup();
-    out
-}
-
 /// Makes the pipeline of `words` (a GLCompute module, entry `main`) and reads its statistics.
 pub fn compile(
     p: &Probe,
     words: &[u32],
     local_size: [u32; 3],
-    push_bytes: u32,
-    static_samplers: usize,
+    push_bytes: Option<u32>,
     ir: bool,
 ) -> Result<Compiled, String> {
     let d = &p.device;
+    let layout_of = crate::reflect::layout(words);
     // SAFETY: valid structures throughout; every object made is destroyed before returning.
     unsafe {
         let module = d
             .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(words), None)
             .map_err(|e| format!("vkCreateShaderModule: {e}"))?;
-        let used = bindings(words);
-        let mut layout_bindings = Vec::new();
-        let mut flags = Vec::new();
-        for &b in &used {
-            let count = match b {
-                11 => static_samplers.max(1) as u32,
-                10 => 4096,
-                _ => 16384,
-            };
-            layout_bindings.push(
-                vk::DescriptorSetLayoutBinding::default()
-                    .binding(b)
-                    .descriptor_type(binding_type(b))
-                    .descriptor_count(count)
-                    .stage_flags(vk::ShaderStageFlags::COMPUTE),
-            );
-            flags.push(vk::DescriptorBindingFlags::PARTIALLY_BOUND);
-        }
-        let mut binding_flags =
-            vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&flags);
-        let set_layout = d
-            .create_descriptor_set_layout(
+        let sets = layout_of
+            .bindings
+            .keys()
+            .map(|&(s, _)| s + 1)
+            .max()
+            .unwrap_or(0);
+        let mut set_layouts = Vec::new();
+        for set in 0..sets {
+            let mut layout_bindings = Vec::new();
+            let mut flags = Vec::new();
+            for (&(s, b), &(kind, count)) in &layout_of.bindings {
+                if s != set {
+                    continue;
+                }
+                // A runtime array gets a size the device's per-stage limits all allow.
+                let count = if count == 0 { 4096 } else { count };
+                layout_bindings.push(
+                    vk::DescriptorSetLayoutBinding::default()
+                        .binding(b)
+                        .descriptor_type(kind)
+                        .descriptor_count(count)
+                        .stage_flags(vk::ShaderStageFlags::COMPUTE),
+                );
+                flags.push(vk::DescriptorBindingFlags::PARTIALLY_BOUND);
+            }
+            let mut binding_flags =
+                vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&flags);
+            match d.create_descriptor_set_layout(
                 &vk::DescriptorSetLayoutCreateInfo::default()
                     .bindings(&layout_bindings)
                     .push_next(&mut binding_flags),
                 None,
-            )
-            .map_err(|e| format!("vkCreateDescriptorSetLayout: {e}"))?;
+            ) {
+                Ok(l) => set_layouts.push(l),
+                Err(e) => {
+                    for l in set_layouts {
+                        d.destroy_descriptor_set_layout(l, None);
+                    }
+                    d.destroy_shader_module(module, None);
+                    return Err(format!("vkCreateDescriptorSetLayout: {e}"));
+                }
+            }
+        }
+        let push_bytes = match push_bytes {
+            Some(n) => n,
+            None if layout_of.push_constants => p.max_push_constants,
+            None => 0,
+        };
         let ranges = [vk::PushConstantRange::default()
             .stage_flags(vk::ShaderStageFlags::COMPUTE)
             .size(push_bytes)];
-        let set_layouts = [set_layout];
         let layout = d
             .create_pipeline_layout(
                 &vk::PipelineLayoutCreateInfo::default()
                     .set_layouts(&set_layouts)
-                    .push_constant_ranges(&ranges),
+                    .push_constant_ranges(if push_bytes > 0 { &ranges } else { &[] }),
                 None,
             )
             .map_err(|e| format!("vkCreatePipelineLayout: {e}"))?;
@@ -139,7 +127,9 @@ pub fn compile(
                 d.destroy_pipeline(pl, None);
             }
             d.destroy_pipeline_layout(layout, None);
-            d.destroy_descriptor_set_layout(set_layout, None);
+            for &l in &set_layouts {
+                d.destroy_descriptor_set_layout(l, None);
+            }
             d.destroy_shader_module(module, None);
         };
         let pipeline = match made {
@@ -325,26 +315,5 @@ mod tests {
             occupancy(BLACKWELL_CONSUMER, 256, 32, 48 * 1024),
             (16, "shared memory")
         );
-    }
-
-    #[test]
-    fn finds_bindings() {
-        // header, then OpDecorate %7 Binding 3, OpDecorate %8 DescriptorSet 0.
-        let w = [
-            0x0723_0203,
-            0x0001_0600,
-            0,
-            10,
-            0,
-            4 << 16 | 71,
-            7,
-            33,
-            3,
-            4 << 16 | 71,
-            8,
-            34,
-            0,
-        ];
-        assert_eq!(bindings(&w), vec![3]);
     }
 }

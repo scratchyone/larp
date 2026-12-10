@@ -1908,6 +1908,10 @@ impl Emit<'_> {
     fn mul_legacy(&mut self, a: Id, b: Id) -> Id {
         let z = self.c_f32(0.0);
         let r = self.f(op::F_MUL, a, b);
+        // A square is 0 only where its operand is.
+        if a == b {
+            return r;
+        }
         // A constant operand that is finite and not zero needs no test of its own.
         let finite_nonzero = |e: &Self, x: Id| {
             e.constant_of(x)

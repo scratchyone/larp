@@ -29,6 +29,7 @@
 mod caps;
 mod compile;
 mod raw;
+mod reflect;
 
 use larp_shader::native::StageIo;
 use std::fmt::Write as _;
@@ -42,6 +43,9 @@ struct Args {
     only: Option<Vec<usize>>,
     caps_only: bool,
     ir: bool,
+    /// dxil-spirv's command-line converter: the DXIL translation is converted with it (as
+    /// vkd3d-proton converts DXIL, `--bindless`) and compiled on the same device.
+    dxil_spirv: Option<PathBuf>,
 }
 
 fn args() -> Result<Args, String> {
@@ -53,7 +57,21 @@ fn args() -> Result<Args, String> {
         only: None,
         caps_only: false,
         ir: false,
+        dxil_spirv: None,
     };
+    // Beside the probe, as the handoff ships it.
+    if let Some(dir) = std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(PathBuf::from))
+    {
+        for name in ["dxil-spirv.exe", "dxil-spirv"] {
+            let p = dir.join(name);
+            if p.is_file() {
+                a.dxil_spirv = Some(p);
+                break;
+            }
+        }
+    }
     let mut it = std::env::args().skip(1);
     while let Some(x) = it.next() {
         let mut val = || it.next().ok_or(format!("{x} needs a value"));
@@ -72,9 +90,11 @@ fn args() -> Result<Args, String> {
             }
             "--caps-only" => a.caps_only = true,
             "--ir" => a.ir = true,
+            "--dxil-spirv" => a.dxil_spirv = Some(PathBuf::from(val()?)),
+            "--no-dxil" => a.dxil_spirv = None,
             "-h" | "--help" => {
                 println!(
-                    "vk-blackwell-probe [--corpus <created-shaders.bin>] [--out <dir>] [--device <n>] [--limit <n>] [--only <i,j,..>] [--caps-only] [--ir]"
+                    "vk-blackwell-probe [--corpus <created-shaders.bin>] [--out <dir>] [--device <n>] [--limit <n>] [--only <i,j,..>] [--caps-only] [--ir] [--dxil-spirv <dxil-spirv.exe> | --no-dxil]"
                 );
                 std::process::exit(0);
             }
@@ -108,6 +128,8 @@ struct Row {
     spirv_words: usize,
     dxil_bytes: Option<usize>,
     result: Result<compile::Compiled, String>,
+    /// The DXIL translation through dxil-spirv, compiled on the same device.
+    dxil: Option<Result<compile::Compiled, String>>,
 }
 
 fn run(a: &Args) -> Result<(), String> {
@@ -202,22 +224,24 @@ fn run(a: &Args) -> Result<(), String> {
                 continue;
             }
         };
-        let dxil_bytes = std::panic::catch_unwind(|| larp_shader::emit::translate(c))
+        let dxil = std::panic::catch_unwind(|| larp_shader::emit::translate(c))
             .ok()
             .and_then(|r| r.ok())
-            .map(|h| h.dxil.len());
+            .map(|h| h.dxil);
+        let dxil_bytes = dxil.as_ref().map(Vec::len);
+        let dxil_compiled = match (&a.dxil_spirv, &dxil) {
+            (Some(tool), Some(d)) => Some(
+                convert(tool, &a.out, index, d)
+                    .and_then(|w| compile::compile(&probe, &w, s.local_size, None, false)),
+            ),
+            (Some(_), None) => Some(Err("no DXIL translation".into())),
+            _ => None,
+        };
         let push = 32 + 4 * u32::from(s.user_sgprs.max(1));
         let result = if push > probe.max_push_constants {
             Err(format!("{push} bytes of push constants"))
         } else {
-            compile::compile(
-                &probe,
-                &s.words,
-                s.local_size,
-                push,
-                s.static_samplers.len(),
-                a.ir,
-            )
+            compile::compile(&probe, &s.words, s.local_size, Some(push), a.ir)
         };
         if let Ok(c) = &result
             && a.ir
@@ -238,6 +262,7 @@ fn run(a: &Args) -> Result<(), String> {
             spirv_words: s.words.len(),
             dxil_bytes,
             result,
+            dxil: dxil_compiled,
         };
         let done = rows.len() + 1;
         if done % 50 == 0 {
@@ -262,7 +287,7 @@ fn run(a: &Args) -> Result<(), String> {
     }
     let sm = compile::BLACKWELL_CONSUMER;
     let mut tsv = String::from(
-        "index\tthreads\tconsole_vgprs\tlds_bytes\tgfx10_insts\tspirv_words\tdxil_bytes\tresult\tcompile_ms\tfull_subgroups\tnv_registers\tnv_spill_bytes\tnv_shared_bytes\toccupancy_warps\toccupancy_pct\toccupancy_limit\tconsole_proxy_warps",
+        "index\tthreads\tconsole_vgprs\tlds_bytes\tgfx10_insts\tspirv_words\tdxil_bytes\tresult\tcompile_ms\tfull_subgroups\tnv_registers\tnv_spill_bytes\tnv_shared_bytes\toccupancy_warps\toccupancy_pct\toccupancy_limit\tconsole_proxy_warps\tdxil_result\tdxil_registers\tdxil_spill_bytes\tdxil_occupancy_warps\tdxil_compile_ms",
     );
     for n in &names {
         write!(tsv, "\t{}", n.replace(['\t', '\n'], " ")).ok();
@@ -275,6 +300,12 @@ fn run(a: &Args) -> Result<(), String> {
         spilled: usize,
         ms: f64,
         failed: Vec<(usize, String)>,
+        dxil_regs: Vec<f64>,
+        dxil_occ: Vec<f64>,
+        dxil_spilled: usize,
+        dxil_failed: usize,
+        /// (SPIR-V path, DXIL path) registers, per program both made.
+        pairs: Vec<(f64, f64)>,
     }
     let mut sum = Sum {
         regs: Vec::new(),
@@ -283,6 +314,11 @@ fn run(a: &Args) -> Result<(), String> {
         spilled: 0,
         ms: 0.0,
         failed: Vec::new(),
+        dxil_regs: Vec::new(),
+        dxil_occ: Vec::new(),
+        dxil_spilled: 0,
+        dxil_failed: 0,
+        pairs: Vec::new(),
     };
     for row in &rows {
         // The console's VGPRs per lane as NVIDIA registers: the proxy HOME-2919 used.
@@ -325,6 +361,47 @@ fn run(a: &Args) -> Result<(), String> {
                     console_warps
                 )
                 .ok();
+                match &row.dxil {
+                    Some(Ok(x)) => {
+                        let r = compile::find(&x.stats, &["register"], &["spill"]);
+                        let sp = compile::find(&x.stats, &["spill"], &[])
+                            .or_else(|| compile::find(&x.stats, &["local", "memory"], &[]));
+                        let sh =
+                            compile::find(&x.stats, &["shared"], &[]).map_or(row.lds, |v| v as u32);
+                        let o = r.map(|r| compile::occupancy(sm, row.threads, r as u32, sh));
+                        write!(
+                            tsv,
+                            "\tok\t{}\t{}\t{}\t{:.2}",
+                            r.map_or("-".into(), |v| v.to_string()),
+                            sp.map_or("-".into(), |v| v.to_string()),
+                            o.map_or("-".into(), |o| o.0.to_string()),
+                            x.ms
+                        )
+                        .ok();
+                        if let (Some(r), Some(o)) = (r, o) {
+                            sum.dxil_regs.push(r);
+                            sum.dxil_occ.push(f64::from(o.0) / f64::from(sm.max_warps));
+                            if let Some(mine) = regs {
+                                sum.pairs.push((mine, r));
+                            }
+                        }
+                        if sp.is_some_and(|v| v > 0.0) {
+                            sum.dxil_spilled += 1;
+                        }
+                    }
+                    Some(Err(e)) => {
+                        write!(
+                            tsv,
+                            "\tfailed: {}\t-\t-\t-\t-",
+                            e.replace(['\t', '\n'], " ")
+                        )
+                        .ok();
+                        sum.dxil_failed += 1;
+                    }
+                    None => {
+                        write!(tsv, "\t-\t-\t-\t-\t-").ok();
+                    }
+                }
                 for n in &names {
                     match c.stats.iter().find(|s| &s.name == n) {
                         Some(s) => write!(tsv, "\t{}", s.value).ok(),
@@ -404,6 +481,36 @@ fn run(a: &Args) -> Result<(), String> {
         q(&mut sum.console_occ, 0.1)
     )
     .ok();
+    if a.dxil_spirv.is_some() {
+        writeln!(
+            r,
+            "DXIL path (larp's DXIL through dxil-spirv --bindless, same device): registers median {}, p90 {}; occupancy median {}; programs with spills {}; failed {}",
+            q(&mut sum.dxil_regs, 0.5),
+            q(&mut sum.dxil_regs, 0.9),
+            q(&mut sum.dxil_occ, 0.5),
+            sum.dxil_spilled,
+            sum.dxil_failed
+        )
+        .ok();
+        let n = sum.pairs.len();
+        if n > 0 {
+            let fewer = sum.pairs.iter().filter(|p| p.0 < p.1).count();
+            let more = sum.pairs.iter().filter(|p| p.0 > p.1).count();
+            let mut ratio: Vec<f64> = sum.pairs.iter().map(|p| p.0 / p.1.max(1.0)).collect();
+            writeln!(
+                r,
+                "side by side ({n} programs both ways): SPIR-V path uses fewer registers in {fewer}, more in {more}; median registers ratio SPIR-V/DXIL {}",
+                q(&mut ratio, 0.5)
+            )
+            .ok();
+        }
+    } else {
+        writeln!(
+            r,
+            "DXIL path: not run (no dxil-spirv beside the probe, or --no-dxil)"
+        )
+        .ok();
+    }
     writeln!(r, "SM limits assumed for occupancy: {sm:?}").ok();
     if !refused.is_empty() {
         writeln!(r, "not translated (first reason each):").ok();
@@ -439,4 +546,45 @@ fn run(a: &Args) -> Result<(), String> {
         probe.instance.destroy_instance(None);
     }
     Ok(())
+}
+
+/// `dxil` (a DXIL container) as SPIR-V by dxil-spirv's converter, through files in
+/// `<out>/tmp` that are deleted at once.
+fn convert(
+    tool: &std::path::Path,
+    out: &std::path::Path,
+    index: usize,
+    dxil: &[u8],
+) -> Result<Vec<u32>, String> {
+    let dir = out.join("tmp");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let input = dir.join(format!("{index}.dxil"));
+    let output = dir.join(format!("{index}.spv"));
+    std::fs::write(&input, dxil).map_err(|e| e.to_string())?;
+    let run = std::process::Command::new(tool)
+        .arg(&input)
+        .arg("--output")
+        .arg(&output)
+        .arg("--bindless")
+        .output();
+    let _ = std::fs::remove_file(&input);
+    let words = match run {
+        Ok(o) if o.status.success() => std::fs::read(&output)
+            .map(|b| {
+                b.chunks_exact(4)
+                    .map(|c| u32::from_le_bytes(c.try_into().expect("4 bytes")))
+                    .collect()
+            })
+            .map_err(|e| format!("dxil-spirv wrote nothing: {e}")),
+        Ok(o) => Err(format!(
+            "dxil-spirv: {}",
+            String::from_utf8_lossy(&o.stderr)
+                .lines()
+                .last()
+                .unwrap_or("failed")
+        )),
+        Err(e) => Err(format!("dxil-spirv: {e}")),
+    };
+    let _ = std::fs::remove_file(&output);
+    words
 }
