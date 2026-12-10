@@ -1204,7 +1204,7 @@ extern "system" fn close(this: This) -> HRESULT {
         let state = unsafe { &(*this.cast::<List>()).state };
         let mut s = state.lock();
         s.flush_kept(host);
-        s.depth_reuse_end();
+        s.depth_reuse_end(host);
         drop(s);
         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
         host.close();
@@ -2248,7 +2248,7 @@ fn clear_dsv_untaped(
     }
     list.note_gpu_work();
     if crate::depthreuse::on() {
-        with_state(this, |_, s| s.depth_cleared(&record, flags, depth, stencil, rects.is_some()));
+        with_state(this, |list, s| s.depth_cleared(list, &record, flags, depth, stencil, rects.is_some()));
     }
 }
 

@@ -563,7 +563,18 @@ pub(crate) fn pass_ended(pass: Pass) {
         let mut c = CENSUS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         c.get_or_insert_with(Census::default).ended(frame, pass).1
     };
+    #[cfg(feature = "diagnostics")]
+    let verify = mode() == Mode::Verify;
+    #[cfg(feature = "diagnostics")]
+    if verify {
+        card::poll();
+    }
     if let Some(line) = line {
+        #[cfg(feature = "diagnostics")]
+        if verify {
+            tracing::info!("{line}; verify: {}", card::line());
+            return;
+        }
         tracing::info!("{line}");
     }
 }
@@ -612,6 +623,11 @@ impl Track {
             Pass::new(depth, start)
         });
         pass.draw(d);
+    }
+
+    /// The open pass.
+    pub(crate) fn open(&self) -> Option<&Pass> {
+        self.pass.as_ref()
     }
 
     /// Something the pass's conditions forbid happened in it.
@@ -709,6 +725,9 @@ pub(crate) fn tape_fields(d: &Draw, pass_seq: u64) -> [(&'static str, String); 5
         ("dprim", d.prims.map_or_else(|| "null".to_owned(), |p| p.to_string())),
     ]
 }
+
+#[cfg(feature = "diagnostics")]
+pub(crate) mod card;
 
 #[cfg(test)]
 mod tests;
