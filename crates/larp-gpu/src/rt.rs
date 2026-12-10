@@ -3134,20 +3134,16 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 flags &= !0x20;
             }
             let updating = flags & 0x20 != 0;
+            let standing = mapped.as_ref().is_some_and(|s| s.6);
             if updating {
-                // In-place AS updates must not re-flag ALLOW_COMPACTION or emit post-build
-                // compacted-size queries on NVIDIA Vulkan (VUID-vkCmdBuildAccelerationStructuresKHR-srcAccelerationStructure-04629),
-                // which triggers deterministic Xid 109 CTX SWITCH TIMEOUT hangs on updated/compacted BLASes.
-                flags &= !ALLOW_COMPACTION;
+                flags = update_flags(flags, standing);
             }
             // SAFETY: a live buffer.
             let instance_descs = instances.map_or(0, |t| unsafe { t.1.GetGPUVirtualAddress() });
             let inputs = host_inputs(job.top, flags, job.count, &job.geometries, instance_descs);
             let info = job.info;
-            // A qword of the post-build buffer only for a full build with ALLOW_COMPACTION (an
-            // update emits none, above); the record's flag is the full build's it stands on.
-            let emits_size = flags & ALLOW_COMPACTION != 0;
-            let compactable = keeps_compaction(updating, flags, mapped.as_ref().is_some_and(|s| s.6));
+            let emits_size = emits_post_build(updating, flags, crate::host::on_wine());
+            let compactable = keeps_compaction(updating, flags, standing);
             // (buffer, address, the structure's range of a slab) it is built into. One the
             // title allocated: at its destination, in its block ([`placed`]), the console's
             // structure the same bytes; an update is in place there. A rehydrate's (a prebuilt
@@ -3421,14 +3417,31 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
 }
 
 /// Whether the structure a build leaves takes a compaction copy: a full build's
-/// `ALLOW_COMPACTION`; an update's, the structure's it updates (`standing`). The host update is
-/// recorded without the flag ([`record_jobs`]), but a structure's compaction is that of the full
-/// build it stands on (D3D12: an update keeps its source's flags), and the title compacts its
-/// skinned bottom levels after updating them: a record that lost the flag made each such
-/// compaction a clone at the full size, larger than the range the title allocated at the
-/// compacted size, refused, and every instance of it traced as nothing.
+/// `ALLOW_COMPACTION`; an update's, the structure's it updates (`standing`). A structure's
+/// compaction is that of the full build it stands on (D3D12: an update keeps its source's
+/// flags), and the title compacts its skinned bottom levels after updating them: a record that
+/// lost the flag made each such compaction a clone at the full size, larger than the range the
+/// title allocated at the compacted size, refused, and every instance of it traced as nothing.
 fn keeps_compaction(updating: bool, flags: u32, standing: bool) -> bool {
     if updating { standing } else { flags & ALLOW_COMPACTION != 0 }
+}
+
+/// The flags an update is recorded with: D3D12 requires every flag but `ALLOW_UPDATE` and
+/// `PERFORM_UPDATE` to match the build of the structure it updates (Vulkan's
+/// VUID-vkCmdBuildAccelerationStructuresKHR-pInfos-03759 says the same), so `ALLOW_COMPACTION`
+/// is the standing structure's. An update recorded without it over a structure built with it
+/// leaves a structure the driver may lay out unlike the one it refits, and the title's
+/// compaction copy of each updated skinned bottom level then traces whatever that left.
+fn update_flags(flags: u32, standing: bool) -> u32 {
+    if standing { flags | ALLOW_COMPACTION } else { flags & !ALLOW_COMPACTION }
+}
+
+/// Whether a build writes its compacted size into the call's post-build buffer: every build
+/// with `ALLOW_COMPACTION`, but an update under Wine, where the compacted-size query on an
+/// updated structure hangs NVIDIA cards (Xid 109; its compaction then goes by the size of the
+/// full build it stands on, [`Structure::compacted_size`]).
+fn emits_post_build(updating: bool, flags: u32, wine: bool) -> bool {
+    flags & ALLOW_COMPACTION != 0 && !(updating && wine)
 }
 
 /// D3D12's (and the title's build descriptions') `ALLOW_COMPACTION` build flag.
@@ -5068,7 +5081,7 @@ pub(crate) fn report(frames: f64) {
 
 #[cfg(test)]
 mod compaction_tests {
-    use super::{ALLOW_COMPACTION, keeps_compaction};
+    use super::{ALLOW_COMPACTION, emits_post_build, keeps_compaction, update_flags};
 
     const ALLOW_UPDATE: u32 = 0x1;
 
@@ -5085,6 +5098,30 @@ mod compaction_tests {
         let host_update_flags = (ALLOW_UPDATE | ALLOW_COMPACTION | 0x20) & !ALLOW_COMPACTION;
         assert!(keeps_compaction(true, host_update_flags, true));
         assert!(!keeps_compaction(true, host_update_flags | ALLOW_COMPACTION, false));
+    }
+
+    /// D3D12: an update's flags but ALLOW_UPDATE / PERFORM_UPDATE match its source's build. The
+    /// skinned bottom levels (built ALLOW_UPDATE | ALLOW_COMPACTION, updated every fill, then
+    /// compacted) must be updated with ALLOW_COMPACTION still set.
+    #[test]
+    fn an_update_keeps_the_allow_compaction_of_the_structure_it_updates() {
+        let title_update = ALLOW_UPDATE | ALLOW_COMPACTION | 0x20;
+        assert_eq!(update_flags(title_update, true), title_update);
+        assert_eq!(update_flags(title_update & !ALLOW_COMPACTION, true), title_update);
+        assert_eq!(update_flags(title_update, false), title_update & !ALLOW_COMPACTION);
+        let recorded = update_flags(title_update, true);
+        assert!(keeps_compaction(true, recorded, true));
+    }
+
+    #[test]
+    fn only_an_update_under_wine_skips_the_compacted_size() {
+        let build = ALLOW_UPDATE | ALLOW_COMPACTION;
+        let update = build | 0x20;
+        assert!(emits_post_build(false, build, false));
+        assert!(emits_post_build(false, build, true));
+        assert!(emits_post_build(true, update, false));
+        assert!(!emits_post_build(true, update, true));
+        assert!(!emits_post_build(false, ALLOW_UPDATE, false));
     }
 }
 
