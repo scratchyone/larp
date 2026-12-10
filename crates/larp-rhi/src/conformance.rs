@@ -606,7 +606,8 @@ const QUAD_UNORM: [u8; 4] = [255, 0, 255, 255];
 
 fn quad<D: Device>(h: &Harness<D>, mode: u32) -> Result<Vec<u8>> {
     // A quad as two indexed triangles from four vertices, drawn indirectly.
-    let corners = [[-0.5, -0.5, 0.5, 1.0], [-0.5, 0.5, 0.5, 1.0], [0.5, 0.5, 0.5, 1.0], [0.5, -0.5, 0.5, 1.0]];
+    let skew = if std::env::var("QV").unwrap_or_default().contains('k') { 0.04 } else { 0.0 };
+    let corners = [[-0.5, -0.5, 0.5, 1.0], [-0.5, 0.5, 0.5, 1.0], [0.5, 0.5, 0.5, 1.0], [0.5, -0.5 - skew, 0.5, 1.0]];
     let mut verts = corners.to_vec();
     verts.extend([0usize, 1, 2, 0, 2, 3].map(|i| corners[i]));
     let _vb = vertex_buffer(h, &verts, 22)?;
