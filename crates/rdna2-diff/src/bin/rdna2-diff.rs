@@ -20,6 +20,10 @@ fn main() {
             "--random" => random = args.next().and_then(|x| x.parse().ok()).expect("--random N"),
             "--seed" => seed = args.next().and_then(|x| x.parse().ok()).expect("--seed S"),
             "--wave" => reference = run::Reference::Wave,
+            "--mode" => {
+                let v = args.next().expect("--mode M");
+                run::set_mode(u32::from_str_radix(v.trim_start_matches("0x"), 16).expect("hex MODE"));
+            }
             "--shard" => {
                 let v = args.next().expect("--shard k/n");
                 let (k, n) = v.split_once('/').expect("k/n");
@@ -45,7 +49,7 @@ fn main() {
             forms.extend(run::mod_forms(op));
         }
         if forms.is_empty() {
-            println!("| {} | - | 0 | | | | | | | | {} |", op.name, run::body(op, run::Form { salu: false, e64: true, wave64: false, mods: Default::default() }).err().unwrap_or_default());
+            println!("| {} | - | 0 | | | | | | | | {} |", op.name, run::body(op, run::Form { salu: false, e64: true, wave64: false, mods: Default::default(), exec: 0 }).err().unwrap_or_default());
             continue;
         }
         let cases = run::cases(op, random, seed);
