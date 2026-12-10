@@ -242,10 +242,13 @@ pub fn play(dir: &std::path::Path, options: &Options) -> anyhow::Result<Report> 
                     let at: u64 = rd.v();
                     let len: u32 = rd.v();
                     let bytes = &rd.left()[..len as usize];
-                    let p = commit(at as usize, bytes.len());
-                    if !p.is_null() {
-                        // SAFETY: committed above, at the run's address.
-                        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len()) };
+                    for (from, to) in outside_ours(at, bytes.len() as u64) {
+                        let part = &bytes[(from - at) as usize..(to - at) as usize];
+                        let p = commit(from as usize, part.len());
+                        if !p.is_null() {
+                            // SAFETY: committed above, at the run's address.
+                            unsafe { std::ptr::copy_nonoverlapping(part.as_ptr(), p, part.len()) };
+                        }
                     }
                     memory_bytes += u64::from(len);
                 }
@@ -515,4 +518,41 @@ fn module_base() -> usize {
         )
     };
     module as usize
+}
+
+/// Memory whose bytes are the player's own, never the run's: render target
+/// and depth view heaps, whose records hold object addresses.
+static OURS: Mutex<BTreeMap<u64, u64>> = Mutex::new(BTreeMap::new());
+
+pub(crate) fn ours_alone(start: u64, len: u64) {
+    OURS.lock().unwrap_or_else(|e| e.into_inner()).insert(start, len);
+}
+
+/// The parts of `[at, at + len)` outside [`OURS`].
+fn outside_ours(at: u64, len: u64) -> Vec<(u64, u64)> {
+    let ours = OURS.lock().unwrap_or_else(|e| e.into_inner());
+    let end = at + len;
+    let mut out = Vec::new();
+    let mut p = at;
+    let first = ours.range(..=at).next_back().map_or(at, |(&s, _)| s);
+    for (&s, &l) in ours.range(first..end) {
+        let e = s + l;
+        if e <= p {
+            continue;
+        }
+        if s > p {
+            out.push((p, s.min(end)));
+        }
+        p = p.max(e);
+        if p >= end {
+            break;
+        }
+    }
+    if p < end {
+        out.push((p, end));
+    }
+    if out.len() != 1 || out[0] != (at, end) {
+        note("run bytes over a render target/depth view heap kept the player's");
+    }
+    out
 }

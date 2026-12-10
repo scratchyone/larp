@@ -681,6 +681,7 @@ extern "system" fn w_device_14(dev: This, desc: *const u8, iid: *const u8, out: 
     let ret = f(dev, desc, iid, out);
     r.v::<u64>(if out.is_null() { 0 } else { unsafe { out.cast::<u64>().read_unaligned() } });
     r.v(ret);
+    custom::post_descriptor_heap(&mut r, ret, dev, desc, iid, out);
     r.finish();
     ret
 }
@@ -4386,6 +4387,7 @@ pub(super) fn play(table: u8, slot: u16, rd: &mut Rd<'_>) -> Result<(), String> 
             super::play::handed_out(run, unsafe { out.cast::<u64>().read_unaligned() });
             let was: i32 = rd.v();
             super::play::returned(0, 14, was as u64, ret as u64);
+            custom::play_post_descriptor_heap(rd, ret, dev, desc, iid, out);
             Ok(())
         }
         (0, 16) => {

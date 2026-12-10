@@ -48,7 +48,7 @@ device = [
     ('DEVICE', 10, 'create_graphics', [DEV, ('desc', 'p', 'c:graphics'), IID, OUT], 'i32'),
     ('DEVICE', 11, 'create_compute', [DEV, ('desc', 'p', 'c:compute'), IID, OUT], 'i32'),
     ('DEVICE', 12, 'create_list', [DEV, ('nodes', 'u32', 'v'), ('kind', 'u32', 'v'), ('allocator', 'This', 'o'), ('pipeline', 'This', 'o'), IID, OUT], 'i32'),
-    ('DEVICE', 14, 'create_descriptor_heap', [DEV, ('desc', 'p', 'b:32'), IID, OUT], 'i32', 'pre:descriptor_heap'),
+    ('DEVICE', 14, 'create_descriptor_heap', [DEV, ('desc', 'p', 'b:32'), IID, OUT], 'i32', 'pre:descriptor_heap', 'post:descriptor_heap'),
     ('DEVICE', 16, 'create_root', [DEV, ('nodes', 'u32', 'v'), ('blob', 'p', 'b:size'), ('size', 'usize', 'v'), IID, OUT], 'i32'),
     ('DEVICE', 17, 'create_cbv', [DEV, ('desc', 'p', 'b:16'), ('handle', 'u64', 'v')], ''),
     ('DEVICE', 18, 'create_srv', [DEV, ('resource', 'This', 'o'), ('desc', 'p', 'b:40'), ('handle', 'u64', 'v')], ''),
