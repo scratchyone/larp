@@ -21,9 +21,36 @@
 //! closed = true                 ; false: there and back along the waypoints
 //! waypoint = x, y, z, speed[, hold_s]
 //! orbit = cx, cy, radius, z, speed[, start degrees]   ; a closed circle, counter-clockwise
+//! place = x, y, z[, heading]    ; instead of a path: the subject still at one place
 //! ```
+//!
+//! The cinematic keys ([`super::cinema`]); a scene without them flies as
+//! above:
+//!
+//! ```ini
+//! clock_sweep = 06:00 -> 20:00, 70[, hold|loop|bounce]  ; replaces `clock`; over 70 s of the flight
+//! timelapse_hours_per_s = 0.2   ; the sweep's pace instead of its seconds, or alone: from `clock` on
+//! camera = car                  ; follow (the game's, default), free, orbit or car: a script camera
+//! camera_pos = x, y, z          ; free: where it stands
+//! orbit_radius = 4.5            ; orbit: metres out (orbit_height 1.5, orbit_speed 6 deg/s,
+//! orbit_start = 0               ;   orbit_start degrees off the subject's heading,
+//! orbit_center = x, y, z        ;   or round a point instead of the subject)
+//! car_offset = 0, 3.4, 1.3      ; car: right, forward, up from the subject, turning with it
+//! camera_look_at = subject, 0, 0.6, 0.9   ; or `x, y, z`; default the subject (an orbit's point)
+//! fov = 35                      ; degrees; default the title's
+//! camera_type = DEFAULT_SCRIPTED_CAMERA   ; the script camera's type (a name or 0x hash)
+//! subject = car                 ; car (made for the route), player (on foot) or current_vehicle
+//! keep_vehicle = true           ; the same as `subject = current_vehicle`
+//! heading = 135                 ; the subject's heading; default along the path
+//! car_model = 0x2C2AED8CDC208C27  ; the 64-bit model key of the car made (scout logs them)
+//! ```
+//!
+//! Under the follow camera `heading` is `look = heading`. A script camera
+//! takes none of `look`, `pitch`, `yaw` and `sweep`, which steer the game's.
 
 use std::f32::consts::TAU;
+
+use super::cinema::{self, Camera, Cinema, Subject, SweepEnd, Target, Timelapse, Vec3};
 
 /// The weather types a scene may ask for: the ones ViceMenu sets on
 /// 1.0.2.1 (its `kWeathers`), hashed with `joaat` when set.
@@ -102,6 +129,8 @@ pub(super) struct Scene {
     pub(super) sweep: (f32, f32),
     /// A still view's moment of the lap, unless `LARP_BENCH_HOLD_S` says.
     pub(super) hold: Option<f32>,
+    /// A camera of its own, a timelapse, what is placed.
+    pub(super) cinema: Box<Cinema>,
 }
 
 /// Where a scene's flight is at a moment.
@@ -262,22 +291,74 @@ impl Scene {
         (heading, relative, self.pitch.unwrap_or(pitch))
     }
 
+    /// The clock (hour, minute, second) `seconds` into the flight.
+    pub(super) fn clock_at(&self, seconds: f32) -> (u8, u8, u8) {
+        cinema::clock_at(self.clock, self.cinema.timelapse, seconds)
+    }
+
+    /// The subject's heading under a script camera at `pose` (degrees).
+    pub(super) fn subject_heading(&self, pose: &Pose) -> f32 {
+        self.cinema.heading.unwrap_or(pose.travel)
+    }
+
     /// A line on what the scene is, for scenes without their own.
     fn describe(&self) -> String {
         let heights = match self.heights {
             Heights::Absolute => "absolute heights",
             Heights::Ground { .. } => "heights above the ground",
         };
-        format!(
+        let mut line = format!(
             "{} waypoints, {heights}, {:02}:{:02}, {}, a lap about {:.0} s",
             self.path.len(),
             self.clock.0,
             self.clock.1,
             self.weather,
             self.lap()
-        )
+        );
+        let c = &self.cinema;
+        if c.camera.detached() {
+            line += &format!(", {} camera", c.camera.mode());
+            if let Some(fov) = c.fov {
+                line += &format!(" (fov {fov})");
+            }
+        }
+        match c.subject {
+            Subject::Car => {}
+            Subject::Player => line += ", the player on foot",
+            Subject::CurrentVehicle => line += ", the player's own vehicle",
+        }
+        if let Some(model) = c.car_model {
+            line += &format!(", car model {model:#018x}");
+        }
+        if let Some(lapse) = c.timelapse {
+            line += &format!("; {}", cinema::describe_timelapse(self.clock, lapse));
+        }
+        line
     }
 }
+
+/// The camera modes a scene names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    Follow,
+    Free,
+    Orbit,
+    Car,
+}
+
+impl Mode {
+    fn name(self) -> &'static str {
+        match self {
+            Mode::Follow => "follow",
+            Mode::Free => "free",
+            Mode::Orbit => "orbit",
+            Mode::Car => "car",
+        }
+    }
+}
+
+/// A `clock_sweep` as read: from, to, its seconds and how it ends.
+type SweepLine = ((u8, u8), (u8, u8), Option<f32>, SweepEnd);
 
 /// A scene as its lines are read.
 struct Draft {
@@ -295,6 +376,27 @@ struct Draft {
     closed: bool,
     waypoints: Vec<Waypoint>,
     orbit: bool,
+    /// The path is one `place`.
+    placed: bool,
+    /// The first of the follow camera's own keys given.
+    follow_key: Option<&'static str>,
+    clock_sweep: Option<SweepLine>,
+    rate: Option<f32>,
+    camera: Option<Mode>,
+    camera_pos: Option<Vec3>,
+    camera_look: Option<Target>,
+    fov: Option<f32>,
+    camera_type: Option<u32>,
+    orbit_radius: Option<f32>,
+    orbit_height: Option<f32>,
+    orbit_speed: Option<f32>,
+    orbit_start: Option<f32>,
+    orbit_center: Option<Vec3>,
+    car_offset: Option<Vec3>,
+    subject: Option<Subject>,
+    keep_vehicle: Option<bool>,
+    heading: Option<f32>,
+    car_model: Option<u64>,
 }
 
 impl Draft {
@@ -314,15 +416,226 @@ impl Draft {
             closed: true,
             waypoints: Vec::new(),
             orbit: false,
+            placed: false,
+            follow_key: None,
+            clock_sweep: None,
+            rate: None,
+            camera: None,
+            camera_pos: None,
+            camera_look: None,
+            fov: None,
+            camera_type: None,
+            orbit_radius: None,
+            orbit_height: None,
+            orbit_speed: None,
+            orbit_start: None,
+            orbit_center: None,
+            car_offset: None,
+            subject: None,
+            keep_vehicle: None,
+            heading: None,
+            car_model: None,
         }
+    }
+
+    /// The camera mode: as named, or implied by the one mode's keys given.
+    fn mode(&self) -> Result<Mode, String> {
+        if let Some(m) = self.camera {
+            return Ok(m);
+        }
+        let orbit = self.orbit_radius.is_some()
+            || self.orbit_height.is_some()
+            || self.orbit_speed.is_some()
+            || self.orbit_start.is_some()
+            || self.orbit_center.is_some();
+        let implied: Vec<Mode> = [
+            (self.camera_pos.is_some(), Mode::Free),
+            (orbit, Mode::Orbit),
+            (self.car_offset.is_some(), Mode::Car),
+        ]
+        .into_iter()
+        .filter_map(|(given, m)| given.then_some(m))
+        .collect();
+        match implied.as_slice() {
+            [] => Ok(Mode::Follow),
+            [m] => Ok(*m),
+            _ => Err(
+                "camera_pos, orbit_* and car_offset belong to different cameras; name one with `camera =`"
+                    .into(),
+            ),
+        }
+    }
+
+    /// The camera, the subject's heading and the follow camera's look.
+    fn camera(&self) -> Result<(Camera, Option<f32>, Option<Look>), String> {
+        let mode = self.mode()?;
+        let orbit = self.orbit_radius.is_some()
+            || self.orbit_height.is_some()
+            || self.orbit_speed.is_some()
+            || self.orbit_start.is_some()
+            || self.orbit_center.is_some();
+        let stray = [
+            ("camera_pos", self.camera_pos.is_some(), Mode::Free),
+            ("orbit_*", orbit, Mode::Orbit),
+            ("car_offset", self.car_offset.is_some(), Mode::Car),
+        ]
+        .into_iter()
+        .find(|&(_, given, owner)| given && owner != mode);
+        if let Some((key, _, owner)) = stray {
+            return Err(format!(
+                "`{key}` is for `camera = {}`, not `camera = {}`",
+                owner.name(),
+                mode.name()
+            ));
+        }
+        let subject = Target::Subject((0.0, 0.0, 0.0));
+        let camera = match mode {
+            Mode::Follow => {
+                let script = [
+                    ("camera_look_at", self.camera_look.is_some()),
+                    ("fov", self.fov.is_some()),
+                    ("camera_type", self.camera_type.is_some()),
+                ]
+                .into_iter()
+                .find(|&(_, given)| given);
+                if let Some((key, _)) = script {
+                    return Err(format!(
+                        "`{key}` needs a script camera (`camera = free`, `orbit` or `car`)"
+                    ));
+                }
+                // Under the game's camera the car's heading is where it looks.
+                let look = match (self.heading, self.look) {
+                    (Some(_), Some(_)) => {
+                        return Err(
+                            "`heading` and `look` both turn the car under the follow camera; give one"
+                                .into(),
+                        );
+                    }
+                    (Some(h), None) => Some(Look::Heading(h)),
+                    (None, look) => look,
+                };
+                return Ok((Camera::Follow, None, look));
+            }
+            Mode::Free => Camera::Free {
+                at: self
+                    .camera_pos
+                    .ok_or("`camera = free` needs `camera_pos`")?,
+                look: self.camera_look.unwrap_or(subject),
+            },
+            Mode::Orbit => Camera::Orbit {
+                centre: self.orbit_center,
+                radius: self
+                    .orbit_radius
+                    .ok_or("`camera = orbit` needs `orbit_radius`")?,
+                height: self.orbit_height.unwrap_or(1.5),
+                speed: self.orbit_speed.unwrap_or(6.0),
+                start: self.orbit_start.unwrap_or(0.0),
+                look: self
+                    .camera_look
+                    .unwrap_or(self.orbit_center.map_or(subject, Target::Point)),
+            },
+            Mode::Car => Camera::Mounted {
+                offset: self.car_offset.ok_or("`camera = car` needs `car_offset`")?,
+                look: self.camera_look.unwrap_or(subject),
+            },
+        };
+        if let Some(key) = self.follow_key {
+            return Err(format!(
+                "`{key}` steers the game's follow camera; with `camera = {}` aim with `camera_look_at`",
+                mode.name()
+            ));
+        }
+        let near = |a: Vec3, b: Vec3| (a.0 - b.0).hypot(a.1 - b.1).hypot(a.2 - b.2) < 0.1;
+        let looks_at_itself = match camera {
+            Camera::Free {
+                at,
+                look: Target::Point(p),
+            } => near(at, p),
+            Camera::Mounted {
+                offset,
+                look: Target::Subject(o),
+            } => near(offset, o),
+            _ => false,
+        };
+        if looks_at_itself {
+            return Err("the camera looks at the point it stands on".into());
+        }
+        Ok((camera, self.heading, None))
+    }
+
+    /// The start time and the timelapse.
+    fn clock(&self) -> Result<((u8, u8), Option<Timelapse>), String> {
+        let Some((from, to, over, end)) = self.clock_sweep else {
+            return Ok((
+                self.clock.unwrap_or((12, 0)),
+                self.rate.map(Timelapse::Rate),
+            ));
+        };
+        if self.clock.is_some() {
+            return Err("`clock` and `clock_sweep` both set the start time; give one".into());
+        }
+        let minutes = |(h, m): (u8, u8)| i32::from(h) * 60 + i32::from(m);
+        let span = match (minutes(to) - minutes(from)).rem_euclid(24 * 60) {
+            0 => 24 * 60,
+            m => m,
+        } as f32
+            * 60.0;
+        let over = match (over, self.rate) {
+            (Some(s), None) => s,
+            (None, Some(rate)) => span / 3600.0 / rate,
+            (Some(_), Some(_)) => {
+                return Err(
+                    "`clock_sweep` gives its seconds and `timelapse_hours_per_s` its pace; give one"
+                        .into(),
+                );
+            }
+            (None, None) => {
+                return Err(
+                    "`clock_sweep` needs its seconds (`06:00 -> 20:00, 70`) or `timelapse_hours_per_s`"
+                        .into(),
+                );
+            }
+        };
+        if !(over > 0.0 && over <= 86_400.0) {
+            return Err(format!("a clock sweep over {over} s (0 to a day)"));
+        }
+        Ok((from, Some(Timelapse::Sweep { span, over, end })))
+    }
+
+    fn cinema(&self) -> Result<(Cinema, (u8, u8), Option<Look>), String> {
+        let (camera, heading, look) = self.camera()?;
+        let (clock, timelapse) = self.clock()?;
+        let subject = match (self.subject, self.keep_vehicle) {
+            (Some(s), Some(true)) if s != Subject::CurrentVehicle => {
+                return Err("`keep_vehicle = true` and `subject` disagree".into());
+            }
+            (None, Some(true)) => Subject::CurrentVehicle,
+            (s, _) => s.unwrap_or(Subject::Car),
+        };
+        if self.car_model.is_some() && subject == Subject::Player {
+            return Err("`car_model` needs a car (`subject = car` or `current_vehicle`)".into());
+        }
+        let cinema = Cinema {
+            camera,
+            fov: self.fov,
+            camera_type: self
+                .camera_type
+                .unwrap_or_else(|| Cinema::default().camera_type),
+            timelapse,
+            subject,
+            heading,
+            car_model: self.car_model,
+        };
+        Ok((cinema, clock, look))
     }
 
     fn finish(self) -> Result<Scene, String> {
         let at = |what: &str| format!("scene `{}` (line {}): {what}", self.name, self.line);
         valid_name(&self.name).map_err(|e| at(&e))?;
         if self.waypoints.is_empty() {
-            return Err(at("no `waypoint` or `orbit`"));
+            return Err(at("no `waypoint`, `orbit` or `place`"));
         }
+        let (cinema, clock, follow_look) = self.cinema().map_err(|e| at(&e))?;
         let path = if self.closed || self.orbit {
             self.waypoints.clone()
         } else {
@@ -332,18 +645,19 @@ impl Draft {
         let mut scene = Scene {
             name: self.name.to_ascii_lowercase(),
             about: String::new(),
-            clock: self.clock.unwrap_or((12, 0)),
+            clock,
             weather: self.weather.unwrap_or_else(|| "sunny".into()),
             spawn: self.spawn.unwrap_or((first.x, first.y)),
             path,
             heights: self.heights.unwrap_or(Heights::Ground {
                 reference: DEFAULT_REFERENCE,
             }),
-            look: self.look.unwrap_or(Look::Travel),
+            look: follow_look.or(self.look).unwrap_or(Look::Travel),
             yaw: self.yaw,
             pitch: self.pitch,
             sweep: self.sweep,
             hold: self.hold,
+            cinema: Box::new(cinema),
         };
         let lap = scene.lap();
         if !lap.is_finite() || lap <= 0.0 || lap > 24.0 * 3600.0 {
@@ -418,16 +732,180 @@ fn hold_in_range(hold: f32) -> Result<(), String> {
     Ok(())
 }
 
+/// `hour:minute`.
+fn time_of_day(value: &str) -> Result<(u8, u8), String> {
+    let (h, m) = value.split_once(':').ok_or("clock is hour:minute")?;
+    let h: u8 = h.trim().parse().map_err(|_| "clock is hour:minute")?;
+    let m: u8 = m.trim().parse().map_err(|_| "clock is hour:minute")?;
+    if h > 23 || m > 59 {
+        return Err(format!("{h}:{m} is not a time of day"));
+    }
+    Ok((h, m))
+}
+
+fn yes_no(key: &str, value: &str) -> Result<bool, String> {
+    match value.to_ascii_lowercase().as_str() {
+        "true" | "yes" | "1" => Ok(true),
+        "false" | "no" | "0" => Ok(false),
+        _ => Err(format!("{key} is true or false")),
+    }
+}
+
+/// A point in the world (x, y, z absolute).
+fn point(value: &str) -> Result<Vec3, String> {
+    let v = numbers(value, 3, 3)?;
+    place(v[0], v[1])?;
+    height_in_range(v[2])?;
+    Ok((v[0], v[1], v[2]))
+}
+
+/// An offset in the subject's frame (right, forward, up).
+fn offset(value: &str) -> Result<Vec3, String> {
+    let v = numbers(value, 3, 3)?;
+    if v.iter().any(|c| c.abs() > 200.0) {
+        return Err("an offset is within 200 m of the subject".into());
+    }
+    Ok((v[0], v[1], v[2]))
+}
+
+/// `06:00 -> 20:00[, seconds][, hold|loop|bounce]`.
+fn clock_sweep(value: &str) -> Result<SweepLine, String> {
+    const FORM: &str = "clock_sweep is `hh:mm -> hh:mm[, seconds][, hold|loop|bounce]`";
+    let mut parts = value.split(',');
+    let (from, to) = parts.next().unwrap_or("").split_once("->").ok_or(FORM)?;
+    let (from, to) = (time_of_day(from.trim())?, time_of_day(to.trim())?);
+    let (mut over, mut end) = (None, None);
+    for part in parts.map(str::trim) {
+        match part.to_ascii_lowercase().as_str() {
+            "hold" if end.is_none() => end = Some(SweepEnd::Hold),
+            "loop" if end.is_none() => end = Some(SweepEnd::Loop),
+            "bounce" if end.is_none() => end = Some(SweepEnd::Bounce),
+            _ if over.is_none() && end.is_none() => over = Some(numbers(part, 1, 1)?[0]),
+            _ => return Err(FORM.into()),
+        }
+    }
+    Ok((from, to, over, end.unwrap_or(SweepEnd::Hold)))
+}
+
 fn apply(d: &mut Draft, key: &str, value: &str) -> Result<(), String> {
     match key {
-        "clock" => {
-            let (h, m) = value.split_once(':').ok_or("clock is hour:minute")?;
-            let h: u8 = h.trim().parse().map_err(|_| "clock is hour:minute")?;
-            let m: u8 = m.trim().parse().map_err(|_| "clock is hour:minute")?;
-            if h > 23 || m > 59 {
-                return Err(format!("{h}:{m} is not a time of day"));
+        "clock" => d.clock = Some(time_of_day(value)?),
+        "clock_sweep" => d.clock_sweep = Some(clock_sweep(value)?),
+        "timelapse_hours_per_s" => {
+            let r = numbers(value, 1, 1)?[0];
+            if !(r > 0.0 && r <= 24.0) {
+                return Err(format!("timelapse_hours_per_s {r} is not in (0, 24]"));
             }
-            d.clock = Some((h, m));
+            d.rate = Some(r);
+        }
+        "camera" | "camera_mode" => {
+            d.camera = Some(match value.to_ascii_lowercase().as_str() {
+                "follow" => Mode::Follow,
+                "free" => Mode::Free,
+                "orbit" => Mode::Orbit,
+                "car" | "mounted" => Mode::Car,
+                _ => return Err("camera is follow, free, orbit or car".into()),
+            });
+        }
+        "camera_pos" => d.camera_pos = Some(point(value)?),
+        "camera_look_at" => {
+            let lower = value.to_ascii_lowercase();
+            d.camera_look = Some(match lower.strip_prefix("subject") {
+                Some(rest) if rest.trim().is_empty() => Target::Subject((0.0, 0.0, 0.0)),
+                Some(rest) => {
+                    Target::Subject(offset(rest.trim_start().strip_prefix(',').ok_or(
+                        "camera_look_at is `x, y, z` or `subject[, right, forward, up]`",
+                    )?)?)
+                }
+                None => Target::Point(point(value)?),
+            });
+        }
+        "fov" => {
+            let f = numbers(value, 1, 1)?[0];
+            if !(5.0..=130.0).contains(&f) {
+                return Err(format!("fov {f} is not in 5..130 degrees"));
+            }
+            d.fov = Some(f);
+        }
+        "camera_type" => {
+            d.camera_type = Some(
+                match value.strip_prefix("0x").or(value.strip_prefix("0X")) {
+                    Some(hex) => u32::from_str_radix(hex, 16)
+                        .map_err(|_| format!("{value:?} is not a 32-bit hash"))?,
+                    None if !value.is_empty()
+                        && value
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'_') =>
+                    {
+                        super::joaat(value.as_bytes())
+                    }
+                    None => return Err("camera_type is a name or a 0x hash".into()),
+                },
+            );
+        }
+        "orbit_radius" => {
+            let r = numbers(value, 1, 1)?[0];
+            if !(0.5..=2000.0).contains(&r) {
+                return Err(format!("orbit_radius {r} is not in 0.5..2000 m"));
+            }
+            d.orbit_radius = Some(r);
+        }
+        "orbit_height" => {
+            let h = numbers(value, 1, 1)?[0];
+            if !(-50.0..=1000.0).contains(&h) {
+                return Err(format!("orbit_height {h} is not in -50..1000 m"));
+            }
+            d.orbit_height = Some(h);
+        }
+        "orbit_speed" => {
+            let s = numbers(value, 1, 1)?[0];
+            if !(-360.0..=360.0).contains(&s) {
+                return Err(format!(
+                    "orbit_speed {s} is not in -360..360 degrees a second"
+                ));
+            }
+            d.orbit_speed = Some(s);
+        }
+        "orbit_start" => d.orbit_start = Some(numbers(value, 1, 1)?[0]),
+        "orbit_center" | "orbit_centre" => d.orbit_center = Some(point(value)?),
+        "car_offset" => d.car_offset = Some(offset(value)?),
+        "subject" => {
+            d.subject = Some(match value.to_ascii_lowercase().as_str() {
+                "car" => Subject::Car,
+                "player" => Subject::Player,
+                "current_vehicle" => Subject::CurrentVehicle,
+                _ => return Err("subject is car, player or current_vehicle".into()),
+            });
+        }
+        "keep_vehicle" => d.keep_vehicle = Some(yes_no(key, value)?),
+        "heading" => d.heading = Some(numbers(value, 1, 1)?[0]),
+        "car_model" => {
+            let key = value
+                .strip_prefix("0x")
+                .or(value.strip_prefix("0X"))
+                .and_then(|hex| u64::from_str_radix(hex, 16).ok())
+                .filter(|k| *k != 0)
+                .ok_or("car_model is a 64-bit model key, 0x and hex (scout logs them)")?;
+            d.car_model = Some(key);
+        }
+        "place" => {
+            if !d.waypoints.is_empty() {
+                return Err("a scene has waypoints, an orbit or a place, one of them".into());
+            }
+            let v = numbers(value, 3, 4)?;
+            place(v[0], v[1])?;
+            height_in_range(v[2])?;
+            d.waypoints.push(Waypoint {
+                x: v[0],
+                y: v[1],
+                z: v[2],
+                speed: 1.0,
+                hold: 0.0,
+            });
+            if let Some(h) = v.get(3) {
+                d.heading = Some(*h);
+            }
+            d.placed = true;
         }
         "weather" => {
             let w = value.to_ascii_lowercase();
@@ -461,6 +939,8 @@ fn apply(d: &mut Draft, key: &str, value: &str) -> Result<(), String> {
             });
         }
         "look" | "look_at" => {
+            d.follow_key
+                .get_or_insert(if key == "look" { "look" } else { "look_at" });
             let lower = value.to_ascii_lowercase();
             let (kind, rest) = if key == "look_at" {
                 ("at", value)
@@ -481,8 +961,12 @@ fn apply(d: &mut Draft, key: &str, value: &str) -> Result<(), String> {
                 _ => return Err("look is `travel`, `heading <degrees>` or `at x, y, z`".into()),
             });
         }
-        "yaw" => d.yaw = numbers(value, 1, 1)?[0].to_radians(),
+        "yaw" => {
+            d.follow_key.get_or_insert("yaw");
+            d.yaw = numbers(value, 1, 1)?[0].to_radians();
+        }
         "pitch" => {
+            d.follow_key.get_or_insert("pitch");
             let p = numbers(value, 1, 1)?[0];
             if !(-89.0..=89.0).contains(&p) {
                 return Err(format!("pitch {p} is not in -89..89 degrees"));
@@ -490,6 +974,7 @@ fn apply(d: &mut Draft, key: &str, value: &str) -> Result<(), String> {
             d.pitch = Some(p.to_radians());
         }
         "sweep" => {
+            d.follow_key.get_or_insert("sweep");
             let v = numbers(value, 1, 2)?;
             let period = v.get(1).copied().unwrap_or(6.0);
             if !(0.0..=180.0).contains(&v[0]) || period <= 0.0 {
@@ -502,14 +987,11 @@ fn apply(d: &mut Draft, key: &str, value: &str) -> Result<(), String> {
             hold_in_range(h)?;
             d.hold = Some(h);
         }
-        "closed" => {
-            d.closed = match value.to_ascii_lowercase().as_str() {
-                "true" | "yes" | "1" => true,
-                "false" | "no" | "0" => false,
-                _ => return Err("closed is true or false".into()),
-            }
-        }
+        "closed" => d.closed = yes_no(key, value)?,
         "waypoint" => {
+            if d.placed {
+                return Err("a scene has waypoints, an orbit or a place, one of them".into());
+            }
             if d.orbit {
                 return Err("a scene has waypoints or an orbit, not both".into());
             }
@@ -528,6 +1010,9 @@ fn apply(d: &mut Draft, key: &str, value: &str) -> Result<(), String> {
             });
         }
         "orbit" => {
+            if d.placed {
+                return Err("a scene has waypoints, an orbit or a place, one of them".into());
+            }
             if !d.waypoints.is_empty() {
                 return Err("a scene has waypoints or an orbit, not both".into());
             }
@@ -614,6 +1099,7 @@ mod tests {
             pitch: None,
             sweep: (0.0, 6.0),
             hold: None,
+            cinema: Box::default(),
         }
     }
 
@@ -722,6 +1208,256 @@ heights = absolute
     }
 
     #[test]
+    fn a_cinematic_scene_reads_every_new_key() {
+        let text = "\
+[mount]
+place = 1, 2, 0.6, 120
+camera = car
+car_offset = 0.6, 3.4, 1.3
+camera_look_at = subject, 0, 0.7, 0.9
+fov = 35
+camera_type = 0x1234
+clock_sweep = 06:00 -> 20:00, 70
+car_model = 0x2C2AED8CDC208C27
+
+[ring]
+clock = 9:00
+timelapse_hours_per_s = 0.5
+subject = player
+waypoint = 0, 0, 1, 2
+waypoint = 0, 50, 1, 2
+orbit_radius = 4
+orbit_center = 10, 20, 30
+
+[still]
+place = 5, 6, 7
+camera_pos = 0, 0, 50
+camera_look_at = 100, 0, 0
+keep_vehicle = true
+camera_type = MY_CAMERA
+timelapse_hours_per_s = 2
+clock_sweep = 20:00 -> 20:00, loop
+";
+        let scenes = parse_file(text, "file").unwrap();
+        let mount = &scenes[0];
+        assert_eq!(mount.path.len(), 1);
+        assert_eq!(
+            (mount.path[0].x, mount.path[0].y, mount.path[0].z),
+            (1.0, 2.0, 0.6)
+        );
+        assert_eq!(
+            mount.cinema.camera,
+            Camera::Mounted {
+                offset: (0.6, 3.4, 1.3),
+                look: Target::Subject((0.0, 0.7, 0.9)),
+            }
+        );
+        assert_eq!(mount.cinema.heading, Some(120.0));
+        assert_eq!(mount.cinema.fov, Some(35.0));
+        assert_eq!(mount.cinema.camera_type, 0x1234);
+        assert_eq!(mount.cinema.car_model, Some(0x2C2A_ED8C_DC20_8C27));
+        assert_eq!(mount.cinema.subject, Subject::Car);
+        assert_eq!(mount.clock, (6, 0));
+        assert_eq!(
+            mount.cinema.timelapse,
+            Some(Timelapse::Sweep {
+                span: 14.0 * 3600.0,
+                over: 70.0,
+                end: SweepEnd::Hold,
+            })
+        );
+        assert_eq!(mount.clock_at(35.0), (13, 0, 0));
+        assert_eq!(mount.clock_at(1000.0), (20, 0, 0));
+        assert_eq!(
+            mount.look,
+            Look::Travel,
+            "the follow camera's look is untouched"
+        );
+        assert!(
+            mount.about.contains("car camera (fov 35)"),
+            "{}",
+            mount.about
+        );
+        assert!(
+            mount
+                .about
+                .contains("the clock sweeps 06:00 -> 20:00 over 70 s (then held)"),
+            "{}",
+            mount.about
+        );
+
+        let ring = &scenes[1];
+        assert_eq!(
+            ring.cinema.camera,
+            Camera::Orbit {
+                centre: Some((10.0, 20.0, 30.0)),
+                radius: 4.0,
+                height: 1.5,
+                speed: 6.0,
+                start: 0.0,
+                look: Target::Point((10.0, 20.0, 30.0)),
+            },
+            "orbit_* alone means an orbit, looking at its centre"
+        );
+        assert_eq!(ring.cinema.subject, Subject::Player);
+        assert_eq!(ring.cinema.timelapse, Some(Timelapse::Rate(0.5)));
+        assert_eq!(ring.clock_at(4.0), (11, 0, 0));
+        assert_eq!(ring.cinema.heading, None);
+        let pose = ring.pose(1.0);
+        assert_eq!(ring.subject_heading(&pose), pose.travel, "along the path");
+
+        let still = &scenes[2];
+        assert_eq!(
+            still.cinema.camera,
+            Camera::Free {
+                at: (0.0, 0.0, 50.0),
+                look: Target::Point((100.0, 0.0, 0.0)),
+            }
+        );
+        assert_eq!(still.cinema.subject, Subject::CurrentVehicle);
+        assert_eq!(still.cinema.camera_type, super::super::joaat(b"my_camera"));
+        assert_eq!(still.cinema.heading, None);
+        // The same time to the same time is a whole day, at 2 game hours a second.
+        assert_eq!(
+            still.cinema.timelapse,
+            Some(Timelapse::Sweep {
+                span: 86_400.0,
+                over: 12.0,
+                end: SweepEnd::Loop,
+            })
+        );
+        assert_eq!(still.clock_at(3.0), (2, 0, 0));
+        assert_eq!(still.clock_at(13.0), (22, 0, 0), "looped");
+    }
+
+    #[test]
+    fn a_scene_without_the_new_keys_is_as_before() {
+        let text = "[pan]\nclock = 9:30\nlook = heading 90\npitch = -6\nwaypoint = 0, 0, 10, 4\nwaypoint = 0, 100, 10, 4\n";
+        let pan = &parse_file(text, "f").unwrap()[0];
+        assert_eq!(*pan.cinema, Cinema::default());
+        assert!(!pan.cinema.camera.detached());
+        assert_eq!(pan.clock_at(500.0), (9, 30, 0), "the clock stays paused");
+        assert_eq!(
+            pan.about,
+            "2 waypoints, heights above the ground, 09:30, sunny, a lap about 50 s"
+        );
+    }
+
+    #[test]
+    fn a_heading_under_the_follow_camera_turns_the_car_as_look_does() {
+        let placed = &parse_file("place = 1, 2, 3, 45\n", "f").unwrap()[0];
+        assert_eq!(placed.look, Look::Heading(45.0));
+        assert_eq!(placed.cinema.heading, None);
+        assert_eq!(placed.pose(99.0).at, (1.0, 2.0), "a place stays put");
+        let headed = &parse_file("heading = 30\nwaypoint = 1, 2, 3, 4\n", "f").unwrap()[0];
+        assert_eq!(headed.look, Look::Heading(30.0));
+        let e = parse_file(
+            "heading = 30\nlook = heading 10\nwaypoint = 1, 2, 3, 4\n",
+            "f",
+        )
+        .unwrap_err();
+        assert!(e.contains("give one"), "{e}");
+    }
+
+    #[test]
+    fn a_bad_cinematic_line_refuses_the_file_and_says_why() {
+        let w = "waypoint = 1, 2, 3, 4\n";
+        for (text, wanted) in [
+            (format!("fov = 50\n{w}"), "needs a script camera"),
+            (
+                format!("camera_look_at = 1, 2, 3\n{w}"),
+                "needs a script camera",
+            ),
+            (format!("camera = free\n{w}"), "needs `camera_pos`"),
+            (format!("camera = orbit\n{w}"), "needs `orbit_radius`"),
+            (format!("camera = car\n{w}"), "needs `car_offset`"),
+            (
+                format!("camera_pos = 1, 2, 3\ncar_offset = 0, 1, 1\n{w}"),
+                "different cameras",
+            ),
+            (
+                format!("camera = orbit\norbit_radius = 3\ncar_offset = 0, 1, 1\n{w}"),
+                "is for `camera = car`",
+            ),
+            (
+                format!("camera = car\ncar_offset = 0, 3, 1\npitch = -5\n{w}"),
+                "steers the game's follow camera",
+            ),
+            (
+                format!("car_offset = 0, 3, 1\nlook = heading 5\n{w}"),
+                "`look` steers",
+            ),
+            (
+                format!("clock = 10:00\nclock_sweep = 06:00 -> 08:00, 10\n{w}"),
+                "both set the start",
+            ),
+            (
+                format!("clock_sweep = 06:00 -> 08:00\n{w}"),
+                "needs its seconds",
+            ),
+            (
+                format!("clock_sweep = 06:00 -> 08:00, 10\ntimelapse_hours_per_s = 1\n{w}"),
+                "give one",
+            ),
+            (
+                format!("clock_sweep = 06:00 - 08:00, 10\n{w}"),
+                "clock_sweep is",
+            ),
+            (
+                format!("clock_sweep = 06:00 -> 25:00, 10\n{w}"),
+                "not a time of day",
+            ),
+            (
+                format!("clock_sweep = 06:00 -> 08:00, 10, 20\n{w}"),
+                "clock_sweep is",
+            ),
+            (
+                format!("clock_sweep = 06:00 -> 08:00, 0\n{w}"),
+                "0 to a day",
+            ),
+            (format!("timelapse_hours_per_s = 0\n{w}"), "(0, 24]"),
+            (
+                format!("camera = car\ncar_offset = 0, 3, 1\nfov = 200\n{w}"),
+                "5..130",
+            ),
+            (format!("camera = drone\n{w}"), "camera is follow"),
+            (format!("orbit_radius = 0.1\n{w}"), "0.5..2000"),
+            (format!("car_offset = 0, 300, 1\n{w}"), "within 200 m"),
+            (
+                format!("car_offset = 0, 0, 1\ncamera_look_at = subject, 0, 0, 1\n{w}"),
+                "looks at the point it stands on",
+            ),
+            (
+                format!("car_offset = 0, 3, 1\ncamera_look_at = subject 0, 0, 1\n{w}"),
+                "camera_look_at is",
+            ),
+            (format!("car_model = 1234\n{w}"), "64-bit model key"),
+            (format!("car_model = 0x0\n{w}"), "64-bit model key"),
+            (
+                format!("subject = player\ncar_model = 0x1234\n{w}"),
+                "needs a car",
+            ),
+            (format!("subject = dog\n{w}"), "subject is car"),
+            (
+                format!("subject = player\nkeep_vehicle = true\n{w}"),
+                "disagree",
+            ),
+            (format!("keep_vehicle = maybe\n{w}"), "true or false"),
+            (format!("camera_type = a b\n{w}"), "camera_type is"),
+            (format!("place = 1, 2, 3\n{w}"), "one of them"),
+            (format!("{w}place = 1, 2, 3\n"), "one of them"),
+            (
+                "orbit = 5, 5, 100, 30, 6\nplace = 1, 2, 3\n".into(),
+                "one of them",
+            ),
+            ("place = 1, 2\n".into(), "3 to 4 numbers"),
+        ] {
+            let e = parse_file(&text, "f").unwrap_err();
+            assert!(e.contains(wanted), "{text:?}: {e}");
+        }
+    }
+
+    #[test]
     fn lines_before_a_section_are_a_scene_named_after_the_file() {
         let scenes = parse_file("waypoint = 1, 2, 3, 4\n", "mine").unwrap();
         assert_eq!(scenes[0].name, "mine");
@@ -740,7 +1476,7 @@ heights = absolute
                 "not a weather",
             ),
             ("[a]\nwaypoint = 99999, 2, 3, 4\n", "outside the world"),
-            ("[a]\nfov = 50\nwaypoint = 1, 2, 3, 4\n", "unknown key"),
+            ("[a]\nzoom = 50\nwaypoint = 1, 2, 3, 4\n", "unknown key"),
             ("[a]\nclock = 12:00\n", "no `waypoint`"),
             (
                 "[a]\nwaypoint = 1, 2, 3, 4\n[a]\nwaypoint = 1, 2, 3, 4\n",

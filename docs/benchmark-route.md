@@ -105,6 +105,97 @@ look heading (or towards the `look = at` point) and the camera is set
 relative to it, so the car stays in the picture (its paint is part of the
 reflections scene).
 
+## Cinematic scenes
+
+A scene can also have a camera of its own, apart from the car, a clock
+that runs, and a subject other than the small car, for close-ups and
+timelapses. Four presets are in
+`crates/larp-hle/src/benchroute/cinematic-presets.ini` (not built in: point
+`LARP_BENCH_SCENE_FILE` at the file and name one with `LARP_BENCH_ROUTE`):
+
+| Preset | What it shows |
+| --- | --- |
+| `windshield_rt` | The small car parked by Vice Beach Marina at 17:30, a camera 3.4 m ahead of it and 1.3 m up looking back at the windshield, fov 35. Glass reflections. |
+| `car_paint_orbit` | A 4.8 m orbit of the parked car on Shore Drive at 8 degrees a second, 0.9 m up, the clock going 17:00 to 19:00 and back over 90 s each way. Paint and clear coat. |
+| `vice_timelapse` | A fixed camera on Starfish Island looking west at downtown across the bay, 06:00 to 20:00 over 70 s, then held. Shadows, clouds, fog, water. |
+| `character_hair_shadows` | The player on foot on the beach facing the sea, a 1.6 m orbit at head height, 16:30 to 19:00 over 60 s. Hair, skin and shadows on the face. |
+
+Their places are the showcases'; the subjects' heights above the ground
+(0.6 m for the car, 1.0 m for the player) and the camera offsets are first
+guesses, not yet checked in game.
+
+```ini
+[my_close_up]
+place = 1503.1, -80.9, 0.6, 120         ; x, y, z, heading: the subject held still there
+                                        ; (or waypoints / an orbit path as above)
+heights = ground, 0                     ; z above the ground, no floor above sea level
+
+camera = car                            ; follow (the game's, the default), free, orbit or car
+car_offset = 0.6, 3.4, 1.3              ; car: right, forward, up from the subject, turning with it
+camera_look_at = subject, 0, 0.7, 0.9   ; an offset from the subject, or a point `x, y, z`
+fov = 35                                ; degrees (default: the title's)
+
+; camera = free:   camera_pos = x, y, z (absolute)
+; camera = orbit:  orbit_radius = 4.8, orbit_height = 0.9 (1.5), orbit_speed = 8 (6 degrees
+;                  a second, counter-clockwise; negative the other way), orbit_start = 35
+;                  (degrees off the subject's heading: 0 is in front of it), and
+;                  orbit_center = x, y, z to circle a point instead of the subject
+; camera_type = DEFAULT_SCRIPTED_CAMERA  ; the script camera's type: a name (hashed) or 0x hash
+
+clock_sweep = 06:00 -> 20:00, 70        ; instead of `clock`: over 70 s of the flight, then held;
+                                        ; `, loop` or `, bounce` to repeat; the same time twice
+                                        ; is a whole day; it may cross midnight
+; timelapse_hours_per_s = 0.2           ; the sweep's pace instead of its seconds, or alone: the
+                                        ; clock runs on from `clock` at that pace
+
+subject = car                           ; car (made for the route), player (on foot) or
+                                        ; current_vehicle (the one the player is in; a car is
+                                        ; made if none); keep_vehicle = true is the same
+heading = 120                           ; the subject's heading (default: along the path)
+car_model = 0x2C2AED8CDC208C27          ; the 64-bit model key of the car made (scout logs the
+                                        ; key of the vehicle the player is in)
+```
+
+What the keys do:
+
+- **A script camera** (`camera = free`, `orbit` or `car`, or one of
+  `camera_pos`, `orbit_*`, `car_offset` alone) replaces the follow camera
+  once the flight starts, and the game gets its own camera back when the
+  route stops. `look`, `pitch`, `yaw` and `sweep` steer the follow camera
+  and are refused with a script camera; aim it with `camera_look_at`. The
+  subject is turned to `heading`, or along its path, not towards what the
+  camera looks at. If the title drops the camera it is made again (three
+  times at most); if it takes the picture back, it is asked again every 30
+  frames (both logged).
+- **The clock** is set every frame from the flight's time (whole game
+  seconds), the same as the path and the camera: with
+  `LARP_BENCH_FRAME_LOCK`, frame n has the same sun on every run. A held
+  moment (`hold_s`, `LARP_BENCH_HOLD_S`) holds the clock too. The log says
+  when a held sweep ends: `bench route: <scene>: the clock sweep ended at 20:00`.
+- **The subject** is held frozen and without collision, as the flying car
+  is, so it glides along a path: its wheels or legs do not move. `place`
+  is a path of one point; such a scene logs no laps. Under the follow
+  camera `heading` turns the car as `look = heading` does.
+- **`car_model`** makes another car through the same create call as the
+  small car. A key the title does not know stops the route with `the
+  title refused the car`.
+
+The script camera uses nine more of the title's natives (CREATE_CAMERA,
+DOES_CAM_EXIST, IS_CAM_RENDERING, SET_CAM_ACTIVE, RENDER_SCRIPT_CAMS,
+SET_CAM_COORD, POINT_CAM_AT_COORD, SET_CAM_FOV, DESTROY_CAM) and
+`current_vehicle` one (GET_VEHICLE_PED_IS_USING), checked like the others
+only when a scene uses them; the clock and the rest need none beyond the
+route's own. None of these were tried in game yet: if CREATE_CAMERA makes
+no camera of `DEFAULT_SCRIPTED_CAMERA`, the route stops and says so; trace
+the title's own CREATE_CAMERA calls (ViceHook's `trace CREATE_CAMERA`) for
+the type its scripts use and set `camera_type`.
+
+Pedestrians and other characters are not spawned. The title makes them
+with `VI_CREATE_PED_ASYNC` and a task type of its own (ViceHook's
+`docs/SPAWNING.md`, test 9), as it makes cars; wiring it here needs the
+ped model keys to ask for, and a check in game that the ped task type is in
+the elected script's program, as the vehicle one is.
+
 ## Finding places: `scout`
 
 `LARP_BENCH_ROUTE=scout` changes nothing in the world. Every 2 s, when the
@@ -113,6 +204,13 @@ above the ground, with a `waypoint = ...` line ready to paste:
 
 ```
 bench route: scout: at 1350.2, -95.4, 3.1 heading 270 (1.0 m above the ground); `waypoint = 1350.2, -95.4, 3.1, 5` (heights = absolute), `look = heading 270`
+```
+
+In a vehicle, it also logs the vehicle's model key once (when the
+natives for it are as expected), for `car_model`:
+
+```
+bench route: scout: in a vehicle of model 0x2c2aed8cdc208c27; `car_model = 0x2c2aed8cdc208c27`
 ```
 
 ## Frame-matched runs

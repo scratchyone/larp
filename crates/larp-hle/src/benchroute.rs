@@ -23,6 +23,13 @@
 //! instead of the wall clock, so frame n after the start is the same view on
 //! every run (frame-matched captures for a wipe or a video).
 //!
+//! A scene may also be cinematic ([`cinema`]): a script camera of its own
+//! apart from the car (fixed, orbiting or mounted on the subject, with its
+//! field of view), the clock swept through the day on the flight's time,
+//! and the player on foot, the player's own vehicle or another car model as
+//! the subject. Presets: `benchroute/cinematic-presets.ini`. The camera
+//! natives are checked only for a scene that has such a camera.
+//!
 //! The log says when the flight starts (`bench route: <route>: start`) and
 //! when each lap ends; `tools/frame-report` takes the window from there.
 //!
@@ -59,8 +66,10 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
+mod cinema;
 mod scene;
 
+use cinema::{Cinema, Placed, Subject};
 use larp_loader::callhook::{self, Regs};
 use scene::{Heights, Look, Scene, Waypoint};
 use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, EXCEPTION_RECORD, RtlUnwindEx};
@@ -125,6 +134,99 @@ const GET_ENTITY_HEADING: Native = Native {
 };
 const SCOUT_NATIVES: &[Native] = &[GET_ENTITY_COORDS, GET_ENTITY_HEADING];
 
+/// The script camera natives, checked only for a scene with a camera of its
+/// own (`camera = free`, `orbit` or `car`). From the NativeDB as for the
+/// others (its `CAM` namespace).
+const CREATE_CAMERA: Native = Native {
+    name: "CREATE_CAMERA",
+    id: 0x15B9_93B9_A832_0786,
+    rva: 0x3CC_FE80,
+};
+const DOES_CAM_EXIST: Native = Native {
+    name: "DOES_CAM_EXIST",
+    id: 0x89B0_28FB_EAC5_2BA8,
+    rva: 0x3CD_0250,
+};
+const IS_CAM_RENDERING: Native = Native {
+    name: "IS_CAM_RENDERING",
+    id: 0x3AC9_2C60_BBEA_0759,
+    rva: 0x3CD_3BA0,
+};
+const SET_CAM_ACTIVE: Native = Native {
+    name: "SET_CAM_ACTIVE",
+    id: 0x9EC7_FF37_78D6_A435,
+    rva: 0x3CD_64A0,
+};
+const RENDER_SCRIPT_CAMS: Native = Native {
+    name: "RENDER_SCRIPT_CAMS",
+    id: 0x1B6B_D1B0_CCD7_EE98,
+    rva: 0x3CD_5EE0,
+};
+const SET_CAM_COORD: Native = Native {
+    name: "SET_CAM_COORD",
+    id: 0x611B_6219_0611_82BE,
+    rva: 0x3CD_6540,
+};
+const POINT_CAM_AT_COORD: Native = Native {
+    name: "POINT_CAM_AT_COORD",
+    id: 0xE3C5_BF3D_6B74_C6CB,
+    rva: 0x3CD_5500,
+};
+const SET_CAM_FOV: Native = Native {
+    name: "SET_CAM_FOV",
+    id: 0x7726_2BD6_D899_91A6,
+    rva: 0x3CD_6640,
+};
+const DESTROY_CAM: Native = Native {
+    name: "DESTROY_CAM",
+    id: 0x2802_AEBA_B198_1F49,
+    rva: 0x3CD_00E0,
+};
+const CAMERA_NATIVES: &[Native] = &[
+    CREATE_CAMERA,
+    DOES_CAM_EXIST,
+    IS_CAM_RENDERING,
+    SET_CAM_ACTIVE,
+    RENDER_SCRIPT_CAMS,
+    SET_CAM_COORD,
+    POINT_CAM_AT_COORD,
+    SET_CAM_FOV,
+    DESTROY_CAM,
+];
+
+/// The vehicle the player is in: checked for `subject = current_vehicle`,
+/// and (with GET_ENTITY_MODEL) for `scout`, which then also logs the model
+/// key of the player's vehicle for `car_model`.
+const GET_VEHICLE_PED_IS_USING: Native = Native {
+    name: "GET_VEHICLE_PED_IS_USING",
+    id: 0xE5D1_5782_9F6B_52FE,
+    rva: 0x4BF_5050,
+};
+const GET_ENTITY_MODEL: Native = Native {
+    name: "GET_ENTITY_MODEL",
+    id: 0x6DEF_2C9A_2589_560C,
+    rva: 0x3C0_A460,
+};
+const VEHICLE_NATIVES: &[Native] = &[GET_VEHICLE_PED_IS_USING];
+const MODEL_NATIVES: &[Native] = &[GET_VEHICLE_PED_IS_USING, GET_ENTITY_MODEL];
+
+/// The natives a route needs beyond [`ALL`], each checked at install.
+fn extra_natives(route: &Route) -> Vec<Native> {
+    match route {
+        Route::Scout => SCOUT_NATIVES.to_vec(),
+        Route::Fly(scene) => {
+            let mut extra = Vec::new();
+            if scene.cinema.camera.detached() {
+                extra.extend_from_slice(CAMERA_NATIVES);
+            }
+            if scene.cinema.subject == Subject::CurrentVehicle {
+                extra.extend_from_slice(VEHICLE_NATIVES);
+            }
+            extra
+        }
+    }
+}
+
 /// `LARP_BENCH_EMPTY=1`: no pedestrians or traffic (the density natives at 0 every frame).
 fn empty() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -156,6 +258,9 @@ const PIN: usize = 0x381_A110;
 const UNPIN: usize = 0x205_D410;
 const VEHICLE_TASK: u64 = 0xB160_382E_3F59_FF92;
 const CAR_MODEL: u64 = 0x2C2A_ED8C_DC20_8C27;
+/// How many times a script camera the title dropped is made again before
+/// the route stops.
+const CAMERA_REMAKES: u32 = 3;
 const SPAWN_WAIT: Duration = Duration::from_secs(30);
 
 /// The script thread election (frames).
@@ -219,6 +324,7 @@ fn downtown() -> Scene {
         pitch: Some(scene::DEFAULT_PITCH),
         sweep: (60f32.to_radians(), 6.0),
         hold: None,
+        cinema: Box::default(),
     }
 }
 
@@ -380,6 +486,12 @@ static LAST_FRAME: AtomicI64 = AtomicI64::new(-1);
 static STATE: Mutex<Option<Driver>> = Mutex::new(None);
 /// Where the last fault caught by the guard was.
 static FAULT_AT: AtomicUsize = AtomicUsize::new(0);
+/// The route's script camera (-1: none), to be put away when it stops.
+static CAMERA: AtomicI64 = AtomicI64::new(-1);
+/// The player's own vehicle taken by the route, given back when it stops.
+static KEPT: Mutex<Option<Entity>> = Mutex::new(None);
+/// `scout` also logs the model key of the player's vehicle (its natives checked).
+static SCOUT_MODELS: AtomicBool = AtomicBool::new(false);
 
 /// Clears [`TICKING`] on every exit, a Rust unwind out of the step included.
 struct Ticking;
@@ -877,8 +989,8 @@ impl Drop for Spawning {
     }
 }
 
-/// Starts making the car at (x, y, z) facing `heading`.
-fn spawn_car(x: f32, y: f32, z: f32, heading: f32) -> Step<Spawning> {
+/// Starts making a car of `model` at (x, y, z) facing `heading`.
+fn spawn_car(model: u64, x: f32, y: f32, z: f32, heading: f32) -> Step<Spawning> {
     let token = token_for(VEHICLE_TASK)?;
     // The 96-byte block as the title's own calls fill it: model at +0x00, no
     // setup (-1) at +0x1C, position at +0x20, heading at +0x30, flags
@@ -886,7 +998,7 @@ fn spawn_car(x: f32, y: f32, z: f32, heading: f32) -> Step<Spawning> {
     // type token.
     let p = vector(x, y, z);
     let mut cells = [0u64; 14];
-    cells[0] = CAR_MODEL;
+    cells[0] = model;
     cells[3] = 0xffff_ffff << 32;
     cells[4] = p[0];
     cells[5] = p[1];
@@ -1001,7 +1113,82 @@ struct Flight {
     /// The smoothed ground height (none until first found).
     ground: Option<f32>,
     laps: u32,
+    /// The scene's script camera, if it has one.
+    camera: Option<ScriptCamera>,
+    /// The clock last set by a timelapse.
+    clock: Option<(u8, u8, u8)>,
+    /// A held clock sweep has reached its end (logged once).
+    swept: bool,
 }
+
+/// A scene's script camera while the flight runs.
+struct ScriptCamera {
+    handle: i32,
+    /// Rendered through, and the game frame it was last asked to be.
+    shown: Option<i64>,
+    /// Times made again after the title dropped it.
+    remakes: u32,
+    /// The title took the picture back at least once (logged once).
+    retaken: bool,
+}
+
+/// The vehicle `ped` is in or entering, if any.
+fn vehicle_of(ped: Entity) -> Step<Option<Entity>> {
+    let r = call(GET_VEHICLE_PED_IS_USING, &[ped.0[0], ped.0[1], flag(false)])?;
+    let v = Entity([r[0], r[1]]);
+    Ok(v.valid().then_some(v))
+}
+
+fn cam_exists(handle: i32) -> Step<bool> {
+    Ok(call(DOES_CAM_EXIST, &[int(handle)])?[0] & 0xff != 0)
+}
+
+fn render_script_cams(on: bool) -> Step<()> {
+    call(
+        RENDER_SCRIPT_CAMS,
+        &[
+            flag(on),
+            flag(false),
+            int(0),
+            flag(true),
+            flag(false),
+            int(0),
+        ],
+    )
+    .map(drop)
+}
+
+/// Makes the scene's script camera (not yet rendered through).
+fn make_camera(cinema: &Cinema) -> Step<i32> {
+    let handle =
+        call(CREATE_CAMERA, &[u64::from(cinema.camera_type), flag(true)])?[0] as u32 as i32;
+    if handle < 0 || !cam_exists(handle)? {
+        return Err(RouteError::Failed(format!(
+            "the title made no script camera of type {:#010x} (CREATE_CAMERA gave {handle}); try another camera_type",
+            cinema.camera_type
+        )));
+    }
+    CAMERA.store(i64::from(handle), Relaxed);
+    if let Some(fov) = cinema.fov {
+        call(SET_CAM_FOV, &[int(handle), f(fov)])?;
+    }
+    Ok(handle)
+}
+
+/// Gives the picture back to the game's camera and drops the route's
+/// script camera, ignoring errors (as [`release_player`]).
+fn camera_off() {
+    let handle = CAMERA.swap(-1, Relaxed);
+    if handle < 0 {
+        return;
+    }
+    let _ = render_script_cams(false);
+    let _ = call(DESTROY_CAM, &[int(handle as i32), flag(false)]);
+}
+
+/// Re-asks a script camera the title stopped rendering through at most
+/// this often (game frames).
+const CAMERA_RETRY_FRAMES: i64 = 30;
 
 struct Driver {
     phase: Phase,
@@ -1108,10 +1295,28 @@ impl Driver {
                 let me = player()?;
                 set_invincible(me)?;
                 let (x, y) = scene.spawn;
-                // Held at the spawn while the area streams in; the
-                // collision is asked for each frame until the ground is found.
-                freeze(me, true)?;
-                teleport(me, x, y, HOLD_Z)?;
+                let kept = match scene.cinema.subject {
+                    Subject::CurrentVehicle => {
+                        let kept = vehicle_of(me)?;
+                        match kept {
+                            Some(_) => tracing::info!(
+                                "bench route: {name}: the player's own vehicle is the subject"
+                            ),
+                            None => tracing::info!(
+                                "bench route: {name}: the player is in no vehicle; a car is made instead"
+                            ),
+                        }
+                        kept
+                    }
+                    _ => None,
+                };
+                *KEPT.lock().unwrap_or_else(|e| e.into_inner()) = kept;
+                // Held at the spawn while the area streams in (the player in
+                // its vehicle, with it); the collision is asked for each
+                // frame until the ground is found.
+                let lifted = kept.unwrap_or(me);
+                freeze(lifted, true)?;
+                teleport(lifted, x, y, HOLD_Z)?;
                 tracing::info!(
                     "bench route: {name}: waiting for the ground at ({x:.0}, {y:.0}) to load"
                 );
@@ -1123,15 +1328,32 @@ impl Driver {
                 call(REQUEST_COLLISION_AT_COORD, &[v[0], v[1]])?;
                 match ground_z(x, y)? {
                     Some(z) => {
-                        tracing::info!(
-                            "bench route: {name}: the ground loaded in {:.0} s; the car is being made",
-                            since.elapsed().as_secs_f32()
-                        );
-                        // The player beside the spawn, the car on it.
+                        let loaded = since.elapsed().as_secs_f32();
                         let me = player()?;
-                        teleport(me, x + 3.0, y, z + 1.0)?;
-                        freeze(me, false)?;
-                        Phase::Spawn(spawn_car(x, y, z + 0.5, 0.0)?)
+                        let kept = *KEPT.lock().unwrap_or_else(|e| e.into_inner());
+                        let ready = match (kept, scene.cinema.subject) {
+                            (Some(vehicle), _) => Some(vehicle),
+                            (None, Subject::Player) => Some(me),
+                            (None, _) => None,
+                        };
+                        if let Some(mover) = ready {
+                            tracing::info!(
+                                "bench route: {name}: the ground loaded in {loaded:.0} s"
+                            );
+                            teleport(mover, x, y, z + 1.0)?;
+                            let flight = start_flight(scene, mover, frame)?;
+                            self.started = true;
+                            Phase::Fly(flight)
+                        } else {
+                            tracing::info!(
+                                "bench route: {name}: the ground loaded in {loaded:.0} s; the car is being made"
+                            );
+                            // The player beside the spawn, the car on it.
+                            teleport(me, x + 3.0, y, z + 1.0)?;
+                            freeze(me, false)?;
+                            let model = scene.cinema.car_model.unwrap_or(CAR_MODEL);
+                            Phase::Spawn(spawn_car(model, x, y, z + 0.5, 0.0)?)
+                        }
                     }
                     None if since.elapsed() > GROUND_WAIT => {
                         return Err(RouteError::Failed(format!(
@@ -1202,6 +1424,8 @@ struct Scouting {
     last: Option<Instant>,
     /// The last place and heading logged.
     logged: Option<(f32, f32, f32, f32)>,
+    /// The model of the player's vehicle last logged (0: on foot).
+    model: u64,
 }
 
 impl Scouting {
@@ -1238,6 +1462,20 @@ impl Scouting {
         tracing::info!(
             "bench route: scout: at {x:.1}, {y:.1}, {z:.1} heading {h:.0} ({above}); `waypoint = {x:.1}, {y:.1}, {z:.1}, 5` (heights = absolute), `look = heading {h:.0}`"
         );
+        if SCOUT_MODELS.load(Relaxed) {
+            let model = match vehicle_of(me)? {
+                Some(v) => call(GET_ENTITY_MODEL, &[v.0[0], v.0[1]])?[0],
+                None => 0,
+            };
+            if model != self.model {
+                self.model = model;
+                if model != 0 {
+                    tracing::info!(
+                        "bench route: scout: in a vehicle of model {model:#018x}; `car_model = {model:#018x}`"
+                    );
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -1257,6 +1495,27 @@ fn start_flight(scene: &'static Scene, mover: Entity, frame: i64) -> Step<Flight
         ],
     )?;
     freeze(mover, true)?;
+    let camera = if scene.cinema.camera.detached() {
+        let handle = make_camera(&scene.cinema)?;
+        tracing::info!(
+            camera = handle,
+            "bench route: {}: a {} script camera{}",
+            scene.name,
+            scene.cinema.camera.mode(),
+            match scene.cinema.fov {
+                Some(fov) => format!(", fov {fov}"),
+                None => String::new(),
+            }
+        );
+        Some(ScriptCamera {
+            handle,
+            shown: None,
+            remakes: 0,
+            retaken: false,
+        })
+    } else {
+        None
+    };
     tracing::info!("bench route: {}: start ({})", scene.name, scene.about);
     let held = hold().or(scene.hold);
     tracing::info!(
@@ -1284,6 +1543,9 @@ fn start_flight(scene: &'static Scene, mover: Entity, frame: i64) -> Step<Flight
         last: now,
         ground: None,
         laps: 0,
+        camera,
+        clock: None,
+        swept: false,
     })
 }
 
@@ -1338,18 +1600,137 @@ impl Flight {
             self.ground = Some(self.ground.map_or(g, |h| h + (g - h) * alpha));
         }
         let z = scene.height(&pose, self.ground);
-        let (heading, relative, pitch) = scene.aim(&pose, z, t);
         let p = vector(x, y, z);
         let e = self.mover;
-        call(
-            SET_ENTITY_COORDS_NO_OFFSET,
-            &[e.0[0], e.0[1], p[0], p[1], 0, 0, 0, f(0.0)],
-        )?;
-        call(SET_ENTITY_HEADING, &[e.0[0], e.0[1], f(heading)])?;
-        call(SET_CAM_RELATIVE, &[f(relative), f(pitch)])?;
+        if self.camera.is_some() {
+            let heading = scene.subject_heading(&pose);
+            call(
+                SET_ENTITY_COORDS_NO_OFFSET,
+                &[e.0[0], e.0[1], p[0], p[1], 0, 0, 0, f(0.0)],
+            )?;
+            call(SET_ENTITY_HEADING, &[e.0[0], e.0[1], f(heading)])?;
+            let subject = Placed {
+                at: (x, y, z),
+                heading,
+            };
+            self.aim_camera(&subject, t, frame)?;
+        } else {
+            let (heading, relative, pitch) = scene.aim(&pose, z, t);
+            call(
+                SET_ENTITY_COORDS_NO_OFFSET,
+                &[e.0[0], e.0[1], p[0], p[1], 0, 0, 0, f(0.0)],
+            )?;
+            call(SET_ENTITY_HEADING, &[e.0[0], e.0[1], f(heading)])?;
+            call(SET_CAM_RELATIVE, &[f(relative), f(pitch)])?;
+        }
+        if let Some(lapse) = scene.cinema.timelapse {
+            let now = scene.clock_at(t);
+            if self.clock != Some(now) {
+                let (h, m, s) = now;
+                call(
+                    SET_CLOCK_TIME,
+                    &[int(h.into()), int(m.into()), int(s.into()), flag(false)],
+                )?;
+                self.clock = Some(now);
+            }
+            if let cinema::Timelapse::Sweep {
+                over,
+                end: cinema::SweepEnd::Hold,
+                ..
+            } = lapse
+                && t >= over
+                && !self.swept
+            {
+                self.swept = true;
+                tracing::info!(
+                    game_frame = frame,
+                    "bench route: {}: the clock sweep ended at {:02}:{:02} ({t:.1} s)",
+                    scene.name,
+                    now.0,
+                    now.1
+                );
+            }
+        }
         if pose.laps != self.laps {
             self.laps = pose.laps;
-            tracing::info!("bench route: {}: lap {} at {t:.0} s", scene.name, pose.laps);
+            // A scene standing at one place has no laps to tell.
+            if scene.path.len() > 1 {
+                tracing::info!("bench route: {}: lap {} at {t:.0} s", scene.name, pose.laps);
+            }
+        }
+        Ok(())
+    }
+
+    /// Points the scene's script camera for this frame, and keeps the
+    /// picture coming from it: made again if the title dropped it, asked
+    /// again (now and then) if the title took the picture back.
+    fn aim_camera(&mut self, subject: &Placed, t: f32, frame: i64) -> Step<()> {
+        let scene = self.scene;
+        let Some(camera) = self.camera.as_mut() else {
+            return Ok(());
+        };
+        let Some(view) = scene.cinema.camera.view(subject, t) else {
+            return Ok(());
+        };
+        if !cam_exists(camera.handle)? {
+            if camera.remakes >= CAMERA_REMAKES {
+                return Err(RouteError::Failed(format!(
+                    "the title dropped the script camera {} times",
+                    camera.remakes + 1
+                )));
+            }
+            camera.remakes += 1;
+            tracing::warn!(
+                "bench route: {}: the title dropped the script camera; making it again",
+                scene.name
+            );
+            camera.handle = make_camera(&scene.cinema)?;
+            camera.shown = None;
+        }
+        let h = int(camera.handle);
+        let eye = vector(view.eye.0, view.eye.1, view.eye.2);
+        call(SET_CAM_COORD, &[h, eye[0], eye[1], flag(false)])?;
+        // A camera on the point it looks at has no direction: kept as it was.
+        if view.reach() > 0.05 {
+            let at = vector(view.target.0, view.target.1, view.target.2);
+            call(POINT_CAM_AT_COORD, &[h, at[0], at[1]])?;
+        }
+        let ask = match camera.shown {
+            None => true,
+            Some(last) => {
+                frame - last >= CAMERA_RETRY_FRAMES && call(IS_CAM_RENDERING, &[h])?[0] & 0xff == 0
+            }
+        };
+        if ask {
+            if camera.shown.is_some() && !camera.retaken {
+                camera.retaken = true;
+                tracing::warn!(
+                    "bench route: {}: the title took the picture back from the script camera; asking again every {CAMERA_RETRY_FRAMES} frames",
+                    scene.name
+                );
+            }
+            if camera.shown.is_none() {
+                let (heading, pitch) = view.aim();
+                tracing::info!(
+                    "bench route: {}: the script camera at {:.1}, {:.1}, {:.1} looks at {:.1}, {:.1}, {:.1} (heading {heading:.0}, pitch {pitch:.0}, {:.1} m)",
+                    scene.name,
+                    view.eye.0,
+                    view.eye.1,
+                    view.eye.2,
+                    view.target.0,
+                    view.target.1,
+                    view.target.2,
+                    view.reach()
+                );
+            }
+            call(SET_CAM_ACTIVE, &[h, flag(true)])?;
+            render_script_cams(true)?;
+            camera.shown = Some(frame);
+        } else if camera
+            .shown
+            .is_some_and(|last| frame - last >= CAMERA_RETRY_FRAMES)
+        {
+            camera.shown = Some(frame);
         }
         Ok(())
     }
@@ -1416,9 +1797,25 @@ fn stop(e: &RouteError) {
     }
 }
 
-/// Undoes the player's freeze and collision changes, ignoring errors: the
-/// route may already be in a bad state. The route's car is left as it is.
+/// Undoes the player's freeze and collision changes (and those of the
+/// player's own vehicle, when the route took it) and gives the picture back
+/// to the game's camera, ignoring errors: the route may already be in a bad
+/// state. The route's car is left as it is.
 fn release_player() {
+    camera_off();
+    if let Some(vehicle) = KEPT.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let _ = call(
+            SET_ENTITY_COLLISION,
+            &[
+                vehicle.0[0],
+                vehicle.0[1],
+                flag(true),
+                flag(true),
+                flag(true),
+            ],
+        );
+        let _ = freeze(vehicle, false);
+    }
     let Ok(me) = player() else {
         return;
     };
@@ -1485,8 +1882,8 @@ pub unsafe fn install(blake3_hex: &str, base: usize, size: usize) {
         return;
     }
     let scouting = matches!(route, Route::Scout);
-    let extra: &[Native] = if scouting { SCOUT_NATIVES } else { &[] };
-    for n in ALL.iter().chain(extra) {
+    let extra = extra_natives(&route);
+    for n in ALL.iter().chain(&extra) {
         if n.rva + 0x100 > size {
             tracing::warn!("bench route: off: {} is outside the image", n.name);
             return;
@@ -1497,6 +1894,17 @@ pub unsafe fn install(blake3_hex: &str, base: usize, size: usize) {
             tracing::warn!("bench route: off: {} is not where 1.0.2.1 has it", n.name);
             return;
         }
+    }
+    // `scout` logs the model of the player's vehicle too where its natives
+    // are as expected; it runs without them.
+    if scouting
+        && MODEL_NATIVES.iter().all(|n| {
+            n.rva + 0x100 <= size
+                // SAFETY: inside the mapped image (checked first), as above.
+                && unsafe { handler_id(base, size, base + n.rva) } == Some(n.id)
+        })
+    {
+        SCOUT_MODELS.store(true, Relaxed);
     }
     let name = match &route {
         Route::Fly(s) => s.name.clone(),
@@ -1526,10 +1934,11 @@ pub unsafe fn install(blake3_hex: &str, base: usize, size: usize) {
     } {
         Ok(()) if scouting => tracing::info!(
             natives = ALL.len() + extra.len(),
+            vehicle_models = SCOUT_MODELS.load(Relaxed),
             "bench route: scout: natives checked; the player's place is logged from the script tick (PLAYER_PED_ID); nothing in the world is changed"
         ),
         Ok(()) => tracing::info!(
-            natives = ALL.len(),
+            natives = ALL.len() + extra.len(),
             "bench route: {name}: natives checked; the route runs from the script tick (PLAYER_PED_ID). It changes the time, the weather and the player's place: do not save afterwards"
         ),
         Err(e) => {
@@ -1609,6 +2018,156 @@ mod tests {
         assert!(unread.unwrap_err().contains("x.ini not read"));
         let bad = chosen(None, Some(("b.ini", Ok("[b]\nwaypoint = 1\n".into()))));
         assert!(bad.unwrap_err().contains("b.ini: line 2"));
+    }
+
+    const PRESETS: &str = include_str!("benchroute/cinematic-presets.ini");
+
+    #[test]
+    fn the_cinematic_presets_frame_their_subjects_up_close() {
+        let presets = scene::parse_file(PRESETS, "cinematic-presets").unwrap();
+        let names: Vec<&str> = presets.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "windshield_rt",
+                "car_paint_orbit",
+                "vice_timelapse",
+                "character_hair_shadows"
+            ]
+        );
+        for s in &presets {
+            assert!(
+                s.cinema.camera.detached(),
+                "{}: a camera of its own",
+                s.name
+            );
+            assert!(s.cinema.fov.is_some(), "{}", s.name);
+            assert_eq!(s.path.len(), 1, "{}: placed, standing still", s.name);
+            for t in [0.0, 10.0, 45.0, 90.0] {
+                let pose = s.pose(t);
+                let z = s.height(&pose, Some(2.0));
+                let subject = Placed {
+                    at: (pose.at.0, pose.at.1, z),
+                    heading: s.subject_heading(&pose),
+                };
+                let view = s.cinema.camera.view(&subject, t).unwrap();
+                assert!(view.reach() > 0.5, "{} at {t} s: {view:?}", s.name);
+                let near = (view.eye.0 - subject.at.0).hypot(view.eye.1 - subject.at.1);
+                assert!(near < 60.0, "{}: the camera is {near} m away", s.name);
+            }
+        }
+        let by = |name: &str| presets.iter().find(|s| s.name == name).unwrap();
+        // The windshield shot: ahead of the car, a little above it, looking back down at it.
+        let w = by("windshield_rt");
+        let car = Placed {
+            at: (1503.1, -80.9, 2.6),
+            heading: 120.0,
+        };
+        let view = w.cinema.camera.view(&car, 0.0).unwrap();
+        let (fx, fy) = cinema::forward(120.0);
+        let ahead = (view.eye.0 - car.at.0) * fx + (view.eye.1 - car.at.1) * fy;
+        assert!((ahead - 3.4).abs() < 1e-3, "{ahead}");
+        let (h, pitch) = view.aim();
+        assert!(
+            (scene::heading((0.0, 0.0), (-fx, -fy)) - h).abs() < 15.0,
+            "looks back: {h}"
+        );
+        assert!(pitch < 0.0, "{pitch}");
+        assert_eq!(w.clock_at(60.0), (17, 30, 0), "no timelapse: a still sun");
+        // The timelapse: 06:00 -> 20:00 over 70 s, the same second at the same frame.
+        let v = by("vice_timelapse");
+        assert_eq!(v.clock_at(0.0), (6, 0, 0));
+        assert_eq!(v.clock_at(35.0), (13, 0, 0));
+        assert_eq!(v.clock_at(70.0), (20, 0, 0));
+        assert_eq!(
+            v.clock_at(2100.0 / 60.0),
+            (13, 0, 0),
+            "frame 2100 at 60 fps"
+        );
+        assert!(v.about.contains("06:00 -> 20:00 over 70 s"), "{}", v.about);
+        // The paint orbit goes back and forth over golden hour.
+        let p = by("car_paint_orbit");
+        assert_eq!(p.clock_at(45.0), (18, 0, 0));
+        assert_eq!(p.clock_at(135.0), (18, 0, 0));
+        assert_eq!(p.clock_at(180.0), (17, 0, 0));
+        // The player on foot, the camera at head height.
+        let c = by("character_hair_shadows");
+        assert_eq!(c.cinema.subject, Subject::Player);
+        assert_eq!(c.cinema.heading, Some(-90.0));
+        // From the file, by name, with a frame lock or not.
+        let picked = chosen(
+            Some("Windshield_RT"),
+            Some(("C:\\Larp\\cinematic-presets.ini", Ok(PRESETS.to_owned()))),
+        );
+        assert!(matches!(picked, Ok(Some(Route::Fly(s))) if s.name == "windshield_rt"));
+    }
+
+    #[test]
+    fn the_built_in_routes_keep_the_follow_camera_and_need_no_new_natives() {
+        for name in [
+            "downtown",
+            "reflections",
+            "shadows",
+            "lod_foliage",
+            "volumetrics",
+        ] {
+            let s = builtin(name).unwrap();
+            assert_eq!(*s.cinema, Cinema::default(), "{name}");
+            assert!(extra_natives(&Route::Fly(s)).is_empty(), "{name}");
+        }
+        let scout: Vec<&str> = extra_natives(&Route::Scout)
+            .iter()
+            .map(|n| n.name)
+            .collect();
+        assert_eq!(scout, ["GET_ENTITY_COORDS", "GET_ENTITY_HEADING"]);
+    }
+
+    #[test]
+    fn a_scene_asks_only_for_the_natives_it_uses() {
+        let scene = |text: &str| scene::parse_file(text, "s").unwrap().remove(0);
+        let names = |s: Scene| -> Vec<&'static str> {
+            extra_natives(&Route::Fly(s))
+                .iter()
+                .map(|n| n.name)
+                .collect()
+        };
+        let timelapse = scene("clock_sweep = 06:00 -> 20:00, 70\nplace = 1, 2, 3\n");
+        assert!(
+            names(timelapse).is_empty(),
+            "the clock natives are already checked"
+        );
+        let free = names(scene("camera_pos = 0, 0, 10\nplace = 1, 2, 3\n"));
+        assert_eq!(free.len(), CAMERA_NATIVES.len());
+        assert!(free.contains(&"CREATE_CAMERA") && free.contains(&"RENDER_SCRIPT_CAMS"));
+        let kept = names(scene("keep_vehicle = true\nplace = 1, 2, 3\n"));
+        assert_eq!(kept, ["GET_VEHICLE_PED_IS_USING"]);
+        let both = names(scene(
+            "subject = current_vehicle\ncar_offset = 0, 3, 1\nplace = 1, 2, 3\n",
+        ));
+        assert_eq!(both.len(), CAMERA_NATIVES.len() + 1);
+    }
+
+    #[test]
+    fn the_new_natives_are_distinct_and_their_own() {
+        let mut all: Vec<Native> = ALL.to_vec();
+        all.extend_from_slice(SCOUT_NATIVES);
+        all.extend_from_slice(CAMERA_NATIVES);
+        all.extend_from_slice(MODEL_NATIVES);
+        all.sort_by_key(|n| n.rva);
+        all.dedup_by_key(|n| n.rva);
+        for w in all.windows(2) {
+            assert_ne!(w[0].id, w[1].id, "{} and {}", w[0].name, w[1].name);
+        }
+        // Every camera native is in the title's CAM handlers (0x3CC_0000..0x3DA_0000).
+        assert!(
+            CAMERA_NATIVES
+                .iter()
+                .all(|n| (0x3CC_0000..0x3DA_0000).contains(&n.rva))
+        );
+        assert_eq!(
+            cinema::Cinema::default().camera_type,
+            joaat(b"DEFAULT_SCRIPTED_CAMERA")
+        );
     }
 
     #[test]
