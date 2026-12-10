@@ -132,7 +132,8 @@ pub(crate) fn drawn() {
             pipelines_split = MADE[0].load(Relaxed),
             pipelines_unmade = MADE[1].load(Relaxed),
             ?fell,
-            "mesh as vs: split dispatches drawn"
+            pairs = ?PAIRS.iter().map(|c| c.load(Relaxed)).collect::<Vec<_>>(),
+            "mesh as vs: split dispatches drawn (pairs: another index program, same arguments, user data only, views)"
         );
     }
 }
@@ -229,6 +230,24 @@ pub(crate) struct Held(pub(crate) std::sync::Arc<crate::pipeline::host::HostPipe
 unsafe impl Send for Held {}
 // SAFETY: as above.
 unsafe impl Sync for Held {}
+
+/// Consecutive split dispatches of recorded segments, by [`Pair`]: what one
+/// index dispatch for a run of them would have to take per dispatch.
+pub(crate) static PAIRS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// How a split dispatch's index program and arguments differ from the one
+/// before it in a segment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Pair {
+    /// Another index program (pipeline or root signature).
+    Program = 0,
+    /// The same program and the same mirrored arguments.
+    Same,
+    /// The same program; only root constants (user data) differ.
+    UserData,
+    /// The same program; a root view or table differs.
+    Views,
+}
 
 /// Split dispatches a segment holds at most before it is recorded.
 pub(crate) const SEGMENT_DRAWS: usize = 1024;
@@ -416,6 +435,33 @@ impl Segment {
         match arg {
             Saved::Constants { start, len } => &self.words[start as usize..(start + len) as usize],
             _ => &[],
+        }
+    }
+
+    /// How entry `b` differs from entry `a` ([`Pair`]).
+    pub(crate) fn pair(&self, a: &Entry, b: &Entry) -> Pair {
+        if (a.cs_root, a.cs) != (b.cs_root, b.cs) {
+            return Pair::Program;
+        }
+        let (x, y) = (&self.saved[a.args.clone()], &self.saved[b.args.clone()]);
+        let mut user = false;
+        for i in 0..b.mirrored as usize {
+            let (p, q) = (x.get(i).copied().unwrap_or(Saved::Unknown), y.get(i).copied().unwrap_or(Saved::Unknown));
+            if self.same(p, q) {
+                continue;
+            }
+            match (p, q) {
+                (Saved::Constants { .. }, Saved::Constants { .. }) => user = true,
+                _ => return Pair::Views,
+            }
+        }
+        if user { Pair::UserData } else { Pair::Same }
+    }
+
+    /// Counts the segment's consecutive dispatches by [`Pair`] ([`PAIRS`]).
+    pub(crate) fn count_pairs(&self) {
+        for w in self.entries.windows(2) {
+            PAIRS[self.pair(&w[0], &w[1]) as usize].fetch_add(1, Relaxed);
         }
     }
 
@@ -754,5 +800,31 @@ mod tests {
         assert!(!is_mesh_only(c ^ 1));
         let kept = MESH_ONLY.read().unwrap().iter().filter(|&&k| k == c).count();
         assert_eq!(kept, 1);
+    }
+
+    #[test]
+    fn mesh_split_segment_pairs_tell_user_data_from_views_and_programs() {
+        let mut s = Segment::default();
+        let push = |s: &mut Segment, ids: [usize; 4], user: &[u32], view: u64| {
+            let a = [Some(Mirror::Constants(user)), Some(Mirror::Srv(view)), Some(Mirror::Constants(&[9]))];
+            s.push(1, ids, (2, 2), (1, 9, 256), a.into_iter());
+        };
+        push(&mut s, IDS, &[1, 2], 0x100);
+        push(&mut s, IDS, &[1, 2], 0x100);
+        push(&mut s, IDS, &[1, 3], 0x100);
+        push(&mut s, IDS, &[1, 3], 0x200);
+        push(&mut s, [0x10, 0x20, 0x30, 0x41], &[1, 3], 0x200);
+        let e = &s.entries;
+        assert_eq!(s.pair(&e[0], &e[1]), Pair::Same);
+        assert_eq!(s.pair(&e[1], &e[2]), Pair::UserData);
+        assert_eq!(s.pair(&e[2], &e[3]), Pair::Views);
+        assert_eq!(s.pair(&e[3], &e[4]), Pair::Program);
+        // Parameters past the mesh program's (the pixel stage's) do not count.
+        let mut t = Segment::default();
+        for last in [&[1u32][..], &[2][..]] {
+            let a = [Some(Mirror::Constants(&[5])), Some(Mirror::Srv(0x100)), Some(Mirror::Constants(last))];
+            t.push(1, IDS, (2, 2), (1, 9, 256), a.into_iter());
+        }
+        assert_eq!(t.pair(&t.entries[0], &t.entries[1]), Pair::Same);
     }
 }

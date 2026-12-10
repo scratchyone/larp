@@ -7063,6 +7063,7 @@ impl State {
             self.host_pipeline = 0;
             return;
         };
+        segment.count_pairs();
         // SAFETY: a live buffer.
         let base = unsafe { buffer.GetGPUVirtualAddress() } + offset;
         if crate::perf_flags::opt_barriers() {
