@@ -124,7 +124,7 @@ fn sender() -> &'static Sender<Job> {
         let sender: &'static Sender<Job> = Box::leak(Box::new(Sender::new()));
         std::thread::Builder::new()
             .name(SENDER_NAME.to_owned())
-            .spawn(move || sender.run(send))
+            .spawn(move || sender.run(send_or_fail))
             .expect("the copy sender thread could not start");
         sender
     })
@@ -146,6 +146,20 @@ pub(super) fn drain() {
         "the copy sender waited for itself"
     );
     sender().drain(|| crate::submitzones::part(crate::submitzones::Part::AsyncDrain));
+}
+
+/// [`send`]; a panic in it ends the process as a failure does: the batch
+/// would otherwise stay pending, and the next [`drain`] (under the
+/// submission lock) would wait for it forever.
+fn send_or_fail(job: Job) {
+    if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| send(job))) {
+        let what = panic
+            .downcast_ref::<&str>()
+            .map(|s| (*s).to_owned())
+            .or_else(|| panic.downcast_ref::<String>().cloned())
+            .unwrap_or_default();
+        super::fail(format_args!("the copy sender panicked sending a batch ({what})"));
+    }
 }
 
 fn send(job: Job) {

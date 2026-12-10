@@ -309,7 +309,7 @@ pub(crate) fn count(c: Count, n: u64) {
 /// not 0; off by default).
 fn parts_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_SUBMIT_PARTS").is_ok_and(|v| !v.trim().is_empty() && v.trim() != "0"))
+    *ON.get_or_init(|| larp_core::switch::on("LARP_SUBMIT_PARTS"))
 }
 
 /// Times a part until it goes (nothing with the parts off).

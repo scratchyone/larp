@@ -44,10 +44,7 @@ pub(crate) fn opt_async_copy() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     opt_copy_batch()
         && *ON.get_or_init(|| {
-            let on = std::env::var("LARP_OPT_ASYNC_COPY").is_ok_and(|v| {
-                let v = v.trim();
-                v == "1" || v.eq_ignore_ascii_case("on")
-            });
+            let on = larp_core::switch::on("LARP_OPT_ASYNC_COPY");
             tracing::info!(on, "perf: copy-queue batch sent from its own thread (LARP_OPT_ASYNC_COPY)");
             on
         })

@@ -9344,6 +9344,10 @@ impl Host {
                 // get their signal first: values go up in the order sent.
                 self.signal_copies();
                 let value = self.copy_sent.fetch_add(1, Ordering::AcqRel) + 1;
+                // Batches are pushed, and the submitting thread's own copies
+                // sent and signalled, only under the submission lock, so no
+                // signal of its can come between a value and its batch.
+                debug_assert!(self.submitted.try_lock().is_err(), "a copy batch pushed outside the submission lock");
                 let _p = part(Part::AsyncPush);
                 copy_async::push(copy_async::Job { number, value, tiles, pieces, up, heap });
             } else {
@@ -9666,6 +9670,10 @@ impl Host {
     fn copy_send_refs_with(&self, number: u64, copies: &[CopyRef<'_>], unsignalled: bool) {
         let _zone = larp_tracy::zone!("copy_send");
         if unsignalled {
+            // Under the submission lock, as every push of a batch is
+            // ([`Host::small_and_heap_send`]): its signal follows the
+            // sender's values, never comes ahead of one.
+            debug_assert!(self.submitted.try_lock().is_err(), "copies sent outside the submission lock");
             copy_async::drain();
         }
         crate::record_stats::requested(copies.len());
