@@ -898,24 +898,6 @@ impl Module {
                 continue;
             }
             if of_index(self, roles, v, &mut memo, 0) {
-                // made of constants alone (no index on its way): the same everywhere
-                let mut indexed = false;
-                let mut walk = vec![v];
-                let mut met: HashSet<u32> = HashSet::new();
-                while let Some(w) = walk.pop() {
-                    let V::Inst(j) = w else { continue };
-                    if !met.insert(j) {
-                        continue;
-                    }
-                    if self.is_flat(roles, w) {
-                        indexed = true;
-                        break;
-                    }
-                    for_each_operand(&self.insts[j as usize].op, |o| walk.push(o));
-                }
-                if !indexed {
-                    continue;
-                }
                 // the same in every run of `wave` threads, for every index
                 let same = (0..lanes).all(|t| {
                     let first = t & !(wave - 1);
