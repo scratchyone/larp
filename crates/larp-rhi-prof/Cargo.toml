@@ -1,0 +1,15 @@
+[package]
+name = "larp-rhi-prof"
+description = "gpuprof's and cardzones' card timestamps, and the title's variable rate shading, on the larp-rhi boundary (the Vulkan host backend's P9)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+larp-rhi = { path = "../larp-rhi" }
+
+[lints]
+workspace = true
