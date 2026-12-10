@@ -88,6 +88,7 @@ pub mod frame;
 mod finals;
 pub mod cardzones;
 pub mod gpuprof;
+pub mod benchrec;
 mod fillclose;
 mod formatviews;
 mod halves;

@@ -75,6 +75,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
+pub mod benchmark;
 mod cinema;
 mod scene;
 
@@ -511,11 +512,22 @@ fn frame_lock() -> Option<f32> {
 /// the flight's frames.
 const FRAME_MARK: i64 = 300;
 
-/// The route in force, set once at install.
-static ROUTE: std::sync::OnceLock<Route> = std::sync::OnceLock::new();
+/// The route in force: set at install, or by a benchmark asked for from
+/// the menu ([`benchmark::request`]); each is leaked, as a flight holds its
+/// scene for good.
+static ROUTE: std::sync::atomic::AtomicPtr<Route> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+fn route() -> Option<&'static Route> {
+    // SAFETY: only ever a leaked box, never freed.
+    unsafe { ROUTE.load(std::sync::atomic::Ordering::Acquire).as_ref() }
+}
+
+fn set_route(route: Route) {
+    ROUTE.store(Box::into_raw(Box::new(route)), std::sync::atomic::Ordering::Release);
+}
 
 fn flying() -> Option<&'static Scene> {
-    match ROUTE.get() {
+    match route() {
         Some(Route::Fly(s)) => Some(s),
         _ => None,
     }
@@ -1152,6 +1164,9 @@ enum Phase {
     /// The car being made at the spawn.
     Spawn(Spawning),
     Fly(Flight),
+    /// A benchmark run measured: the player back where it was, the world's
+    /// time and weather as they were (`benchmark`).
+    Return(Instant),
     /// `scout`: the player's place logged now and then; nothing changed.
     Scout(Scouting),
     Stopped,
@@ -1336,19 +1351,20 @@ impl Driver {
                 if player()?.valid() {
                     tracing::info!(
                         "bench route: {name}: the player is in the world; setup starts in {} s",
-                        SETTLE.as_secs()
+                        benchmark::settle().as_secs()
                     );
                     Phase::Settle(Instant::now())
                 } else {
                     Phase::WaitPlayer
                 }
             }
-            Phase::Settle(since) if since.elapsed() < SETTLE => Phase::Settle(since),
+            Phase::Settle(since) if since.elapsed() < benchmark::settle() => Phase::Settle(since),
             Phase::Settle(_) => {
                 SETUP_BEGAN.store(true, Relaxed);
                 Phase::Setup
             }
             Phase::Setup => {
+                benchmark::save_world()?;
                 fix_time_and_weather(scene)?;
                 let me = player()?;
                 set_invincible(me)?;
@@ -1442,7 +1458,20 @@ impl Driver {
             },
             Phase::Fly(mut flight) => {
                 flight.step(frame)?;
-                Phase::Fly(flight)
+                if benchmark::flown(scene, flight.start.elapsed().as_secs_f32()) {
+                    benchmark::leave()?;
+                    Phase::Return(Instant::now())
+                } else {
+                    Phase::Fly(flight)
+                }
+            }
+            Phase::Return(since) => {
+                if benchmark::returned(since)? {
+                    DONE.store(true, Relaxed);
+                    Phase::Stopped
+                } else {
+                    Phase::Return(since)
+                }
             }
             Phase::Scout(_) | Phase::Stopped => Phase::Stopped,
         };
@@ -1901,6 +1930,7 @@ fn stop(e: &RouteError) {
         if SETUP_BEGAN.load(Relaxed) {
             release_player();
         }
+        benchmark::stopped(&e.to_string());
     }
 }
 
@@ -1983,28 +2013,48 @@ pub unsafe fn install(blake3_hex: &str, base: usize, size: usize) {
         file.as_deref()
             .map(|p| (p, std::fs::read_to_string(p).map_err(|e| e.to_string()))),
     ) {
-        Ok(Some(route)) => route,
-        Ok(None) => return,
+        Ok(Some(route)) => (route, benchmark::Start::Route),
+        Ok(None) => match benchmark::at_start() {
+            Ok(Some(asked)) => asked,
+            Ok(None) => return,
+            Err(why) => {
+                tracing::warn!("benchmark: off: {why}");
+                return;
+            }
+        },
         Err(why) => {
             tracing::warn!("bench route: off: {why}");
             return;
         }
     };
+    let (route, start) = route;
+    // Asked for by name, a route says why it is off; the menu's benchmark,
+    // there unless asked not to be, says so at info.
+    let off = |why: &str| {
+        if start == benchmark::Start::Menu {
+            tracing::info!("benchmark: not in the menu: {why}");
+        } else {
+            tracing::warn!("bench route: off: {why}");
+        }
+    };
     if !blake3_hex.eq_ignore_ascii_case(RETAIL_BUILD) {
-        tracing::warn!("bench route: off: the route knows game build 1.0.2.1 only");
+        off("the route knows game build 1.0.2.1 only");
         return;
     }
     let scouting = matches!(route, Route::Scout);
-    let extra = extra_natives(&route);
+    let mut extra = extra_natives(&route);
+    if start != benchmark::Start::Route {
+        extra.extend_from_slice(benchmark::NATIVES);
+    }
     for n in ALL.iter().chain(&extra) {
         if n.rva + 0x100 > size {
-            tracing::warn!("bench route: off: {} is outside the image", n.name);
+            off(&format!("{} is outside the image", n.name));
             return;
         }
         // SAFETY: inside the mapped image (checked above); handler_id checks
         // the cold block it follows is inside the image too.
         if unsafe { handler_id(base, size, base + n.rva) } != Some(n.id) {
-            tracing::warn!("bench route: off: {} is not where 1.0.2.1 has it", n.name);
+            off(&format!("{} is not where 1.0.2.1 has it", n.name));
             return;
         }
     }
@@ -2025,6 +2075,7 @@ pub unsafe fn install(blake3_hex: &str, base: usize, size: usize) {
     };
     if let Route::Fly(s) = &route
         && file.is_some()
+        && start == benchmark::Start::Route
     {
         tracing::info!(
             "bench route: {name}: from LARP_BENCH_SCENE_FILE: {} ({})",
@@ -2032,10 +2083,15 @@ pub unsafe fn install(blake3_hex: &str, base: usize, size: usize) {
             s.about
         );
     }
-    let _ = ROUTE.set(route);
+    set_route(route);
     BASE.store(base, Relaxed);
     SIZE.store(size, Relaxed);
-    *STATE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Driver::new());
+    if start == benchmark::Start::Menu {
+        // Nothing runs until the menu asks for a benchmark.
+        DONE.store(true, Relaxed);
+    } else {
+        *STATE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Driver::new());
+    }
     // SAFETY: the handler's head, compared by hook_entry (whole
     // instructions, position independent); no title thread runs yet.
     match unsafe {
@@ -2045,6 +2101,7 @@ pub unsafe fn install(blake3_hex: &str, base: usize, size: usize) {
             on_player_ped_id,
         )
     } {
+        Ok(()) if start != benchmark::Start::Route => benchmark::installed(start, &name),
         Ok(()) if scouting => tracing::info!(
             natives = ALL.len() + extra.len(),
             vehicle_models = SCOUT_MODELS.load(Relaxed),

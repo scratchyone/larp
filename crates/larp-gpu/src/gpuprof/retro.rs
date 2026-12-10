@@ -271,6 +271,11 @@ impl Ring {
         self.len = (self.len + 1).min(CAPACITY);
     }
 
+    /// The newest record (none before the second present).
+    pub(crate) fn newest(&self) -> Option<&Record> {
+        (self.len > 0).then(|| &self.records[(self.next + CAPACITY - 1) % CAPACITY])
+    }
+
     /// The records held, oldest first.
     pub(crate) fn iter(&self) -> impl Iterator<Item = &Record> {
         let start = (self.next + CAPACITY - self.len) % CAPACITY;

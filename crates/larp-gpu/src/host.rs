@@ -2165,6 +2165,16 @@ static COPY_BACK: [std::sync::atomic::AtomicU64; 2] =
 /// ends that queue's idle stretch.
 static CARD_CLOCK_US: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
+/// [`CARD_CLOCK_US`]'s first count (nothing of ours queued on either host
+/// queue) since the start, never taken: the built-in benchmark's per-frame
+/// split ([`crate::benchrec`]).
+static CARD_IDLE_TOTAL_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Microseconds the card had nothing of ours to run, since the start.
+pub(crate) fn card_idle_total_us() -> u64 {
+    CARD_IDLE_TOTAL_US.load(Ordering::Relaxed)
+}
+
 /// Of the thread that holds the submission lock: the microseconds it has
 /// worked so far (preparing, copying back; not its waits for the card), and
 /// since when it works now ([`now_us`] plus one; 0: it does not).
@@ -10360,7 +10370,9 @@ impl Host {
         let _ = unsafe { self.queues[queue].Signal(&clock.fences[queue], state.sent[queue]) };
         if state.idle[queue].take().is_some() {
             if let Some((since, worked_then)) = state.none.take() {
-                CARD_CLOCK_US[0].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
+                let idle = since.elapsed().as_micros() as u64;
+                CARD_CLOCK_US[0].fetch_add(idle, Ordering::Relaxed);
+                CARD_IDLE_TOTAL_US.fetch_add(idle, Ordering::Relaxed);
                 CARD_CLOCK_US[1].fetch_add(worked().saturating_sub(worked_then), Ordering::Relaxed);
             }
             clock_both(&mut state);
@@ -16951,6 +16963,12 @@ impl Meter {
         }
         let at_us = now_us();
         self.retro.frame(crate::frame::current(), at_us, before.map(|b| now - b));
+        if crate::benchrec::recording()
+            && let Some(r) = self.retro.newest()
+            && r.at_us == at_us
+        {
+            crate::benchrec::frame(r);
+        }
         if crate::gpuprof::armed() {
             crate::gpuprof::keep_retro(self.retro.snapshot(at_us));
         }
