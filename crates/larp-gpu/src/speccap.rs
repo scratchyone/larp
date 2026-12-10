@@ -25,7 +25,8 @@
 //! - `blobs.bin` + `blobs.tsv`: every distinct byte string once (hash,
 //!   offset, length).
 //! - `card.tsv`: the sampled executions' card bytes per view.
-//! - `programs.tsv`, `summary.txt`: counts and mismatches, written at the
+//! - `programs.tsv`, `variants.tsv` (executions per program and tuple of
+//!   bind bytes), `summary.txt`: counts and mismatches, written at the
 //!   close.
 //!
 //! Views are named as `larp-shader` names them: the stage, the table's root
@@ -252,6 +253,10 @@ struct Kept {
     submit: Option<Option<u64>>,
     /// The card copy: (buffer, offset), or why none.
     card: Result<(usize, u64), &'static str>,
+    /// At the bind: `g` all of the bytes are memory the GPU owns (the
+    /// card's copy is the only holder; title memory may be stale), `t` some
+    /// of them are, `w` flights in the air may write them.
+    flags: &'static str,
 }
 
 struct Exec {
@@ -315,7 +320,20 @@ pub(crate) fn exec(list: &HostList, p: &HostPipeline, what: &str, views: Vec<Vie
         } else {
             card_copy(list, view.address, len, record_frame, id, kept.len(), &mut waited)
         };
-        kept.push(Kept { view, len, bind, bytes, submit: None, card });
+        let (at, n) = (view.address as usize, len.max(1) as usize);
+        let flags = match (
+            crate::regions::owned(at, n),
+            crate::regions::touches_owned(at, n),
+            crate::host::flights_write(at, at + n),
+        ) {
+            (true, _, false) => "g",
+            (true, _, true) => "gw",
+            (false, true, false) => "t",
+            (false, true, true) => "tw",
+            (false, false, true) => "w",
+            (false, false, false) => "",
+        };
+        kept.push(Kept { view, len, bind, bytes, submit: None, card, flags });
     }
     if waited {
         crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
@@ -619,6 +637,11 @@ struct Stats {
     card_submit: u64,
     card_bind: u64,
     card_lost: u64,
+    /// Views in memory the GPU owns (all or some), executions with one,
+    /// views flights in the air may write.
+    owned: u64,
+    owned_execs: u64,
+    in_air: u64,
     /// Distinct bind byte strings over all its views.
     distinct: HashSet<u64>,
 }
@@ -631,7 +654,7 @@ fn write_loop(folder: &Path, receive: &std::sync::mpsc::Receiver<Job>) -> std::i
     let mut card_out = open("card.tsv")?;
     writeln!(
         execs_out,
-        "# frame\tsubmit_frame\tsubmission\tin_submission\tlist\tpos\tid\tsampled\tprogram\twhat\troots\tviews (stage,slot,dword,size,len,end,computed,bind,submit;...)"
+        "# frame\tsubmit_frame\tsubmission\tin_submission\tlist\tpos\tid\tsampled\tprogram\twhat\troots\tviews (stage,slot,dword,size,len,end,computed,bind,submit,flags;...)"
     )?;
     writeln!(blob_index, "# hash\toffset\tlen")?;
     writeln!(card_out, "# id\tview\tcard\tvs_submit\tvs_bind")?;
@@ -640,6 +663,8 @@ fn write_loop(folder: &Path, receive: &std::sync::mpsc::Receiver<Job>) -> std::i
     let mut stats: HashMap<String, Stats> = HashMap::new();
     let mut total = Stats::default();
     let mut frames: HashSet<u64> = HashSet::new();
+    // Per program and tuple of its views' bind bytes (in order): executions.
+    let mut variants: HashMap<(String, String), u64> = HashMap::new();
     // Sampled executions: program and per view (bind, submit).
     let mut sampled: HashMap<u64, (String, Vec<(Option<u64>, Option<u64>)>)> = HashMap::new();
     let started = std::time::Instant::now();
@@ -659,6 +684,7 @@ fn write_loop(folder: &Path, receive: &std::sync::mpsc::Receiver<Job>) -> std::i
                     s.execs += 1;
                     total.execs += 1;
                     let mut changed = false;
+                    let mut gpu_owned = false;
                     let mut line = format!(
                         "{}\t{frame}\t{ordinal}\t{in_submission}\t{list}\t{}\t{}\t{}\t{}\t{}\t{:016x}\t",
                         e.record_frame,
@@ -677,7 +703,11 @@ fn write_loop(folder: &Path, receive: &std::sync::mpsc::Receiver<Job>) -> std::i
                         let want = if v.view.size == 0 { 4096 } else { v.view.size.max(v.view.end) };
                         let truncated = v.len < want;
                         changed |= differs;
+                        let owned = v.flags.contains('g') || v.flags.contains('t');
+                        gpu_owned |= owned;
                         for t in [&mut *s, &mut total] {
+                            t.owned += u64::from(owned);
+                            t.in_air += u64::from(v.flags.contains('w'));
                             t.views += 1;
                             t.unread += u64::from(unread);
                             t.truncated += u64::from(truncated);
@@ -691,7 +721,7 @@ fn write_loop(folder: &Path, receive: &std::sync::mpsc::Receiver<Job>) -> std::i
                         }
                         let dword = if v.view.dword == ROOT { "root".to_owned() } else { v.view.dword.to_string() };
                         line.push_str(&format!(
-                            "{},{},{},{},{},{},{},{},{}",
+                            "{},{},{},{},{},{},{},{},{},{}",
                             v.view.stage,
                             v.view.slot,
                             dword,
@@ -700,14 +730,21 @@ fn write_loop(folder: &Path, receive: &std::sync::mpsc::Receiver<Job>) -> std::i
                             v.view.end,
                             v.view.computed,
                             h(v.bind),
-                            if differs { h(submit) } else if submit.is_none() { "?".to_owned() } else { "=".to_owned() }
+                            if differs { h(submit) } else if submit.is_none() { "?".to_owned() } else { "=".to_owned() },
+                            v.flags
                         ));
                         pairs.push((v.bind, submit));
+                    }
+                    if gpu_owned {
+                        s.owned_execs += 1;
+                        total.owned_execs += 1;
                     }
                     if changed {
                         s.bind_submit_execs += 1;
                         total.bind_submit_execs += 1;
                     }
+                    let tuple = pairs.iter().map(|p| h(p.0)).collect::<Vec<_>>().join(",");
+                    *variants.entry((e.program.clone(), tuple)).or_default() += 1;
                     if e.sampled {
                         sampled.insert(e.id, (e.program.clone(), pairs));
                     }
@@ -743,14 +780,14 @@ fn write_loop(folder: &Path, receive: &std::sync::mpsc::Receiver<Job>) -> std::i
                 let mut programs = open("programs.tsv")?;
                 writeln!(
                     programs,
-                    "# program\texecs\tviews\tdistinct_bind_blobs\tunread\ttruncated\tbind_ne_submit_views\tbind_ne_submit_execs\tcard_views\tcard_ne_submit\tcard_ne_bind\tcard_lost"
+                    "# program\texecs\tviews\tdistinct_bind_blobs\tunread\ttruncated\tbind_ne_submit_views\tbind_ne_submit_execs\tcard_views\tcard_ne_submit\tcard_ne_bind\tcard_lost\tgpu_owned_views\tgpu_owned_execs\tin_air_views"
                 )?;
                 let mut rows: Vec<_> = stats.iter().collect();
                 rows.sort_by(|a, b| b.1.execs.cmp(&a.1.execs));
                 for (p, s) in &rows {
                     writeln!(
                         programs,
-                        "{p}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                        "{p}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                         s.execs,
                         s.views,
                         s.distinct.len(),
@@ -761,20 +798,32 @@ fn write_loop(folder: &Path, receive: &std::sync::mpsc::Receiver<Job>) -> std::i
                         s.card,
                         s.card_submit,
                         s.card_bind,
-                        s.card_lost
+                        s.card_lost,
+                        s.owned,
+                        s.owned_execs,
+                        s.in_air
                     )?;
                 }
                 programs.flush()?;
+                let mut out = open("variants.tsv")?;
+                writeln!(out, "# program\texecs\tbind hashes of its views, in execs.tsv order")?;
+                let mut rows: Vec<_> = variants.iter().collect();
+                rows.sort_by(|a, b| b.1.cmp(a.1));
+                for ((program, tuple), n) in rows {
+                    writeln!(out, "{program}\t{n}\t{tuple}")?;
+                }
+                out.flush()?;
                 let progs_bind_submit = stats.values().filter(|s| s.bind_submit > 0).count();
                 let progs_card = stats.values().filter(|s| s.card_submit > 0).count();
                 let summary = format!(
-                    "frames {}\nexecutions {}\nprograms {}\nviews {}\ndistinct_blobs {}\nblob_bytes {}\nunread_views {}\ntruncated_views {}\n\
+                    "frames {}\nexecutions {}\nprograms {}\nvariants {}\nviews {}\ndistinct_blobs {}\nblob_bytes {}\nunread_views {}\ntruncated_views {}\n\
                      bind_ne_submit_views {}\nbind_ne_submit_execs {}\nprograms_with_bind_ne_submit {}\ncard_sampled_views {}\n\
                      card_ne_submit {}\ncard_ne_bind {}\ncard_lost {}\nprograms_with_card_ne_submit {}\nlost_pending_execs {}\n\
-                     lost_card_buffers {}\ncard_copies_without_room {}\nwriter_seconds {:.1}\n",
+                     gpu_owned_views {}\ngpu_owned_execs {}\nin_air_views {}\nlost_card_buffers {}\ncard_copies_without_room {}\nwriter_seconds {:.1}\n",
                     frames.len(),
                     total.execs,
                     stats.len(),
+                    variants.len(),
                     total.views,
                     blob_count,
                     blob_at,
@@ -789,6 +838,9 @@ fn write_loop(folder: &Path, receive: &std::sync::mpsc::Receiver<Job>) -> std::i
                     total.card_lost,
                     progs_card,
                     lost_pending,
+                    total.owned,
+                    total.owned_execs,
+                    total.in_air,
                     lost_cards,
                     no_room,
                     started.elapsed().as_secs_f64(),

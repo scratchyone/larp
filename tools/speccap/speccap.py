@@ -39,10 +39,10 @@ def execs(folder):
             views = []
             if len(c) > 11 and c[11]:
                 for v in c[11].split(";"):
-                    stage, slot, dword, size, n, end, computed, bind, submit = v.split(",")
+                    stage, slot, dword, size, n, end, computed, bind, submit, flags = v.split(",")
                     views.append(dict(stage=stage, slot=int(slot), dword=dword, size=int(size), len=int(n),
                                       end=int(end), computed=int(computed), bind=bind,
-                                      submit=bind if submit == "=" else submit))
+                                      submit=bind if submit == "=" else submit, flags=flags))
             yield dict(frame=int(c[0]), submit_frame=int(c[1]), submission=int(c[2]), in_submission=int(c[3]),
                        list=int(c[4]), pos=int(c[5]), id=int(c[6]), sampled=c[7] == "1", program=c[8],
                        what=c[9], roots=c[10], views=views)
