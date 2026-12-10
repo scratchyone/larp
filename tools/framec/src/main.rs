@@ -1,4 +1,4 @@
-use framec::{synth, ir::Ir, report, tape};
+use framec::{ir::Ir, report, synth, t1, tape, timing};
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -10,8 +10,66 @@ usage:
          [--l2-mb N] [--dram-gbs X] [--top N]
   framec gen <out-dir> [--frames N] [--draws N] [--dispatches N] [--unknown N] [--static-camera]
          [--dyn-obj-frac X] [--no-ts] [--no-oh] [--seed N] [--small]
+  framec t1 <tape-dir> [--jitter-off <tape-dir>] [--lags 1-64|a,b,..] [--period N] [--out DIR] [--nodes]
+         [--max-d N] [--dram-gbs X]
 
-analyze prints the report and writes report.txt + CSVs to --out (default <tape-dir>/framec-out).";
+analyze prints the report and writes report.txt + CSVs to --out (default <tape-dir>/framec-out).
+t1 writes the T1 memoization census (summary.md + CSVs) to --out (default <tape-dir>/t1).";
+
+fn lags(v: &str) -> Result<Vec<usize>, String> {
+    let mut out = Vec::new();
+    for part in v.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        match part.split_once('-') {
+            Some((a, b)) => {
+                let (a, b): (usize, usize) = (a.parse().map_err(|_| "bad --lags")?, b.parse().map_err(|_| "bad --lags")?);
+                out.extend(a..=b);
+            }
+            None => out.push(part.parse().map_err(|_| "bad --lags")?),
+        }
+    }
+    Ok(out)
+}
+
+fn run_t1(args: Vec<String>) -> Result<(), String> {
+    let mut opts = t1::T1Opts { lags: (1..=64).collect(), ..Default::default() };
+    let (mut pos, mut off, mut out, mut nodes) = (Vec::new(), None, None, false);
+    let mut it = args.into_iter();
+    while let Some(a) = it.next() {
+        let mut val = || it.next().ok_or(format!("{a} needs a value"));
+        match a.as_str() {
+            "--jitter-off" => off = Some(PathBuf::from(val()?)),
+            "--lags" => opts.lags = lags(&val()?)?,
+            "--period" => opts.period = Some(val()?.parse().map_err(|_| "bad --period")?),
+            "--out" => out = Some(PathBuf::from(val()?)),
+            "--max-d" => opts.max_d = val()?.parse().map_err(|_| "bad --max-d")?,
+            "--dram-gbs" => opts.bandwidth_gbs = val()?.parse().map_err(|_| "bad --dram-gbs")?,
+            "--nodes" => nodes = true,
+            _ if a.starts_with("--") => return Err(format!("unknown option {a}")),
+            _ => pos.push(a),
+        }
+    }
+    let dir = PathBuf::from(pos.first().ok_or("t1 needs a tape directory")?);
+    let t0 = Instant::now();
+    let tape = tape::load_dir(&dir)?;
+    let ir = Ir::build(&tape);
+    let tm = timing::time(&ir, None);
+    let main = t1::T1::run(&ir, &tm, opts.clone().with_meta(tape.meta.as_ref()));
+    let off_parts = match &off {
+        Some(d) => {
+            let tp = tape::load_dir(d)?;
+            let ir2 = Ir::build(&tp);
+            let tm2 = timing::time(&ir2, None);
+            Some((tp, ir2, tm2))
+        }
+        None => None,
+    };
+    let off_t1 = off_parts.as_ref().map(|(tp, ir2, tm2)| t1::T1::run(ir2, tm2, t1::T1Opts { lags: vec![1], ..opts.clone() }.with_meta(tp.meta.as_ref())));
+    let out = out.unwrap_or_else(|| dir.join("t1"));
+    let md = t1::out::write_all(&main, off_t1.as_ref(), &out, nodes)?;
+    println!("{md}");
+    eprintln!("framec t1: {:.2}s; wrote {}", t0.elapsed().as_secs_f64(), out.display());
+    Ok(())
+}
 
 fn list<T: std::str::FromStr>(v: &str) -> Result<Vec<T>, String> {
     v.split(',').map(|x| x.trim().parse::<T>().map_err(|_| format!("bad value {x}"))).collect()
@@ -29,6 +87,10 @@ fn run() -> Result<(), String> {
     if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
         println!("{USAGE}");
         return Ok(());
+    }
+    if args[0] == "t1" {
+        args.remove(0);
+        return run_t1(args);
     }
     let cmd = match args[0].as_str() {
         "gen" | "analyze" => args.remove(0),
