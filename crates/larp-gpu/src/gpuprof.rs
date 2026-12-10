@@ -29,6 +29,7 @@
 //! Off, a mark reads [`active`] once (behind `crate::cardzones`' own
 //! check) and a present reads one flag ([`frame`]).
 
+pub(crate) mod provenance;
 pub(crate) mod report;
 pub(crate) mod retro;
 
@@ -323,6 +324,7 @@ pub(crate) struct Info {
     pub(crate) kind: report::Kind,
     pub(crate) pass: Option<String>,
     pub(crate) programs: Vec<(&'static str, String)>,
+    pub(crate) generation: provenance::Generation,
 }
 
 impl Info {
@@ -343,6 +345,7 @@ impl Info {
             kind,
             pass,
             programs,
+            generation: p.provenance.generation,
         }
     }
 }
@@ -481,6 +484,8 @@ struct State {
     toast: Option<(u64, Instant)>,
     /// The frames before the key ([`keep_retro`]), for the capture.
     retro: Option<retro::Snapshot>,
+    /// `crate::host::now_us` when the captured frame began and ended.
+    recorded_us: (u64, u64),
 }
 
 // SAFETY: the COM objects are free-threaded.
@@ -495,6 +500,7 @@ static STATE: Mutex<State> = Mutex::new(State {
     unread: Vec::new(),
     toast: None,
     retro: None,
+    recorded_us: (0, 0),
 });
 
 fn lock() -> std::sync::MutexGuard<'static, State> {
@@ -544,12 +550,15 @@ fn turn(frame: u64) {
             state.runs.clear();
             state.brackets.clear();
             (state.phase, state.frame, state.presents) = (Phase::Recording, frame, 0);
+            let now = crate::host::now_us();
+            state.recorded_us = (now, now);
             ACTIVE.store(true, Relaxed);
             RECORDING.store(true, Relaxed);
         }
         Phase::Idle => {}
         Phase::Recording => {
             RECORDING.store(false, Relaxed);
+            state.recorded_us.1 = crate::host::now_us();
             state.phase = Phase::Settling;
         }
         Phase::Settling => {
@@ -589,12 +598,21 @@ fn finish(state: &mut State, open: u64) -> report::Capture {
                     calls: 1,
                     start: t[0],
                     end: t[1],
+                    ..Default::default()
                 }],
             }),
             None => state.unread.extend(b.lists),
         }
     }
+    // From the retrospective's first moment to the captured frame's end.
+    let window = retro::WINDOW.as_micros() as u64;
+    let from = state
+        .retro
+        .as_ref()
+        .map_or(state.recorded_us.0, |r| r.taken_us)
+        .saturating_sub(window);
     report::Capture {
+        window: Some(provenance::changes_between(from, state.recorded_us.1)),
         frame: state.frame,
         runs,
         hz,

@@ -740,6 +740,9 @@ pub(crate) struct HostPipeline {
     /// `USER_GROUP_COARSE` on compute pipelines whose program is coarsened
     /// (`larp_shader::emit::cs_coarsen`).
     pub(crate) group_coarse: Option<(u32, u32, u32)>,
+    /// The translator generation its code is of
+    /// (`crate::gpuprof::provenance`).
+    pub(crate) provenance: crate::gpuprof::provenance::Provenance,
 }
 
 /// [`HostPipeline::group_coarse`] of a compute pipeline of `stages`: the
@@ -1309,6 +1312,7 @@ fn try_serve_old_gen_without_new_translation(
                 card_name: std::sync::OnceLock::new(),
                 group_base,
                 group_coarse,
+                provenance: crate::gpuprof::provenance::Provenance::old_gen(&plib_name),
             },
             used_old_gen: true,
         });
@@ -1412,6 +1416,7 @@ fn try_serve_old_gen_without_new_translation(
                 card_name: std::sync::OnceLock::new(),
                 group_base: None,
                 group_coarse: None,
+                provenance: crate::gpuprof::provenance::Provenance::old_gen(&plib_name),
             },
             used_old_gen: true,
         });
@@ -1562,6 +1567,7 @@ fn try_serve_old_gen_without_new_translation(
             group_base: None,
             group_coarse: None,
             state: String::new(),
+            provenance: crate::gpuprof::provenance::Provenance::old_gen(&plib_name),
         },
         used_old_gen: true,
     })
@@ -1750,6 +1756,7 @@ impl HostPipeline {
             }
             let mode = if shaders.iter().any(|s| s.hot_reloaded()) { BuildMode::ForceNewGen } else { mode };
             let built = Self::new_with_mode_once(shaders, g, quad, mode, pending_key);
+            debug_assert!(built.as_ref().is_none_or(|b| b.used_old_gen != b.host.provenance.is_new_gen()));
             tries += 1;
             if crate::shader_replace::seq() == seq || tries >= 4 {
                 return built;
@@ -2148,6 +2155,7 @@ impl HostPipeline {
                             card_name: std::sync::OnceLock::new(),
                             group_base,
                             group_coarse,
+                            provenance: crate::gpuprof::provenance::Provenance::old_gen(&cand.plib_name),
                         },
                         used_old_gen: true,
                     });
@@ -2271,6 +2279,7 @@ impl HostPipeline {
                     card_name: std::sync::OnceLock::new(),
                     group_base,
                     group_coarse,
+                    provenance: crate::gpuprof::provenance::Provenance::new_gen(),
                 },
                 used_old_gen: false,
             });
@@ -2420,6 +2429,7 @@ impl HostPipeline {
                             card_name: std::sync::OnceLock::new(),
                             group_base: None,
                             group_coarse: None,
+                            provenance: crate::gpuprof::provenance::Provenance::old_gen(&cand.plib_name),
                         },
                         used_old_gen: true,
                     });
@@ -2479,6 +2489,7 @@ impl HostPipeline {
                     card_name: std::sync::OnceLock::new(),
                     group_base: None,
                     group_coarse: None,
+                    provenance: crate::gpuprof::provenance::Provenance::new_gen(),
                 },
                 used_old_gen: false,
             });
@@ -2667,6 +2678,7 @@ impl HostPipeline {
                         group_base: None,
                         group_coarse: None,
                         state: String::new(),
+                        provenance: crate::gpuprof::provenance::Provenance::old_gen(&cand.plib_name),
                     },
                     used_old_gen: true,
                 });
@@ -2812,6 +2824,7 @@ impl HostPipeline {
                         b.RenderTargetWriteMask
                     )
                 },
+                provenance: crate::gpuprof::provenance::Provenance::new_gen(),
             },
             used_old_gen: false,
         })
