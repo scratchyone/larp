@@ -1680,6 +1680,12 @@ pub(crate) fn named(handle: u64) -> Named {
     view_at(i, generation).map_or(Named::Ended, Named::View)
 }
 
+/// The generation entry `i` of the view table has now (`None`: no such
+/// entry), for the kept sweep (`HostHeap::sweep_stale_kept`).
+pub(super) fn live_generation(i: u32) -> Option<u32> {
+    VIEWS.lock().unwrap_or_else(|e| e.into_inner()).list.get(i as usize).map(|&(_, generation)| generation)
+}
+
 /// The view recorded at `handle`, if one is (and its resource is alive).
 pub(crate) fn view(handle: u64) -> Option<View> {
     if handle == 0 {
