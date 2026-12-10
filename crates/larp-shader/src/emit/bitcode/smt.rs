@@ -25,8 +25,16 @@
 //!   resource reads, the float operations DXIL leaves to the driver: `sin`,
 //!   `cos`, `exp`, `log`, `sqrt`, `rsqrt`, `fdiv`, `frem`, `FMad`) is a UF
 //!   of its arguments: equal only when the same function gets equal
-//!   arguments. Resource reads are UFs only in a module that writes no
-//!   resource; else the module is [`Smt::Unsupported`].
+//!   arguments.
+//! - Memory (resources and group-shared): this thread cannot know what other
+//!   threads do, so every read, and every result an effect gives back (an
+//!   atomic's old value), is a UF of its arguments and of how many effects
+//!   this thread has made before it on the path taken. Sound because the
+//!   traces are proven equal: up to the first effect where they would
+//!   differ, both threads have done the same things, so the rest of the
+//!   machine (other threads, their own earlier stores) answers both alike;
+//!   and any difference is itself in the trace. A read moved across an
+//!   effect is therefore not provable here (strict), whatever the aliasing.
 //! - Wave and quad operations read other lanes: each is a UF of its own
 //!   arguments, which is sound only because the checker requires the two
 //!   modules to run the same wave operations, in the same order, in blocks
@@ -37,8 +45,7 @@
 //!   the other makes, with the same function and equal arguments, and both
 //!   make as many.
 //!
-//! Anything else (loops, LLVM memory instructions, an effect whose result is
-//! used, f64 arithmetic, more than [`MAX_TERMS`] instructions) is
+//! Anything else (loops, f64 arithmetic, more than [`MAX_TERMS`] instructions) is
 //! [`Smt::Unsupported`]: no proof, never a pass.
 
 use std::collections::HashMap;
@@ -121,6 +128,10 @@ struct Enc<'a> {
     /// for every value the candidate's undefs take.
     undefs: &'a mut Vec<(u32, String)>,
     undef_at: usize,
+    /// How many effects this thread has made so far on the path taken (a
+    /// 32-bit term): what memory reads and effect results are functions of,
+    /// besides their arguments (see the module notes on memory).
+    count: String,
     vals: HashMap<u32, Val>,
     events: Vec<Event>,
     lanes: Vec<LaneOp>,
@@ -209,6 +220,8 @@ impl Enc<'_> {
             TypeDef::Struct(_, f) => f.iter().map(|&ft| self.shape(ft, mk)).collect::<Result<_, _>>().map(Val::A),
             TypeDef::Array(n, e) => (0..n).map(|_| self.shape(e, mk)).collect::<Result<_, _>>().map(Val::A),
             TypeDef::Void => Ok(Val::A(Vec::new())),
+            // a handle's pointer: an opaque value, equal only to itself
+            TypeDef::Ptr(..) => Ok(Val::S(mk(self, 64), 64)),
             _ => {
                 let w = self.width(t)?;
                 Ok(Val::S(mk(self, w), w))
@@ -521,6 +534,10 @@ impl Enc<'_> {
                 {
                     return Ok(Val::S(self.def(r, w), w));
                 }
+                let mut a = a;
+                if class == Effect::Reads {
+                    a.push((self.count.clone(), 32));
+                }
                 let mut k = 0;
                 self.shape(ty, &mut |e, w| {
                     k += 1;
@@ -542,14 +559,35 @@ impl Enc<'_> {
             }
             Effect::Writes => {
                 let _ = i;
-                self.events.push(Event {
-                    guard: String::new(),
-                    what: name.clone(),
-                    args: a.iter().map(|(t, w)| Val::S(t.clone(), *w)).collect(),
-                });
-                Ok(Val::A(Vec::new()))
+                self.effect(&name, &a, ty)
             }
         }
+    }
+}
+
+impl Enc<'_> {
+    /// An effect in the trace; its result (an atomic's old value, say) is a
+    /// function of its arguments and of how many effects came before.
+    fn effect(&mut self, what: &str, a: &[(String, u32)], ty: super::Ty) -> Result<Val, String> {
+        self.events.push(Event {
+            guard: String::new(),
+            what: what.to_string(),
+            args: a.iter().map(|(t, w)| Val::S(t.clone(), *w)).collect(),
+        });
+        let mut a = a.to_vec();
+        a.push((self.count.clone(), 32));
+        let mut k = 0;
+        self.shape(ty, &mut |e, w| {
+            k += 1;
+            let r = e.uf(&format!("{what}=>{k}"), &a, w);
+            e.def(r, w)
+        })
+    }
+
+    /// The group-shared place `p` names: (global, index) as bits.
+    fn place(&mut self, p: V) -> Result<Vec<(String, u32)>, String> {
+        let Val::P(g, at) = self.get(p)? else { return Err("memory access through a non-place".into()) };
+        Ok(vec![(bv(u64::from(g), 32), 32), (at, 32)])
     }
 }
 
@@ -646,12 +684,17 @@ fn encode(e: &mut Enc) -> Result<(), String> {
         }
         for &i in &blk.body {
             let n_events = e.events.len();
-            let v = eval(e, i, always[b], discards)?;
+            let v = eval(e, i, always[b], discards).map_err(|err| {
+                let op = match &m.insts[i as usize].op {
+                    Op::Call(f, _) => m.funcs.get(*f as usize).map_or("call".to_string(), |f| f.name.clone()),
+                    other => format!("{other:?}").split('(').next().unwrap_or("").to_string(),
+                };
+                format!("{err} [{op}]")
+            })?;
             if e.events.len() > n_events {
                 e.events.last_mut().unwrap().guard = r.clone();
-                if uses(m, i) {
-                    return Err(format!("{} the result of an effect is used", e.tag));
-                }
+                let c = e.count.clone();
+                e.count = e.def(format!("(bvadd {c} (ite {r} (_ bv1 32) (_ bv0 32)))"), 32);
             }
             e.vals.insert(i, v);
         }
@@ -742,7 +785,15 @@ fn eval(e: &mut Enc, i: u32, always_block: bool, discards: bool) -> Result<Val, 
         }
         Op::Load(ptr) => {
             let Val::P(g, at) = e.get(*ptr)? else { return Err("load of a non-table".into()) };
-            let Some(init) = e.m.globals[g as usize].init else { return Err("load from memory".into()) };
+            let Some(init) = e.m.globals[g as usize].init else {
+                // group-shared memory: what the group left there, by place and by
+                // how many effects this thread has made
+                let mut a = e.place(*ptr)?;
+                a.push((e.count.clone(), 32));
+                let w = e.width(inst.ty)?;
+                let r = e.uf("groupshared.load", &a, w);
+                return Ok(Val::S(e.def(r, w), w));
+            };
             let (_, k) = e.m.consts[init as usize].clone();
             let elems = match k {
                 Const::Aggregate(xs) => xs,
@@ -761,6 +812,26 @@ fn eval(e: &mut Enc, i: u32, always_block: bool, discards: bool) -> Result<Val, 
             }
             Val::S(e.def(acc, w), w)
         }
+        Op::Store(ptr, v) => {
+            let mut a = e.place(*ptr)?;
+            let v = e.get(*v)?;
+            e.flat(&v, &mut a);
+            e.effect("groupshared.store", &a, inst.ty)?
+        }
+        Op::AtomicRmw(op, ptr, v) => {
+            let mut a = e.place(*ptr)?;
+            let v = e.get(*v)?;
+            e.flat(&v, &mut a);
+            e.effect(&format!("groupshared.atomic.{op:?}"), &a, inst.ty)?
+        }
+        Op::CmpXchg(ptr, x, y) => {
+            let mut a = e.place(*ptr)?;
+            for v in [*x, *y] {
+                let v = e.get(v)?;
+                e.flat(&v, &mut a);
+            }
+            e.effect("groupshared.cmpxchg", &a, inst.ty)?
+        }
         Op::Phi(_) => return Err("phi in a block body".into()),
         other => return Err(format!("{} {other:?}", e.tag)),
     })
@@ -776,34 +847,8 @@ fn select(e: &mut Enc, c: &str, a: &Val, b: &Val) -> Result<Val, String> {
     }
 }
 
-fn uses(m: &Module, i: u32) -> bool {
-    let me = V::Inst(i);
-    m.insts.iter().any(|inst| match &inst.op {
-        Op::Bin(_, a, b) | Op::Cmp(_, a, b) => *a == me || *b == me,
-        Op::Cast(_, a) | Op::Extract(a, _) | Op::Load(a) => *a == me,
-        Op::Select(a, b, c) | Op::CmpXchg(a, b, c) => *a == me || *b == me || *c == me,
-        Op::Call(_, xs) => xs.contains(&me),
-        Op::Phi(xs) => xs.iter().any(|(v, _)| *v == me),
-        Op::Gep(_, a, xs) => *a == me || xs.contains(&me),
-        Op::Store(a, b) | Op::AtomicRmw(_, a, b) => *a == me || *b == me,
-    }) || m.blocks.iter().any(|b| matches!(b.term, Some(Term::CondBr(c, _, _)) if c == me))
-}
-
 fn size(m: &Module) -> usize {
     m.insts.len()
-}
-
-fn writes_memory(m: &Module) -> bool {
-    m.funcs.iter().any(|f| {
-        let n = f.name.as_str();
-        ["dx.op.bufferStore", "dx.op.rawBufferStore", "dx.op.textureStore", "dx.op.atomic", "dx.op.textureStoreSample"]
-            .iter()
-            .any(|p| n.starts_with(p))
-    })
-}
-
-fn reads_memory(m: &Module) -> bool {
-    m.funcs.iter().any(|f| effect(f) == Effect::Reads)
 }
 
 /// The SMT-LIB 2 query whose `unsat` proves `x` does what `r` does, under `den`.
@@ -812,15 +857,7 @@ pub(crate) fn query(r: &Module, x: &Module, den: Denorm) -> Result<String, Strin
         return Err(format!("{} instructions", size(r) + size(x)));
     }
     for (tag, m) in [("reference", r), ("candidate", x)] {
-        if writes_memory(m) && reads_memory(m) {
-            return Err(format!("{tag} reads and writes resource memory"));
-        }
-        if m.globals.iter().any(|g| g.init.is_none()) {
-            return Err(format!("{tag} has group-shared memory"));
-        }
-        if m.insts.iter().any(|i| matches!(i.op, Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..))) {
-            return Err(format!("{tag} stores to memory"));
-        }
+        let _ = (tag, m);
     }
     let mut out = String::from("(set-logic QF_FPBV)\n");
     let mut ufs = HashMap::new();
@@ -837,6 +874,7 @@ pub(crate) fn query(r: &Module, x: &Module, den: Denorm) -> Result<String, Strin
             fresh: &mut fresh,
             undefs: &mut undefs,
             undef_at: 0,
+            count: "(_ bv0 32)".to_string(),
             vals: HashMap::new(),
             events: Vec::new(),
             lanes: Vec::new(),
@@ -1150,6 +1188,7 @@ pub(crate) fn region_query(r: &Module, x: &Module, regions: &[Region], den: Deno
                 fresh: &mut fresh,
                 undefs: &mut undefs,
                 undef_at: 0,
+                count: "(_ bv0 32)".to_string(),
                 vals: HashMap::new(),
                 events: Vec::new(),
                 lanes: Vec::new(),
