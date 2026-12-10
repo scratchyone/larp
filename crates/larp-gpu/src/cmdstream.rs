@@ -2,8 +2,10 @@
 //! lists, for offline study of how its command stream recurs from frame to
 //! frame (`tools/cmdstream/analyze.py`).
 //!
-//! Each title list recorded in the window (`LARP_CMDSTREAM_START`, default
-//! frame 600, for `LARP_CMDSTREAM_FRAMES`, default 8) is kept as a compact
+//! Each title list recorded in the window (from frame `LARP_CMDSTREAM_START`,
+//! default 600, or from the first frame `LARP_CMDSTREAM_AT_S` seconds after
+//! the first list, if that is set; for `LARP_CMDSTREAM_FRAMES`, default 8)
+//! is kept as a compact
 //! op stream: pipeline binds (by a per-run id), root constants with their
 //! words, root views, tables, heaps, vertex and index buffers, targets,
 //! fixed-function state, draws, dispatches, indirect executes, and a mark
@@ -67,7 +69,12 @@ struct Config {
     dir: std::path::PathBuf,
     start: u64,
     frames: u64,
+    /// `LARP_CMDSTREAM_AT_S`: the window opens by time instead.
+    at: Option<(std::time::Instant, std::time::Duration)>,
 }
+
+/// The first frame of the window (`u64::MAX`: not known yet).
+static START: AtomicU64 = AtomicU64::new(u64::MAX);
 
 fn config() -> Option<&'static Config> {
     static CONFIG: OnceLock<Option<Config>> = OnceLock::new();
@@ -75,7 +82,14 @@ fn config() -> Option<&'static Config> {
         .get_or_init(|| {
             let dir = std::env::var_os("LARP_CMDSTREAM").filter(|d| !d.is_empty())?;
             let num = |var: &str, default: u64| std::env::var(var).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default);
-            let c = Config { dir: dir.into(), start: num("LARP_CMDSTREAM_START", 600), frames: num("LARP_CMDSTREAM_FRAMES", 8).max(1) };
+            let at = std::env::var("LARP_CMDSTREAM_AT_S")
+                .ok()
+                .and_then(|v| v.trim().parse::<f64>().ok())
+                .map(|s| (std::time::Instant::now(), std::time::Duration::from_secs_f64(s.max(0.0))));
+            let c = Config { dir: dir.into(), start: num("LARP_CMDSTREAM_START", 600), frames: num("LARP_CMDSTREAM_FRAMES", 8).max(1), at };
+            if at.is_none() {
+                START.store(c.start, Ordering::Relaxed);
+            }
             tracing::info!(dir = %c.dir.display(), start = c.start, frames = c.frames, "cmdstream: recording the title's command lists");
             Some(c)
         })
@@ -100,7 +114,31 @@ fn id(object: usize) -> u64 {
 
 /// Whether frames are being recorded now (a list reset now is recorded).
 fn recording(frame: u64) -> bool {
-    config().is_some_and(|c| frame >= c.start && frame < c.start + c.frames) && !WRITTEN.load(Ordering::Relaxed)
+    let Some(c) = config() else { return false };
+    let start = window_start(c, frame);
+    frame >= start && frame < start.saturating_add(c.frames) && !WRITTEN.load(Ordering::Relaxed)
+}
+
+/// The window's first frame: by time, the frame after the one in which
+/// the time came.
+fn window_start(c: &Config, frame: u64) -> u64 {
+    let start = START.load(Ordering::Relaxed);
+    if start != u64::MAX {
+        return start;
+    }
+    match c.at {
+        Some((t0, after)) if t0.elapsed() >= after => {
+            let first = frame + 1;
+            match START.compare_exchange(u64::MAX, first, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => {
+                    tracing::info!(frame = first, "cmdstream: recording from this frame");
+                    first
+                }
+                Err(set) => set,
+            }
+        }
+        _ => u64::MAX,
+    }
 }
 
 /// One title list's recording.
@@ -173,7 +211,7 @@ fn thread_id() -> u64 {
 
 fn write_if_done(frame: u64) {
     let Some(c) = config() else { return };
-    if frame < c.start + c.frames {
+    if frame < window_start(c, frame).saturating_add(c.frames) {
         return;
     }
     write_now();
