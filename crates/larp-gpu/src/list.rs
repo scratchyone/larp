@@ -2061,12 +2061,13 @@ extern "system" fn resolve(
         unsafe {
             let (a, b) = (to.GetDesc(), from.GetDesc());
             let format = if crate::resource::stands_in(dst) { a.Format } else { DXGI_FORMAT(format as i32) };
-            let sub = |s: u32, mips: u16| (s % u32::from(mips.max(1)), s / u32::from(mips.max(1)));
-            let same = (a.Width, a.Height) == (b.Width, b.Height);
-            let clip = RECT { left: 0, top: 0, right: a.Width.min(b.Width) as i32, bottom: a.Height.min(b.Height) as i32 };
-            let _ = (&sub, &clip);
-            if crate::draw::vk!(crate::draw::vk_sink::resolve(list, dst, sub(dst_sub, a.MipLevels), src, sub(src_sub, b.MipLevels), larp_rhi::ResolveMode::Average, (!same).then_some(clip))) {
-            } else if same {
+            if crate::draw::vk!({
+                let sub = |s: u32, mips: u16| (s % u32::from(mips.max(1)), s / u32::from(mips.max(1)));
+                let same = (a.Width, a.Height) == (b.Width, b.Height);
+                let clip = RECT { left: 0, top: 0, right: a.Width.min(b.Width) as i32, bottom: a.Height.min(b.Height) as i32 };
+                crate::draw::vk_sink::resolve(list, dst, sub(dst_sub, a.MipLevels), src, sub(src_sub, b.MipLevels), larp_rhi::ResolveMode::Average, (!same).then_some(clip))
+            }) {
+            } else if (a.Width, a.Height) == (b.Width, b.Height) {
                 list.list
                     .ResolveSubresource(to, dst_sub, from, src_sub, format);
             } else {
