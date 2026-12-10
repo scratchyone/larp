@@ -1205,6 +1205,8 @@ pub struct Report {
     /// program that keeps addresses in its data reads wrong there.
     pub relocated: u64,
     moved: Vec<u32>,
+    /// Relocated buffers whose address the program had asked for.
+    pub moved_taken: u64,
     /// The last frame mark seen.
     pub frame: u64,
     pub mismatches: Vec<String>,
@@ -1438,11 +1440,12 @@ fn step<D: Device>(dev: &D, o: &mut Objects<D>, op: Op, report: &mut Report) -> 
         Op::BufferResidency { buffer, residency } => dev.set_buffer_residency(o.buffer(buffer)?, residency),
         Op::WaitIdle {} => dev.wait_idle()?,
         Op::AddressTaken { buffer } => {
-            ensure!(
-                !report.moved.contains(&buffer),
-                "buffer {buffer}'s device address was taken while recording, and this device made it elsewhere \
-                 (no bufferDeviceAddressCaptureReplay): this tape cannot replay here"
-            );
+            // The address was asked for while recording and this device made the
+            // buffer elsewhere (no bufferDeviceAddressCaptureReplay): if the
+            // program kept it in its data, the replay reads wrong there.
+            if report.moved.contains(&buffer) {
+                report.moved_taken += 1;
+            }
         }
         Op::Destroy { id } => {
             o.0.remove(&id);

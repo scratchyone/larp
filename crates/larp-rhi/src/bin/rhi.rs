@@ -108,8 +108,8 @@ fn tape_play<D: Device>(dev: D, path: &str) -> i32 {
     let t0 = std::time::Instant::now();
     match larp_rhi::tape::play(&dev, &tape) {
         Ok(r) => {
-            println!("tape played on {backend}: {} ops, {} frames, {} submits, {} checks, {} mismatches, {} buffers relocated, {:.1} ms",
-                r.ops, r.frames, r.submits, r.checks, r.mismatches.len(), r.relocated, t0.elapsed().as_secs_f64() * 1e3);
+            println!("tape played on {backend}: {} ops, {} frames, {} submits, {} checks, {} mismatches, {} buffers relocated ({} with their address taken), {:.1} ms",
+                r.ops, r.frames, r.submits, r.checks, r.mismatches.len(), r.relocated, r.moved_taken, t0.elapsed().as_secs_f64() * 1e3);
             for m in &r.mismatches {
                 println!("mismatch {m}");
             }
