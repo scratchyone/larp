@@ -124,3 +124,12 @@ fn records_parse_back() {
     assert_eq!((r[0].seq, r[0].thread, r[0].table, r[0].slot, r[0].payload), (1, 9, 4, 30, &b"ab"[..]));
     assert_eq!(r[1].payload.len(), 0);
 }
+
+#[test]
+fn the_live_oracle_takes_a_range_or_the_window() {
+    assert_eq!(super::oracle_frames("window"), Some(None));
+    assert_eq!(super::oracle_frames("120:128"), Some(Some((120, 128))));
+    assert_eq!(super::oracle_frames(" 3 : 5 "), Some(Some((3, 5))));
+    assert_eq!(super::oracle_frames("arm"), None);
+    assert_eq!(super::oracle_frames("1:x"), None);
+}
