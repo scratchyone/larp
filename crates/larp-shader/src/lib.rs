@@ -142,6 +142,8 @@ pub fn aux_sources() -> &'static [&'static str] {
         include_str!("emit/bitcode/cut_tests.rs"),
         include_str!("emit/lane_reach_tests.rs"),
         include_str!("emit/bitcode/dxc_tests.rs"),
+        include_str!("emit/bitcode/exec.rs"),
+        include_str!("emit/harness.rs"),
         include_str!("emit/bitcode/hoist_tests.rs"),
         include_str!("emit/bitcode/interp.rs"),
         include_str!("emit/bitcode/ll.rs"),

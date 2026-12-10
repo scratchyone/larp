@@ -487,6 +487,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rdna2-diff"
+version = "0.1.0"
+dependencies = [
+ "larp-shader",
+ "rdna2-sem",
+]
+
+[[package]]
 name = "rdna2-sem"
 version = "0.1.0"
 dependencies = [
