@@ -7,6 +7,9 @@
 //! specsim values <created-shaders.bin> <values-dir> <out.csv> [threads]
 //!   For each `<hash16>.<n>.vals` in values-dir (records of `slot u8, entry u32, len u32,
 //!   bytes`), the program translated plain and with those values, both counted, and the guard.
+//! specsim guard <created-shaders.bin> <values-dir> <out.csv> [threads]
+//!   For each values file, the plain program, the variant, and the card-guarded program
+//!   (`spec::with_guard`: both bodies behind an entry test) counted, with each path's length.
 //! specsim zeros <created-shaders.bin> <out.csv> [threads] [hashes.txt]
 //!   Mechanism check only: every table constant view all zeros (64 KiB). Not real values.
 use std::collections::HashMap;
@@ -194,6 +197,45 @@ fn main() {
             });
             let mut f = std::fs::File::create(&a[4]).unwrap();
             writeln!(f, "name,stage,insts,reads,samples,branches,blocks,peak,dxil,s_insts,s_reads,s_samples,s_branches,s_blocks,s_peak,s_dxil,guard_dwords").unwrap();
+            for (_, r) in &rows {
+                writeln!(f, "{r}").unwrap();
+            }
+            eprintln!("{} rows in {:.1} s", rows.len(), t0.elapsed().as_secs_f64());
+        }
+        "guard" => {
+            let by_hash: HashMap<String, &[u8]> = cs.iter().map(|c| (hash16(c), *c)).collect();
+            let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(&a[3])
+                .unwrap()
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| p.extension().is_some_and(|x| x == "vals"))
+                .collect();
+            files.sort();
+            let threads = a.get(5).and_then(|v| v.parse().ok()).unwrap_or(1);
+            let rows = par(files.len(), threads, |i| {
+                let p = &files[i];
+                let name = p.file_stem()?.to_string_lossy().into_owned();
+                let h = name.split('.').next()?.to_owned();
+                let c = *by_hash.get(&h)?;
+                let mut v = read_vals(&std::fs::read(p).ok()?);
+                let Ok((b, cbvs)) = counted_cbvs(c) else { return Some(format!("{name},err plain")) };
+                v.exclude = spec::unsafe_dwords(&cbvs);
+                v.only = Some(spec::decisive_dwords(&cbvs));
+                let (s, guard) = spec::with_values(v, || counted(c));
+                if spec::refused() {
+                    return Some(format!("{name},refused"));
+                }
+                let Ok(s) = s else { return Some(format!("{name},err variant")) };
+                let g = spec::with_guard(&guard, &cbvs, || counted(c));
+                let paths = spec::last_paths().unwrap_or_default();
+                let Ok(g) = g else { return Some(format!("{name},err guarded")) };
+                let reject = u8::from(g.2.peak > b.2.peak || s.2.peak > b.2.peak);
+                Some(format!(
+                    "{name},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{reject}",
+                    b.0, b.2.insts, b.2.peak, s.2.insts, s.2.peak, g.2.insts, g.2.peak, g.1, paths.test, paths.taken, paths.fallback, paths.taken_peak, b.1, guard.len()
+                ))
+            });
+            let mut f = std::fs::File::create(&a[4]).unwrap();
+            writeln!(f, "name,stage,insts,peak,v_insts,v_peak,g_insts,g_peak,g_dxil,g_test,g_taken,g_fallback,copy_peak,dxil,guard_dwords,reject").unwrap();
             for (_, r) in &rows {
                 writeln!(f, "{r}").unwrap();
             }

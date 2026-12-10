@@ -85,6 +85,56 @@ thread_local! {
     static UNSAFE: RefCell<Vec<(u32, u32)>> = const { RefCell::new(Vec::new()) };
     static DECISIVE: RefCell<Vec<(u32, u32)>> = const { RefCell::new(Vec::new()) };
     static STATS: Cell<Option<(Stats, [Ceiling; 3])>> = const { Cell::new(None) };
+    static VERSION: RefCell<Option<Vec<(u32, u32, u32)>>> = const { RefCell::new(None) };
+    static PATHS: Cell<Option<GuardPaths>> = const { Cell::new(None) };
+}
+
+/// What each path of a card-guarded translation ([`with_guard`]) runs, in instructions: the
+/// entry test, the copy with the literals (its true side) and the plain body.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GuardPaths {
+    pub test: u32,
+    pub taken: u32,
+    pub fallback: u32,
+    /// The copy's peak alone ([`Stats::peak`]): what a variant chosen outside the program (its
+    /// own pipeline) would hold.
+    pub taken_peak: u32,
+}
+
+/// Runs `f` (a translation of the program `table_cbvs` came from, with root CBVs) so that it
+/// keeps the plain program and adds a copy in which `guard`'s dwords are literals, run when a
+/// test at entry finds the card's bytes of them equal to the literals: a variant that needs no
+/// CPU view of the constants (they may be written by the card). The plain body is today's
+/// translation, so the variant is exact whatever the bytes. [`last_paths`] is none when the
+/// program read no guarded dword (the translation is then the plain one).
+pub fn with_guard<R>(guard: &[Guard], table_cbvs: &[(u8, u32)], f: impl FnOnce() -> R) -> R {
+    let g: Vec<(u32, u32, u32)> = guard
+        .iter()
+        .filter_map(|&(s, e, b, v)| table_cbvs.iter().position(|&p| p == (s, e)).map(|k| (k as u32, b, v)))
+        .collect();
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            VERSION.with(|v| *v.borrow_mut() = None);
+        }
+    }
+    VERSION.with(|v| *v.borrow_mut() = Some(g));
+    PATHS.with(|p| p.set(None));
+    let _reset = Reset;
+    f()
+}
+
+pub(super) fn version_guard() -> Option<Vec<(u32, u32, u32)>> {
+    VERSION.with(|v| v.borrow().clone())
+}
+
+pub(super) fn note_paths(p: GuardPaths) {
+    PATHS.with(|x| x.set(Some(p)));
+}
+
+/// The paths of the last [`with_guard`] translation on this thread, if it versioned the program.
+pub fn last_paths() -> Option<GuardPaths> {
+    PATHS.with(|x| x.take())
 }
 
 /// Runs `f` (a translation) with `values` for the table constants it reads at fixed offsets,

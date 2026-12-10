@@ -14,6 +14,7 @@ mod pairs;
 #[cfg(test)]
 pub(crate) mod interp;
 mod spec_stats;
+mod spec_guard;
 #[cfg(test)]
 pub(crate) mod ll;
 #[cfg(test)]

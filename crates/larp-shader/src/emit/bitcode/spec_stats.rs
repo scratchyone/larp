@@ -5,7 +5,7 @@ use crate::emit::shader::{ROOT_CBV_SPACE, USER_DATA_SPACE, SLOT_SHIFTS, SLOT_STR
 use crate::emit::spec::{Ceiling, Stats};
 
 impl Module {
-    fn dx_name(&self, op: &Op) -> Option<&str> {
+    pub(super) fn dx_name(&self, op: &Op) -> Option<&str> {
         let Op::Call(f, _) = op else { return None };
         Some(self.funcs.get(*f as usize)?.name.as_str())
     }
@@ -229,7 +229,7 @@ impl Module {
     }
 
     /// The root slot and resource class of a handle made from a binding in [`ROOT_CBV_SPACE`].
-    fn root_binding(&self, h: V) -> Option<(i64, i64)> {
+    pub(super) fn root_binding(&self, h: V) -> Option<(i64, i64)> {
         self.binding(h).and_then(|(space, lo, class)| (space == i64::from(ROOT_CBV_SPACE)).then_some((lo, class)))
     }
 
@@ -272,7 +272,7 @@ impl Module {
             || (mask & 4 != 0 && class == 0 && slot == i64::from(SLOT_TABLES))
     }
 
-    fn is_float_ty(&self, t: super::Ty) -> bool {
+    pub(super) fn is_float_ty(&self, t: super::Ty) -> bool {
         matches!(self.types.get(t.0 as usize), Some(TypeDef::Float | TypeDef::Half | TypeDef::Double))
     }
 

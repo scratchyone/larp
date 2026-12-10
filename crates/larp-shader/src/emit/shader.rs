@@ -982,6 +982,15 @@ impl Shader {
                 super::spec::note_refused();
             }
             self.m.optimise(passes);
+            if let Some(g) = super::spec::version_guard() {
+                let mut copy = self.m.clone();
+                let taken = copy.take_literals(&g);
+                copy.optimise(passes);
+                let taken_peak = if super::spec::counting_on() { copy.live_peak() } else { 0 };
+                if self.m.join_guarded(&copy, &taken) {
+                    super::spec::note_paths(super::spec::GuardPaths { taken_peak, ..self.m.guard_paths() });
+                }
+            }
             #[cfg(test)]
             super::spec::observe(&self.m);
             if super::spec::counting_on() {
