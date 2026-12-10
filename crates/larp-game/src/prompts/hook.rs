@@ -643,6 +643,11 @@ extern "system" fn movie_address(this: *mut c_void, out: *mut UiString, location
     let Some(answer) = (unsafe { UiText::read(answer) }) else {
         return;
     };
+    if crate::uidiag::enabled() {
+        // SAFETY: the name in the caller's record, owned by the caller.
+        let asked = unsafe { UiText::read(name) };
+        crate::uidiag::movie(kind, asked.as_ref().map_or("", UiText::as_str), answer.as_str());
+    }
     let Some(memory) = InMemory::parse(answer.as_str()) else {
         return;
     };

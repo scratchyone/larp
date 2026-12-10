@@ -17,7 +17,7 @@ zlib-rs.workspace = true
 [target.'cfg(windows)'.dependencies]
 thiserror.workspace = true
 larp-loader.workspace = true
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Gdi"] }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_Memory"] }
 
 [lints]
 workspace = true

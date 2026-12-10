@@ -258,6 +258,17 @@ pub fn run(
     crate::hooks::constant_uploads(&hash, image.base());
     crate::hooks::fence_wait(&hash, image.base());
     crate::hooks::tint_lookup_exit(&hash, image.base());
+    if larp_game::hooks::hooks(&hash).is_some() {
+        // SAFETY: the image of a build the hooks table knows, mapped at its
+        // base; no title thread runs yet.
+        unsafe {
+            larp_game::uidiag::install(
+                image.base(),
+                image.info().size_of_image as usize,
+                larp_game::uidiag::SETTINGS_PROVIDER,
+            );
+        }
+    }
     crate::hooks::time_step(&hash, image.base());
     crate::hooks::frame_counts(&hash, image.base());
     crate::hooks::game_time_watch(&hash, image.base());
