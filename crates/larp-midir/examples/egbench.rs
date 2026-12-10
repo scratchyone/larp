@@ -151,6 +151,7 @@ fn main() {
     let (mut o, mut k) = (8usize, 0usize);
     let skip: usize = std::env::var("SKIP").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
     let mut done_in_shard = 0usize;
+    let mut picked_n = 0usize;
     while o + 4 <= bytes.len() {
         let n = u32::from_le_bytes(bytes[o..o + 4].try_into().unwrap()) as usize;
         o += 4;
@@ -165,8 +166,9 @@ fn main() {
         if !picked {
             continue;
         }
+        picked_n += 1;
         if let Some((i, m)) = shard
-            && k % m != i
+            && picked_n % m != i
         {
             continue;
         }
