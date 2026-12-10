@@ -706,6 +706,40 @@ impl Bench<'_> {
     }
 }
 
+/// Says which step failed, and every message the debug layer (`--debug`)
+/// stored about it: an HRESULT alone does not say what was wrong.
+fn failed(device: &ID3D12Device, step: &str, e: windows::core::Error) -> windows::core::Error {
+    eprintln!("failed: {step}: {e}");
+    let Ok(queue) = device.cast::<ID3D12InfoQueue>() else {
+        eprintln!("  (no debug layer messages: run with --debug)");
+        return e;
+    };
+    // SAFETY: plain queries of the queue; each message is read into a
+    // buffer of the size the first call gives.
+    unsafe {
+        for i in 0..queue.GetNumStoredMessages() {
+            let mut len = 0usize;
+            if queue.GetMessage(i, None, &mut len).is_err() || len < size_of::<D3D12_MESSAGE>() {
+                continue;
+            }
+            let mut buf = vec![0u64; len.div_ceil(8)];
+            let m = buf.as_mut_ptr().cast::<D3D12_MESSAGE>();
+            if queue.GetMessage(i, Some(m), &mut len).is_ok() {
+                let m = &*m;
+                let text = std::slice::from_raw_parts(m.pDescription, m.DescriptionByteLength);
+                eprintln!(
+                    "  d3d12 (severity {}, id {}): {}",
+                    m.Severity.0,
+                    m.ID.0,
+                    String::from_utf8_lossy(text).trim_end_matches('\0')
+                );
+            }
+        }
+        queue.ClearStoredMessages();
+    }
+    e
+}
+
 fn median(v: &mut [f64]) -> f64 {
     v.sort_by(f64::total_cmp);
     v[v.len() / 2]
@@ -733,7 +767,9 @@ fn main() -> Result<()> {
         a.levels
     );
 
-    let root = root_signature(&device)?;
+    let dev = &device;
+    let step = |what: &'static str| move |e| failed(dev, what, e);
+    let root = root_signature(&device).map_err(step("making the root signature"))?;
     let psos = CS[..a.pipelines as usize]
         .iter()
         .map(|cs| {
@@ -747,10 +783,12 @@ fn main() -> Result<()> {
             drop(ManuallyDrop::into_inner(desc.pRootSignature));
             p
         })
-        .collect::<Result<Vec<ID3D12PipelineState>>>()?;
+        .collect::<Result<Vec<ID3D12PipelineState>>>()
+        .map_err(step("making the compute pipelines"))?;
     let device5: ID3D12Device5 = device.cast()?;
     let made = Instant::now();
-    let so = exec::create(&device5, &[GRAPH], &root, &graphs(a.pipelines, a.levels))?;
+    let so = exec::create(&device5, &[GRAPH], &root, &graphs(a.pipelines, a.levels))
+        .map_err(step("making the work graph state object"))?;
     println!("state object: {} graphs made in {:.1} ms", so.graphs.len(), made.elapsed().as_secs_f64() * 1e3);
     let mut backing = Vec::new();
     for (g, name) in so.graphs.iter().zip(["multi", "fanout", "chain"]) {
@@ -761,7 +799,10 @@ fn main() -> Result<()> {
             g.entrypoints.len()
         );
         let size = if g.memory.MaxSizeInBytes <= 64 << 20 { g.memory.MaxSizeInBytes } else { g.memory.MinSizeInBytes };
-        backing.push(buffer(&device, size, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, true)?);
+        backing.push(
+            buffer(&device, size, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, true)
+                .map_err(step("making a graph's backing memory"))?,
+        );
     }
 
     let out_bytes = u64::from(a.dispatches) * u64::from(SLOT) * 4;
@@ -817,7 +858,7 @@ fn main() -> Result<()> {
         let mut cpu_us = Vec::new();
         let mut wrong = 0;
         for i in 0..3 + a.iters {
-            let (g, c) = bench.go(mode)?;
+            let (g, c) = bench.go(mode).map_err(|e| failed(&device, mode.name(), e))?;
             if i == 0 || i == 2 + a.iters {
                 wrong = wrong.max(bench.check(expected)?);
             }
