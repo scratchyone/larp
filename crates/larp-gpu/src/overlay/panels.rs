@@ -1,6 +1,6 @@
 //! How the performance panels look, from the settings menu (live) or the
 //! start (`LARP_PANEL_*`, set by `larp run` from the menu's file): the corner
-//! the small and medium panels sit in, how dark the shade behind the panels
+//! the compact and medium panels sit in, how dark the shade behind the panels
 //! is, and which of their parts show.
 
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
@@ -56,13 +56,21 @@ fn var(key: &str) -> Option<String> {
     std::env::var(format!("LARP_{}", key.to_ascii_uppercase())).ok().filter(|v| !v.trim().is_empty())
 }
 
+/// A corner by its name: the top right unless another is named (`left` is
+/// the top left, as `LARP_PERF_OVERLAY_CORNER` had it).
 fn corner_of(value: &str) -> u8 {
-    match value.trim() {
-        "top-right" | "right" => 1,
+    match value.trim().to_ascii_lowercase().as_str() {
+        "top-left" | "left" => 0,
         "bottom-left" => 2,
         "bottom-right" => 3,
-        _ => 0,
+        _ => 1,
     }
+}
+
+/// The corner asked for at the start: the menu's (`LARP_PANEL_CORNER`),
+/// else `LARP_PERF_OVERLAY_CORNER`'s, else the top right.
+fn start_corner(panel: Option<&str>, perf: Option<&str>) -> u8 {
+    corner_of(panel.or(perf).unwrap_or_default())
 }
 
 fn opacity_of(value: &str) -> u8 {
@@ -95,7 +103,7 @@ pub fn shows(part: Part) -> bool {
 pub fn sides() -> (bool, bool) {
     let mut c = CORNER.load(Ordering::Relaxed);
     if c == u8::MAX {
-        c = corner_of(&var("panel_corner").unwrap_or_default());
+        c = start_corner(var("panel_corner").as_deref(), var("perf_overlay_corner").as_deref());
         CORNER.store(c, Ordering::Relaxed);
     }
     (c & 1 != 0, c & 2 != 0)
@@ -148,10 +156,46 @@ pub fn set(key: &str, value: &str) -> bool {
 
 /// Where a box `(w, h)` goes in an output `(width, height)`: in the corner,
 /// `margin` from its edges (at the edge where it does not fit).
-pub(crate) fn place((w, h): (u32, u32), (width, height): (u32, u32), margin: u32) -> (u32, u32) {
-    let (right, bottom) = sides();
+pub(crate) fn place(size: (u32, u32), output: (u32, u32), margin: u32) -> (u32, u32) {
+    place_at(sides(), size, output, margin)
+}
+
+fn place_at((right, bottom): (bool, bool), (w, h): (u32, u32), (width, height): (u32, u32), margin: u32) -> (u32, u32) {
     let (room_x, room_y) = (width.saturating_sub(w), height.saturating_sub(h));
     let x = if right { room_x.saturating_sub(margin) } else { margin.min(room_x) };
     let y = if bottom { room_y.saturating_sub(margin) } else { margin.min(room_y) };
     (x, y)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{corner_of, place_at, start_corner};
+
+    #[test]
+    fn the_corner_is_the_top_right_unless_another_is_named() {
+        assert_eq!(corner_of(""), 1);
+        assert_eq!(corner_of("top-right"), 1);
+        assert_eq!(corner_of(" Right "), 1);
+        assert_eq!(corner_of("nonsense"), 1);
+        assert_eq!(corner_of("top-left"), 0);
+        assert_eq!(corner_of("LEFT"), 0);
+        assert_eq!(corner_of("bottom-left"), 2);
+        assert_eq!(corner_of("bottom-right"), 3);
+    }
+
+    #[test]
+    fn the_menus_corner_goes_before_the_perf_overlays() {
+        assert_eq!(start_corner(None, None), 1);
+        assert_eq!(start_corner(None, Some("left")), 0);
+        assert_eq!(start_corner(None, Some("right")), 1);
+        assert_eq!(start_corner(Some("bottom-right"), Some("left")), 3);
+        assert_eq!(start_corner(Some("top-left"), None), 0);
+    }
+
+    #[test]
+    fn the_top_right_is_margin_from_the_right_and_top_edges() {
+        assert_eq!(place_at((true, false), (300, 40), (1920, 1080), 12), (1920 - 300 - 12, 12));
+        assert_eq!(place_at((false, false), (300, 40), (1920, 1080), 12), (12, 12));
+        assert_eq!(place_at((true, true), (300, 40), (1920, 1080), 12), (1920 - 300 - 12, 1080 - 40 - 12));
+    }
 }
