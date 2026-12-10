@@ -6,8 +6,13 @@ For every pipeline in a captured frame it reports:
 - **measured ms** (gpuprof timestamps)
 - **limiter class**: which hardware unit is busiest, from NVIDIA's own counters
 - **hw SOL**: the time if that unit ran at its peak, doing the same work
-- **native SOL**: the same, with the SM's instruction work divided by the
-  translation's expansion ratio (translated ÷ console instructions)
+- **native SOL**: the same, with the SM's instruction work replaced by what a
+  native compile would issue. That's the program's console instruction
+  count, one NVIDIA instruction per console instruction, for each warp of
+  the threads actually launched (gpuprof `work.threads`, else the counters'
+  Threads Launched), at 4 issues per SM per clock. Memory and fixed-function
+  units are kept as measured. **expansion** = measured issue ÷ that native
+  issue: the translation's dynamic instruction blow-up on real hardware.
 - **gap** = ms − native SOL, split into an *efficiency* part (ms − hw SOL:
   latency, occupancy, underfill, barriers) and a *translation* part
   (hw SOL − native SOL: extra instructions)
@@ -20,7 +25,7 @@ Rows are ranked by gap. The output is `<out>.md`, `<out>.json` and `<out>.csv`.
 |---|---|---|
 | `--gpuprof gpu-profile-<frame>.json` | larp's capture, schema `larp-gpuprof-1` (raw stretches, card clock calibration, a QPC/UTC pair) | yes |
 | `--nsys gpumetrics.sqlite` | `nsys profile --gpu-metrics-set=gb20x-top` running during the capture, then `nsys export -t sqlite` | for limiters/SOL |
-| `--static stats.tsv` | per program hash: `console_insts`, `translated_insts` (from larp-shader on the user's own dump) | for native SOL |
+| `--static stats.tsv` | per program hash: `console_insts` (or the census's `total`), optionally `translated_insts`; made from the user's own dump (e.g. the ISA census TSV) | for native SOL |
 | `--probe measure.json` | `blackwell-probe measure --json` (registers, SASS count when the driver gives one) | optional |
 
 Without `--nsys` it ranks by measured time only. Without an expansion ratio
@@ -62,9 +67,12 @@ time, the counters are shared, so the row's confidence drops to `low`.
 - `hw SOL` assumes the busiest unit could run at 100 % of its sustained peak.
   That's an upper bound on what tuning the same instructions can win, never
   a promise.
-- `native SOL` scales only SM instruction work by the static expansion
-  ratio. Memory traffic is kept as measured, and dynamic instruction mix can
-  differ from static counts. It's an estimate, labelled as one.
+- `native SOL` uses *static* console instruction counts. Loops run their
+  bodies more than once, so for looping programs it's a lower bound and the
+  expansion is overstated (a row with expansion < 1 says so). It counts one
+  NVIDIA instruction per console instruction and keeps memory traffic as
+  measured. It's an estimate, labelled as one. Without thread counts it
+  falls back to the static ratio `translated_insts / console_insts`.
 - Warp-stall reasons are not in the sampled set. They need the Nsight Perf
   SDK range profiler (a separate, login-gated NVIDIA SDK).
 

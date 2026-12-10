@@ -15,14 +15,14 @@ STEP = 10_000.0  # counter sample period, ns (100 kHz)
 
 # name, kind, programs, start_us, dur_us, counters (pct), calls
 WORK = [
-    ("compute a", "compute", [["cs", "aaaaaaaaaaaaaaaa"]], 0, 2000, {"SM Throughput": 90, "L1TEX Throughput": 40, "VidL2 Throughput": 20, "Sync CS SM Warps": 60, "CS Register Allocation (Sync)": 60, "GR Engine Active": 100}, 1),
+    ("compute a", "compute", [["cs", "aaaaaaaaaaaaaaaa"]], 0, 2000, {"SM Issue Stage Throughput": 80, "SM Throughput": 90, "L1TEX Throughput": 40, "VidL2 Throughput": 20, "Sync CS SM Warps": 60, "CS Register Allocation (Sync)": 60, "GR Engine Active": 100}, 1),
     ("compute b", "compute", [["cs", "bbbbbbbbbbbbbbbb"]], 2600, 1000, {"SM Throughput": 30, "L1TEX Throughput": 50, "VidL2 Throughput": 80, "Sync CS SM Warps": 50, "CS Register Allocation (Sync)": 50, "GR Engine Active": 100}, 2),
     ("draws", "mesh", [["ms", "cccccccccccccccc"], ["ps", "dddddddddddddddd"]], 3600, 500, {"SM Throughput": 10, "L1TEX Throughput": 5, "VidL2 Throughput": 5, "Vertex/Tess/Geometry Warps": 5, "Pixel Warps": 5, "GR Engine Active": 30}, 400),
     ("compute e", "compute", [["cs", "eeeeeeeeeeeeeeee"]], 4500, 1500, {"SM Throughput": 20, "L1TEX Throughput": 25, "VidL2 Throughput": 10, "Sync CS SM Warps": 15, "CS Register Allocation (Sync)": 95, "GR Engine Active": 100}, 1),
     ("compute f", "compute", [["cs", "ffffffffffffffff"]], 6000, 1000, {"SM Throughput": 30, "L1TEX Throughput": 35, "VidL2 Throughput": 20, "Sync CS SM Warps": 70, "CS Register Allocation (Sync)": 50, "GR Engine Active": 100}, 1),
-    ("compute a", "compute", [["cs", "aaaaaaaaaaaaaaaa"]], 9000, 3000, {"SM Throughput": 90, "L1TEX Throughput": 40, "VidL2 Throughput": 20, "Sync CS SM Warps": 60, "CS Register Allocation (Sync)": 60, "GR Engine Active": 100}, 1),
+    ("compute a", "compute", [["cs", "aaaaaaaaaaaaaaaa"]], 9000, 3000, {"SM Issue Stage Throughput": 80, "SM Throughput": 90, "L1TEX Throughput": 40, "VidL2 Throughput": 20, "Sync CS SM Warps": 60, "CS Register Allocation (Sync)": 60, "GR Engine Active": 100}, 1),
 ]
-METRICS = ["SM Throughput", "L1TEX Throughput", "VidL2 Throughput", "Vertex/Tess/Geometry Warps", "Pixel Warps", "Sync CS SM Warps", "CS Register Allocation (Sync)", "GR Engine Active"]
+METRICS = ["SM Issue Stage Throughput", "SM Throughput", "L1TEX Throughput", "VidL2 Throughput", "Vertex/Tess/Geometry Warps", "Pixel Warps", "Sync CS SM Warps", "CS Register Allocation (Sync)", "GR Engine Active"]
 SUB = {"Vertex/Tess/Geometry Warps": "Occupancy %", "Pixel Warps": "Occupancy %", "Sync CS SM Warps": "Occupancy %", "CS Register Allocation (Sync)": "Occupancy %"}
 FRAME_US = 33_333
 
@@ -33,7 +33,7 @@ def make(tmp, true_offset_ns, utc_error_ns, frames=5, capture_frame=2):
     utc_qpc = 1_765_000_000_000_000_000  # UTC ns at qpc0
     stretches = []
     for name, kind, progs, s_us, d_us, _, calls in WORK:
-        stretches.append({"name": name, "kind": kind, "category": kind, "pass": None, "programs": progs, "calls": calls, "start": gpu0 + s_us * 1000, "end": gpu0 + (s_us + d_us) * 1000, "work": {"dispatches": calls}})
+        stretches.append({"name": name, "kind": kind, "category": kind, "pass": None, "programs": progs, "calls": calls, "start": gpu0 + s_us * 1000, "end": gpu0 + (s_us + d_us) * 1000, "work": {"dispatches": calls, **({"threads": 1_000_000} if progs[0][1] == "aaaaaaaaaaaaaaaa" else {})}})
     cap = {
         "schema": sa.SCHEMA,
         "frame": 1234,
@@ -123,6 +123,23 @@ class EndToEnd(unittest.TestCase):
         # ranked by gap: a first
         self.assertEqual(res["rows"][0]["key"], "cs aaaaaaaaaaaaaaaa")
         self.assertIn("Gap by limiter class", md)
+
+    def test_dynamic_native_issue(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gp, db = make(tmp, 70_000_000.0, 0)
+            st = os.path.join(tmp, "isa.tsv")
+            with open(st, "w") as f:
+                f.write("hash\tstage\ttotal\n")  # census layout: total = console instructions
+                f.write("aaaaaaaaaaaaaaaa\tCs\t30000\n")
+            out = os.path.join(tmp, "r")
+            res = sa.run(["--gpuprof", gp, "--nsys", db, "--static", st, "--out", out])
+            a = {r["key"]: r for r in res["rows"]}["cs aaaaaaaaaaaaaaaa"]
+            native_issue = 2_000_000 / 32 * 30000 / (70 * 4 * 2452e6) * 1e3
+            self.assertAlmostEqual(a["native_issue_ms"], native_issue, delta=1e-6)
+            self.assertAlmostEqual(a["issue_ms"], 4.0, delta=0.1)
+            self.assertAlmostEqual(a["expansion"], 4.0 / native_issue, delta=0.05)
+            # SM work scaled by native/measured issue; L1TEX (2.0 ms) kept
+            self.assertAlmostEqual(a["native_sol_ms"], max(4.5 * native_issue / 4.0, native_issue, 2.0), delta=0.1)
 
     def test_timing_only_without_counters(self):
         with tempfile.TemporaryDirectory() as tmp:

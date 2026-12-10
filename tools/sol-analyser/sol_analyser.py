@@ -83,6 +83,7 @@ ACTIVITY = {
     "async_compute": ("Async Compute in Flight",),
     "sms_active": ("SMs Active",),
 }
+CLOCK = ("GPC Frequency", "GPC Clock Frequency")
 WARPS = {
     "vtg": ("Vertex/Tess/Geometry Warps", "Vertex/Tess/Geometry Warps in Flight"),
     "ps": ("Pixel Warps", "Pixel Warps in Flight"),
@@ -252,6 +253,7 @@ def wanted_names() -> set:
     for table in (UNITS, SUB_PIPES, ACTIVITY, WARPS, REGISTERS, COUNTS):
         for names in table.values():
             out.update(names)
+    out.update(CLOCK)
     return out
 
 
@@ -320,6 +322,8 @@ def load_static(path: Optional[str]) -> Dict[str, Dict[str, float]]:
                     vals[k] = float(v)
                 except ValueError:
                     pass
+            if "console_insts" not in vals and "total" in vals:
+                vals["console_insts"] = vals["total"]
             out[h] = vals
     return out
 
@@ -505,6 +509,9 @@ def attribute(cap: Capture, ctr: Counters, offset_ns: float) -> List[Attributed]
         s = ctr.find(names, ("Occupancy %",))
         if s:
             wanted_pct["regs:" + r] = s
+    clk = ctr.find(CLOCK, ("MHz",))
+    if clk:
+        wanted_pct["clock_mhz"] = clk
     wanted_sum: Dict[str, Series] = {}
     for c, names in COUNTS.items():
         s = ctr.find(names, COUNT_SUBS)
@@ -567,6 +574,8 @@ class Row:
     occupancy_pct: float = float("nan")
     expansion: float = float("nan")
     expansion_source: str = ""
+    issue_ms: float = float("nan")  # measured: SM issue % x time
+    native_issue_ms: float = float("nan")  # estimate: console insts x warps / peak issue
     hw_sol_ms: float = float("nan")
     native_sol_ms: float = float("nan")
     gap_ms: float = float("nan")
@@ -630,6 +639,42 @@ def expansion_for(r: Row, static: Dict[str, Dict[str, float]], probe: Dict[str, 
     return float("nan"), ""
 
 
+STAGE_THREADS = {
+    # program tag -> where its launched threads come from: gpuprof work, else counters
+    "cs": ("threads", "threads_cs_vtg"),
+    "ms": (None, "threads_cs_vtg"),
+    "as": (None, "threads_cs_vtg"),
+    "vs": (None, "threads_cs_vtg"),
+    "ps": (None, "threads_ps"),
+}
+
+
+def native_issue_ms(r: Row, static: Dict[str, Dict[str, float]], args) -> float:
+    """Estimated native SM issue time: each program's console instruction
+    count, one NVIDIA instruction per console instruction, per warp of the
+    threads actually launched, at the card's peak issue rate (4 per SM per
+    clock). Static counts: loops make it a lower bound."""
+    clock_mhz = r.pct.get("clock_mhz") or args.clock_mhz
+    peak = args.sms * 4 * clock_mhz * 1e6  # warp-instructions per second
+    total = 0.0
+    for tag, h in r.programs:
+        st = static.get(h.lower())
+        if not st or "console_insts" not in st:
+            return float("nan")
+        own, ctr_key = STAGE_THREADS.get(tag, (None, None))
+        threads = None
+        if own and r.work.get(own):
+            threads = r.work[own]
+        elif ctr_key and r.sums.get(ctr_key):
+            threads = r.sums[ctr_key]
+            if tag in ("ms", "as", "vs") and any(t == "cs" for t, _ in r.programs):
+                return float("nan")
+        if not threads:
+            return float("nan")
+        total += threads / 32.0 * st["console_insts"]
+    return total / peak * 1e3 if total else float("nan")
+
+
 def model(rows: List[Row], static, probe, args) -> None:
     for r in rows:
         units = {k[5:]: v for k, v in r.pct.items() if k.startswith("unit:")}
@@ -658,14 +703,30 @@ def model(rows: List[Row], static, probe, args) -> None:
         else:
             r.limiter = "latency (warps resident, units idle)"
 
+        native_issue = native_issue_ms(r, static, args)
         if units:
             hw = max(units.values()) / 100.0 * r.ms
+            if "SM issue" in units:
+                r.issue_ms = units["SM issue"] / 100.0 * r.ms
             parts = {}
             for u, p in units.items():
                 w = p / 100.0 * r.ms
-                if u in INSTRUCTION_UNITS and not math.isnan(r.expansion):
-                    w /= r.expansion
+                if u in INSTRUCTION_UNITS:
+                    if not math.isnan(native_issue):
+                        # The native program issues its own instruction count;
+                        # SM throughput (pipes) scales with the same ratio.
+                        if not math.isnan(r.issue_ms) and r.issue_ms > 0:
+                            w *= min(1.0, native_issue / r.issue_ms)
+                        elif u == "SM issue":
+                            w = native_issue
+                    elif not math.isnan(r.expansion):
+                        w /= r.expansion
                 parts[u] = w
+            if not math.isnan(native_issue):
+                r.native_issue_ms = native_issue
+                if not math.isnan(r.issue_ms) and native_issue > 0:
+                    r.expansion = r.issue_ms / native_issue
+                    r.expansion_source = "dynamic: measured issue / (console insts x warps)"
             native = max(parts.values())
             if args.launch_floor_us > 0:
                 native = max(native, r.calls * args.launch_floor_us / 1000.0)
@@ -676,6 +737,8 @@ def model(rows: List[Row], static, probe, args) -> None:
             r.gap_translation_ms = hw - native
             if math.isnan(r.expansion):
                 r.notes.append("no expansion ratio: native = hw speed of light")
+            elif r.expansion < 1.0:
+                r.notes.append("expansion < 1: console count is static (loops run more), so native issue is a lower bound")
         n = r.samples
         r.confidence = "high" if n >= 20 else "medium" if n >= 4 else "low"
         if r.ms > 0 and r.overlap_ms / r.ms > 0.25:
@@ -760,6 +823,8 @@ def row_dict(r: Row) -> dict:
         "occupancy_pct": None if math.isnan(r.occupancy_pct) else r.occupancy_pct,
         "expansion": None if math.isnan(r.expansion) else r.expansion,
         "expansion_source": r.expansion_source,
+        "issue_ms": None if math.isnan(r.issue_ms) else r.issue_ms,
+        "native_issue_ms": None if math.isnan(r.native_issue_ms) else r.native_issue_ms,
         "hw_sol_ms": None if math.isnan(r.hw_sol_ms) else r.hw_sol_ms,
         "native_sol_ms": None if math.isnan(r.native_sol_ms) else r.native_sol_ms,
         "gap_ms": None if math.isnan(r.gap_ms) else r.gap_ms,
@@ -788,6 +853,8 @@ def run(argv: Optional[Sequence[str]] = None) -> dict:
     p.add_argument("--idle-pct", type=float, default=50.0, help="engine active below this %% => underfill/idle")
     p.add_argument("--low-occ-pct", type=float, default=25.0, help="warp occupancy below this %% => occupancy-bound")
     p.add_argument("--regs-full-pct", type=float, default=70.0, help="register file allocated at or above this %% => register-limited")
+    p.add_argument("--sms", type=int, default=70, help="SM count (RTX 5070 Ti: 70)")
+    p.add_argument("--clock-mhz", type=float, default=2452.0, help="GPC clock when the counters lack it")
     p.add_argument("--launch-floor-us", type=float, default=0.0, help="per-call floor for the native estimate (0 = none)")
     args = p.parse_args(argv)
 
