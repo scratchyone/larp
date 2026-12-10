@@ -36,15 +36,6 @@ pub fn v_fma_f32<B: Bv>(i: &LaneIn<B>) -> LaneOut<B> {
     LaneOut::d(fp::fma(F32, &i.src[0], &i.src[1], &i.src[2], &ctl32(&i.mode)))
 }
 
-pub fn v_add_nc_u32<B: Bv>(i: &LaneIn<B>) -> LaneOut<B> {
-    LaneOut::d(i.src[0].add(&i.src[1]))
-}
-
-/// D = VCC lane bit ? S1 : S0.
-pub fn v_cndmask_b32<B: Bv>(i: &LaneIn<B>) -> LaneOut<B> {
-    LaneOut::d(B::ite(&i.src[2], &i.src[1], &i.src[0]))
-}
-
 /// Ordered less-than.
 pub fn v_cmp_lt_f32<B: Bv>(i: &LaneIn<B>) -> LaneOut<B> {
     let (lt, _, _) = fp::compare(F32, &i.src[0], &i.src[1], &ctl32(&i.mode));
@@ -69,8 +60,6 @@ pub fn ops() -> Vec<Op> {
         op!("v_mul_f32", v_mul_f32, [F32, F32] -> F32),
         op!("v_mul_legacy_f32", v_mul_legacy_f32, [F32, F32] -> F32),
         op!("v_fma_f32", v_fma_f32, [F32, F32, F32] -> F32),
-        Op { float_mods: false, ..op!("v_add_nc_u32", v_add_nc_u32, [B32, B32] -> B32) },
-        Op { float_mods: false, ..op!("v_cndmask_b32", v_cndmask_b32, [B32, B32, Bit] -> B32) },
         cmp,
     ]
 }
