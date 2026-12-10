@@ -911,10 +911,9 @@ impl VkDevice {
         let mesh = mesh && fms.mesh_shader == vk::TRUE;
         let need = |ok: vk::Bool32, what: &str| if ok == vk::TRUE { Ok(()) } else { Err(anyhow!("{what} missing")) };
         need(f12.buffer_device_address, "bufferDeviceAddress")?;
+        // Asked for and missing (lavapipe): buffers land where they land, and
+        // a tape replay says so (`tape::Report::relocated`).
         let capture_replay = options.capture_replay && f12.buffer_device_address_capture_replay == vk::TRUE;
-        if options.capture_replay && !capture_replay {
-            bail!("bufferDeviceAddressCaptureReplay missing");
-        }
         need(f12.timeline_semaphore, "timelineSemaphore")?;
         need(f12.runtime_descriptor_array, "runtimeDescriptorArray")?;
         need(f13.dynamic_rendering, "dynamicRendering")?;

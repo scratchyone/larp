@@ -69,7 +69,17 @@ fn tape_record<D: Device>(dev: D, path: &str) -> i32 {
         Err(e) => { println!("harness FAIL {e:#}"); return 2; }
     };
     let names: Vec<&str> = larp_rhi::conformance::checks::<larp_rhi::tape::Recorder<D>>().iter().map(|c| c.0).collect();
-    let out = larp_rhi::conformance::run_all_marked(&h, None, |i, _| h.dev.frame(i));
+    // LARP_TAPE_SKIP=name,name: checks left out (on devices without address capture, the ones that keep device addresses in data).
+    let skip: Vec<String> = std::env::var("LARP_TAPE_SKIP").unwrap_or_default().split(',').filter(|s| !s.is_empty()).map(str::to_owned).collect();
+    let out: Vec<_> = larp_rhi::conformance::checks::<larp_rhi::tape::Recorder<D>>()
+        .into_iter()
+        .enumerate()
+        .filter(|(_, (n, _))| !skip.iter().any(|s| s == n))
+        .map(|(i, (name, f))| {
+            h.dev.frame(i as u64);
+            larp_rhi::conformance::Outcome { name, result: f(&h) }
+        })
+        .collect();
     let bad = out.iter().filter(|o| o.result.is_err()).count();
     for o in out.iter().filter(|o| o.result.is_err()) {
         println!("{} FAIL {:#}", o.name, o.result.as_ref().err().unwrap());

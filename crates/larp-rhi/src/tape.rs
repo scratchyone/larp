@@ -474,6 +474,7 @@ ops! {
     BufferResidency { buffer: u32, residency: Residency },
     WaitIdle {},
     Destroy { id: u32 },
+    AddressTaken { buffer: u32 },
     Begin { list: u32 },
     End { list: u32 },
     Barriers { list: u32, globals: Vec<GlobalBarrier>, buffers: Vec<((Stage, Stage), (Access, Access), u32)>, textures: Vec<TexBarrierRec> },
@@ -529,6 +530,8 @@ pub struct Sink {
     blobs: Mutex<HashMap<[u8; 32], u32>>,
     mapped: Mutex<HashMap<u32, Mapped>>,
     heap_mem: Mutex<HashMap<u32, MemKind>>,
+    /// Buffers whose device address the program asked for.
+    taken: Mutex<std::collections::HashSet<u32>>,
     ops: AtomicU32,
 }
 
@@ -614,6 +617,7 @@ impl<D: Device> Recorder<D> {
             blobs: Mutex::new(HashMap::new()),
             mapped: Mutex::new(HashMap::new()),
             heap_mem: Mutex::new(HashMap::new()),
+            taken: Mutex::new(Default::default()),
             ops: AtomicU32::new(0),
         });
         Recorder { inner, sink }
@@ -734,6 +738,9 @@ impl<D: Device> Device for Recorder<D> {
         Ok(self.rec(id, t))
     }
     fn device_address(&self, buffer: &Self::Buffer) -> u64 {
+        if self.sink.taken.lock().unwrap().insert(buffer.id) {
+            self.sink.push(Op::AddressTaken { buffer: buffer.id });
+        }
         self.inner.device_address(&buffer.inner)
     }
     fn mapped(&self, buffer: &Self::Buffer) -> Option<*mut u8> {
@@ -1197,6 +1204,7 @@ pub struct Report {
     /// Buffers made at another device address than the recording's: a
     /// program that keeps addresses in its data reads wrong there.
     pub relocated: u64,
+    moved: Vec<u32>,
     /// The last frame mark seen.
     pub frame: u64,
     pub mismatches: Vec<String>,
@@ -1316,6 +1324,7 @@ fn step<D: Device>(dev: &D, o: &mut Objects<D>, op: Op, report: &mut Report) -> 
             };
             if dev.device_address(&b) != address {
                 report.relocated += 1;
+                report.moved.push(id);
             }
             o.0.insert(id, Obj::Buffer(b, desc));
         }
@@ -1428,6 +1437,13 @@ fn step<D: Device>(dev: &D, o: &mut Objects<D>, op: Op, report: &mut Report) -> 
         Op::HeapResidency { heap, residency } => dev.set_heap_residency(o.heap(heap)?, residency),
         Op::BufferResidency { buffer, residency } => dev.set_buffer_residency(o.buffer(buffer)?, residency),
         Op::WaitIdle {} => dev.wait_idle()?,
+        Op::AddressTaken { buffer } => {
+            ensure!(
+                !report.moved.contains(&buffer),
+                "buffer {buffer}'s device address was taken while recording, and this device made it elsewhere \
+                 (no bufferDeviceAddressCaptureReplay): this tape cannot replay here"
+            );
+        }
         Op::Destroy { id } => {
             o.0.remove(&id);
         }
