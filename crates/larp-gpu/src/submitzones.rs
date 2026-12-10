@@ -203,9 +203,12 @@ pub(crate) enum Part {
     TexMirrors,
     TexLinger,
     Objects,
+    AsyncPush,
+    AsyncDrain,
+    Sender,
 }
 
-const PARTS: [&str; 17] = [
+const PARTS: [&str; 20] = [
     "pieces take",
     "owned take",
     "heap take",
@@ -223,6 +226,9 @@ const PARTS: [&str; 17] = [
     "texture mirrors",
     "texture linger",
     "objects",
+    "copy sender push",
+    "wait for the copy sender",
+    "copy sender (its thread)",
 ];
 
 /// Microseconds and entries of each of [`PARTS`] since the last [`parts_line`].
