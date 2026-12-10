@@ -92,9 +92,9 @@ use std::hash::{Hash, Hasher};
 
 mod guard_regions;
 mod guarded_facts;
+mod live_range;
 mod loop_pressure;
 mod mesh_counts;
-mod live_range;
 mod mesh_pso;
 mod msps;
 mod pages;
