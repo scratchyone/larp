@@ -47,8 +47,17 @@ writer of each read / written byte, possibly in an earlier frame),
 
 ## Analyses
 
-- T1 temporal memoization: hook in `t1.rs` (semantics and implementation
-  owned by the incremental-rendering work, on this IR).
+- T1 temporal memoization (`t1/`, `framec t1 <tape-dir> [--jitter-off <dir>]
+  [--lags 1-64] [--period N] [--nodes]` writes `<tape-dir>/t1/summary.md` + CSVs):
+  each command aligned with frame f-k (`t1/align.rs`: exact-key anchors, then
+  role keys with target sizes, so inserted draws and ping-pong targets keep
+  the rest aligned); U = passes whose output hashes (`oh`) equal the aligned
+  pass's; P = passes provably equal from inputs (root constants, read hashes,
+  dirty journal, aligned producers: strict, with early cutoff on producer
+  output hashes, and with unknown accesses resolved); gap U-P by cause,
+  k-entry memo over lags with retained memory, in-place vs restore, tile
+  hashes (`oht`), pass categories from `rtd`/`dsd`/`wd`, top programs, and a
+  jitter-off capture side by side. The report's T1 section is the lag-1 summary.
 - T2 dead work (`dead.rs`): backward liveness over the whole capture.
 - T3 scheduling (`sched.rs`): levels, width histogram, critical path,
   and title / levels / async / work-graph models over drain, width and

@@ -16,7 +16,8 @@
 //!   and unknown-access commands count as known when their outputs are equal
 //!   (the "reads resolved" lever). An unknown-access command (u) may write
 //!   anything, so one between a byte's writer and its reader blocks the proof
-//!   in `key`/`cutoff`.
+//!   in `key`/`cutoff`; in `cutoff_u` only one whose declared writes overlap
+//!   the bytes and whose outputs changed does.
 //! - A pass is provable when all its commands are; the headline P counts
 //!   provable passes, provable commands inside other passes are the sub-pass
 //!   lever.
@@ -133,7 +134,12 @@ pub struct Cap<'a> {
     pub quality: BTreeMap<(usize, usize), align::Quality>,
     cut: Vec<Vec<usize>>,
     max_d: usize,
+    /// Declared writes of unknown-access nodes by 64 KiB granule, in id order; spans too big to index.
+    uidx: HashMap<u64, Vec<(usize, u64, u64)>>,
+    ubig: Vec<(usize, u64, u64)>,
 }
+
+const UG: u64 = 1 << 16;
 
 fn extra_ints(n: &Node, key: &str) -> Vec<usize> {
     n.extra.get(key).and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_u64().map(|x| x as usize)).collect()).unwrap_or_default()
@@ -188,7 +194,20 @@ impl<'a> Cap<'a> {
             quality: BTreeMap::new(),
             cut,
             max_d: opts.max_d,
+            uidx: HashMap::new(),
+            ubig: Vec::new(),
         };
+        for (id, nd) in ir.nodes.iter().enumerate().filter(|(_, nd)| nd.u) {
+            for &(s, e) in &nd.w {
+                if (e - 1) / UG - s / UG > 4096 {
+                    cap.ubig.push((id, s, e));
+                } else {
+                    for g in s / UG..=(e - 1) / UG {
+                        cap.uidx.entry(g).or_default().push((id, s, e));
+                    }
+                }
+            }
+        }
         if cap.screen.is_none() {
             cap.screen = cap.guess_screen();
         }
@@ -391,6 +410,24 @@ impl<'a> Cap<'a> {
         Some(true)
     }
 
+    /// Whether an unknown-access node with id in [lo, hi) passing `bad` declares a write overlapping [s, e).
+    fn u_writes_overlap(&self, lo: usize, hi: usize, s: u64, e: u64, bad: impl Fn(usize) -> bool) -> bool {
+        let hit = |&(id, a, b): &(usize, u64, u64)| id >= lo && id < hi && a < e && s < b && bad(id);
+        if self.ubig.iter().any(hit) {
+            return true;
+        }
+        let (g0, g1) = (s / UG, (e - 1) / UG);
+        if g1 - g0 > 4096 {
+            return self.uidx.iter().any(|(g, v)| *g >= g0 && *g <= g1 && v.iter().any(hit));
+        }
+        (g0..=g1).any(|g| {
+            self.uidx.get(&g).is_some_and(|v| {
+                let start = v.partition_point(|x| x.0 < lo);
+                v[start..].iter().take_while(|x| x.0 < hi).any(hit)
+            })
+        })
+    }
+
     pub fn ensure_align(&mut self, fi: usize, k: usize) {
         if fi < k || self.aligns.contains_key(&(fi, k)) {
             return;
@@ -528,13 +565,19 @@ impl<'a> T1<'a> {
             bad[id + 1] = bad[id] + (u && lag.u[id] != 1) as u32;
         }
         // u strictly between a (None: start) and b blocks in this mode
-        let between = |a: Option<usize>, b: usize, mode: usize| -> bool {
+        // (key, cutoff: any; cutoff_u: one whose declared writes overlap the bytes and whose outputs changed)
+        let between = |a: Option<usize>, b: usize, mode: usize, s: u64, e: u64| -> bool {
             let lo = a.map(|x| x + 1).unwrap_or(0);
             if lo >= b {
                 return false;
             }
-            let pre = if mode == CUTOFF_U { &bad } else { &unk };
-            pre[b] - pre[lo] > 0
+            if mode != CUTOFF_U {
+                return unk[b] - unk[lo] > 0;
+            }
+            if bad[b] - bad[lo] == 0 {
+                return false;
+            }
+            cap.u_writes_overlap(lo, b, s, e, |x| lag.u[x] != 1)
         };
         for fi in k..nf {
             for &id in &cap.work[fi] {
@@ -563,7 +606,7 @@ impl<'a> T1<'a> {
         lag
     }
 
-    fn check(cap: &Cap, lag: &Lag, id: usize, p2: Option<usize>, k: usize, mode: usize, between: &dyn Fn(Option<usize>, usize, usize) -> bool) -> u16 {
+    fn check(cap: &Cap, lag: &Lag, id: usize, p2: Option<usize>, k: usize, mode: usize, between: &dyn Fn(Option<usize>, usize, usize, u64, u64) -> bool) -> u16 {
         let Some(id2) = p2 else { return UNALIGNED };
         let (a, b) = (&cap.ir.nodes[id], &cap.ir.nodes[id2]);
         if a.kind != b.kind
@@ -613,7 +656,7 @@ impl<'a> T1<'a> {
 
     /// Cause bits for one span's bytes (as pieces with their last writer), read by `id` at `base` and by `id2` at `base2`.
     #[allow(clippy::too_many_arguments)]
-    fn bytes(cap: &Cap, lag: &Lag, id: usize, id2: usize, base: u64, base2: u64, pa: Vec<Piece>, pb: Vec<Piece>, k: usize, mode: usize, between: &dyn Fn(Option<usize>, usize, usize) -> bool) -> u16 {
+    fn bytes(cap: &Cap, lag: &Lag, id: usize, id2: usize, base: u64, base2: u64, pa: Vec<Piece>, pb: Vec<Piece>, k: usize, mode: usize, between: &dyn Fn(Option<usize>, usize, usize, u64, u64) -> bool) -> u16 {
         if pa.len() != pb.len() {
             return CARD_INPUT;
         }
@@ -629,7 +672,7 @@ impl<'a> T1<'a> {
             if x.ev == y.ev {
                 if x.s != y.s {
                     m |= if host(x.ev) { CPU_MOVED } else { CARD_INPUT };
-                } else if between(Some(id2), id, mode) {
+                } else if between(Some(id2), id, mode, x.s, x.e) {
                     m |= READS_UNKNOWN;
                 }
                 continue;
@@ -652,7 +695,7 @@ impl<'a> T1<'a> {
                         });
                     if !same {
                         m |= CARD_INPUT;
-                    } else if between(Some(wx), id, mode) || between(Some(wy), id2, mode) {
+                    } else if between(Some(wx), id, mode, x.s, x.e) || between(Some(wy), id2, mode, y.s, y.e) {
                         m |= READS_UNKNOWN;
                     }
                 }

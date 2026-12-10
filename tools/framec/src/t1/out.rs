@@ -156,15 +156,15 @@ impl<'a> T1<'a> {
         sets.into_iter().filter(|(_, s)| s.iter().all(|k| self.lags.contains_key(k))).collect()
     }
 
-    /// Per node of frame fi: (U at any lag, P pass per mode at any lag, smallest cutoff-P lag).
-    fn best(&self, fi: usize, set: &[usize]) -> HashMap<usize, (bool, [bool; 3], Option<usize>)> {
+    /// Per node of frame fi: (U at any lag, P pass per mode at any lag, smallest P lag per mode).
+    fn best(&self, fi: usize, set: &[usize]) -> HashMap<usize, (bool, [bool; 3], [Option<usize>; 3])> {
         let ks: Vec<usize> = set.iter().copied().filter(|&k| fi >= k).collect();
         self.cap.work[fi]
             .iter()
             .map(|&id| {
                 let u = ks.iter().any(|k| self.lags[k].u[id] == 1);
                 let p = [0, 1, 2].map(|m| ks.iter().any(|k| self.lags[k].ppass(m, id)));
-                let kmin = ks.iter().copied().find(|k| self.lags[k].ppass(CUTOFF, id));
+                let kmin = [0, 1, 2].map(|m| ks.iter().copied().find(|k| self.lags[k].ppass(m, id)));
                 (id, (u, p, kmin))
             })
             .collect()
@@ -176,10 +176,10 @@ impl<'a> T1<'a> {
         if frames.is_empty() {
             return None;
         }
-        let (mut gpu, mut u, mut p, mut restore, mut retained_max) = (0.0, 0.0, [0.0; 3], 0u64, 0u64);
+        let (mut gpu, mut u, mut p, mut restore, mut retained_max) = (0.0, 0.0, [0.0; 3], [0u64; 3], [0u64; 3]);
         for &fi in &frames {
             let b = self.best(fi, set);
-            let mut spans: HashMap<(u32, usize), HashSet<(u64, u64)>> = HashMap::new();
+            let mut spans: [HashMap<(u32, usize), HashSet<(u64, u64)>>; 3] = Default::default();
             for &id in &self.cap.work[fi] {
                 let ms = self.cap.ms(id);
                 gpu += ms;
@@ -191,34 +191,39 @@ impl<'a> T1<'a> {
                     if bp[m] {
                         p[m] += ms;
                     }
-                }
-                if let Some(k) = kmin.filter(|&k| k > 1) {
-                    spans.entry((self.cap.pass[id], k)).or_default().extend(self.cap.ir.nodes[id].w.iter().copied());
+                    if let Some(k) = kmin[m].filter(|&k| k > 1) {
+                        spans[m].entry((self.cap.pass[id], k)).or_default().extend(self.cap.ir.nodes[id].w.iter().copied());
+                    }
                 }
             }
-            let mut ret = 0;
-            for ((_, k), sp) in &spans {
-                let bytes: u64 = sp.iter().map(|s| s.1 - s.0).sum();
-                ret += bytes * *k as u64;
-                restore += bytes;
+            for m in 0..3 {
+                let mut ret = 0;
+                for ((_, k), sp) in &spans[m] {
+                    let bytes: u64 = sp.iter().map(|s| s.1 - s.0).sum();
+                    ret += bytes * *k as u64;
+                    restore[m] += bytes;
+                }
+                retained_max[m] = retained_max[m].max(ret);
             }
-            retained_max = retained_max.max(ret);
         }
         let n = frames.len() as f64;
-        let rb = restore as f64 / n;
-        Some(
-            Row::default()
-                .s("lever", name)
-                .s("frames", frames.len())
-                .f("gpu_ms", gpu / n)
-                .f("U", u / n)
-                .f("P_key", p[0] / n)
-                .f("P_cutoff", p[1] / n)
-                .f("P_cutoff_u", p[2] / n)
-                .f("retained_MiB_max", retained_max as f64 / (1 << 20) as f64)
-                .f("restore_MiB", rb / (1 << 20) as f64)
-                .f("restore_ms_est", rb * 2.0 / (self.opts.bandwidth_gbs * 1e9) * 1e3),
-        )
+        let mib = (1 << 20) as f64;
+        let mut r = Row::default()
+            .s("lever", name)
+            .s("frames", frames.len())
+            .f("gpu_ms", gpu / n)
+            .f("U", u / n)
+            .f("P_key", p[0] / n)
+            .f("P_cutoff", p[1] / n)
+            .f("P_cutoff_u", p[2] / n);
+        for (m, suf) in [(CUTOFF, ""), (CUTOFF_U, "_u")] {
+            let rb = restore[m] as f64 / n;
+            r = r
+                .f(&format!("retained_MiB_max{suf}"), retained_max[m] as f64 / mib)
+                .f(&format!("restore_MiB{suf}"), rb / mib)
+                .f(&format!("restore_ms_est{suf}"), rb * 2.0 / (self.opts.bandwidth_gbs * 1e9) * 1e3);
+        }
+        Some(r)
     }
 
     /// Lag-1 provable passes: true if skipping leaves memory right for every reader (all writers of
@@ -509,7 +514,14 @@ pub fn levers(t: &T1, off: Option<&T1>) -> Vec<Row> {
             );
             let fr = r.num("frames") as usize;
             add(&mut rows, &format!("P + cutoff, {name}"), Some(r.num("P_cutoff")), r.num("gpu_ms"), fr, note);
-            add(&mut rows, &format!("P + cutoff + unknown resolved, {name}"), Some(r.num("P_cutoff_u")), r.num("gpu_ms"), fr, format!("U {:.3} ms", r.num("U")));
+            let note_u = format!(
+                "U {:.3} ms; retained outputs up to {:.1} MiB; restore copies {:.1} MiB/frame (~{:.3} ms est.)",
+                r.num("U"),
+                r.num("retained_MiB_max_u"),
+                r.num("restore_MiB_u"),
+                r.num("restore_ms_est_u")
+            );
+            add(&mut rows, &format!("P + cutoff + unknown resolved, {name}"), Some(r.num("P_cutoff_u")), r.num("gpu_ms"), fr, note_u);
         }
     }
     match t.tile_row() {
