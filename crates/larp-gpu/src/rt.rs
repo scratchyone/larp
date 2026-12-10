@@ -3191,33 +3191,22 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 continue;
             }
             // The structure mapped there now (its level, whether it takes updates, its size,
-            // buffer and address, its range of a slab, whether it takes a compaction copy): the
-            // map is not locked over the host's calls below.
+            // buffer and address, its range of a slab): the map is not locked over the host's
+            // calls below.
             let mapped = map_read()
                 .as_ref()
                 .and_then(|m| m.get(&job.dest))
-                .map(|s| (s.top, s.updatable, s.size, s.resource.clone(), s.gpu, s.lease.clone(), s.compactable));
-            let mut flags = job.flags;
-            let update = flags & 0x20 != 0;
-            if update && !mapped.as_ref().is_some_and(|s| s.0 == job.top && s.1) {
+                .map(|s| (s.top, s.updatable, s.size, s.resource.clone(), s.gpu, s.lease.clone()));
+            let (flags, updating, fell_back) =
+                normalize_update_flags(job.flags, mapped.as_ref().is_some_and(|s| s.0 == job.top && s.1));
+            if fell_back {
                 C[C_UPDATE_WITHOUT].fetch_add(1, Ordering::Relaxed);
-                flags &= !0x20;
-            }
-            let updating = flags & 0x20 != 0;
-            if updating {
-                // In-place AS updates must not re-flag ALLOW_COMPACTION or emit post-build
-                // compacted-size queries on NVIDIA Vulkan (VUID-vkCmdBuildAccelerationStructuresKHR-srcAccelerationStructure-04629),
-                // which triggers deterministic Xid 109 CTX SWITCH TIMEOUT hangs on updated/compacted BLASes.
-                flags &= !ALLOW_COMPACTION;
             }
             // SAFETY: a live buffer.
             let instance_descs = instances.map_or(0, |t| unsafe { t.0.GetGPUVirtualAddress() });
             let inputs = host_inputs(job.top, flags, job.count, &job.geometries, instance_descs);
             let info = job.info;
-            // A qword of the post-build buffer only for a full build with ALLOW_COMPACTION (an
-            // update emits none, above); the record's flag is the full build's it stands on.
-            let emits_size = flags & ALLOW_COMPACTION != 0;
-            let compactable = keeps_compaction(updating, flags, mapped.as_ref().is_some_and(|s| s.6));
+            let compactable = flags & ALLOW_COMPACTION != 0;
             // (buffer, address, the structure's range of a slab) it is built into. One the
             // title allocated: at its destination, in its block ([`placed`]), the console's
             // structure the same bytes; an update is in place there. A rehydrate's (a prebuilt
@@ -3321,12 +3310,16 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 }
                 range
             };
-            // Its compacted size's qword.
-            let slot = post.as_ref().filter(|_| emits_size).map(|p| {
+            // Its compacted size's qword (omitted on Wine in-place updates; updates keep the
+            // build's ALLOW_COMPACTION flag intact and fall back to the full build's slot).
+            let query_post_build = emit_post_build_query(compactable, updating, crate::host::on_wine());
+            let slot = post.as_ref().filter(|_| query_post_build).map(|p| {
                 slots += 1;
                 (p.clone(), slots - 1)
             });
             let at = slot.as_ref().map(|s| s.1);
+            let prev_compacted = if updating { m.get(&job.dest).and_then(|s| s.compacted.clone()) } else { None };
+            let fallback_slot = (!query_post_build).then(|| prev_compacted.clone()).flatten();
             if job.top {
                 tops.push((job.dest, resource.clone(), gpu, span.clone(), holds.clone()));
             }
@@ -3335,8 +3328,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             if updating && m.get(&job.dest).is_some_and(Structure::resized) {
                 C[C_UPDATE_RESIZED].fetch_add(1, Ordering::Relaxed);
             }
-            let (compacted, updated) =
-                if updating { (m.get(&job.dest).and_then(|s| s.compacted.clone()), slot) } else { (slot, None) };
+            let (compacted, updated) = if updating { (prev_compacted, slot) } else { (slot, None) };
             put(
                 m,
                 job.dest,
@@ -3365,6 +3357,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 },
                 k,
                 at,
+                fallback_slot,
             ));
             let counter = match (rehydrate, job.top, updating) {
                 (true, ..) => C_REHYDRATES,
@@ -3424,7 +3417,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         let Some(scratch) = buffer(scratch_len, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing scratch") else {
             // The structures stay mapped but unbuilt this time: they are taken out.
             let mut m = map();
-            for (_, k, _) in &descs {
+            for (_, k, _, _) in &descs {
                 m.as_mut().and_then(|m| gone(m, jobs[*k].dest));
             }
             return passes;
@@ -3454,7 +3447,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     unsafe {
         // (the post-build buffer's GPU address: a live buffer)
         let post_gpu = post.as_ref().map_or(0, |p| p.resource.GetGPUVirtualAddress());
-        for ((desc, _, slot), at) in descs.iter_mut().zip(&scratch_at) {
+        for ((desc, _, slot, _), at) in descs.iter_mut().zip(&scratch_at) {
             desc.ScratchAccelerationStructureData = match *at {
                 Ok(title) => title,
                 Err(offset) => base + offset,
@@ -3490,19 +3483,28 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     passes
 }
 
-/// Whether the structure a build leaves takes a compaction copy: a full build's
-/// `ALLOW_COMPACTION`; an update's, the structure's it updates (`standing`). The host update is
-/// recorded without the flag ([`record_jobs`]), but a structure's compaction is that of the full
-/// build it stands on (D3D12: an update keeps its source's flags), and the title compacts its
-/// skinned bottom levels after updating them: a record that lost the flag made each such
-/// compaction a clone at the full size, larger than the range the title allocated at the
-/// compacted size, refused, and every instance of it traced as nothing.
-fn keeps_compaction(updating: bool, flags: u32, standing: bool) -> bool {
-    if updating { standing } else { flags & ALLOW_COMPACTION != 0 }
-}
-
 /// D3D12's (and the title's build descriptions') `ALLOW_COMPACTION` build flag.
 const ALLOW_COMPACTION: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION.0 as u32;
+
+/// Normalizes `PERFORM_UPDATE` (`0x20`) if no compatible updatable structure is mapped, while
+/// keeping all other build flags (notably `ALLOW_COMPACTION`) unchanged so updates match their
+/// source AS's last build flags (`VUID-vkCmdBuildAccelerationStructuresKHR-pInfos-03759`).
+fn normalize_update_flags(mut flags: u32, can_update: bool) -> (u32, bool, bool) {
+    let fell_back = flags & 0x20 != 0 && !can_update;
+    if fell_back {
+        flags &= !0x20;
+    }
+    let updating = flags & 0x20 != 0;
+    (flags, updating, fell_back)
+}
+
+/// Whether a host AS build should attach a post-build `COMPACTED_SIZE` query.
+///
+/// Under Wine/vkd3d-proton, in-place updates omit only the post-build query while keeping
+/// `ALLOW_COMPACTION` and `compactable` intact.
+fn emit_post_build_query(compactable: bool, updating: bool, on_wine: bool) -> bool {
+    compactable && !(updating && on_wine)
+}
 
 /// A [`PostBuild`] of `qwords` qwords, zeroed; `None` (counted: no buffer) when it cannot be
 /// made, and then the call's structures have no compacted size.
@@ -3529,7 +3531,12 @@ fn give_sizes(
     l: &HostList,
     post: Option<&Arc<PostBuild>>,
     jobs: &[Job],
-    descs: &[(D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, usize, Option<u32>)],
+    descs: &[(
+        D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC,
+        usize,
+        Option<u32>,
+        Option<(Arc<PostBuild>, u32)>,
+    )],
 ) {
     if let Some(post) = post {
         // SAFETY: an open list; the buffer was written by this list's builds.
@@ -3541,12 +3548,16 @@ fn give_sizes(
         }
         l.keep(&post.resource);
     }
-    for (_, k, slot) in descs {
+    for (_, k, slot, fallback) in descs {
         let job = &jobs[*k];
         if job.posts.is_empty() {
             continue;
         }
-        let (Some(post), Some(slot)) = (post, slot) else {
+        let source = match (post, slot) {
+            (Some(post), Some(slot)) => Some((post, *slot)),
+            _ => fallback.as_ref().map(|(p, s)| (p, *s)),
+        };
+        let Some((src_post, src_slot)) = source else {
             // Built without ALLOW_COMPACTION, or the call's post-build buffer could not be
             // made.
             let why = if job.flags & ALLOW_COMPACTION == 0 { C_POST_UNFLAGGED } else { C_POST_NO_BUFFER };
@@ -3565,9 +3576,9 @@ fn give_sizes(
             // the slot remembers its answer for the title's own copy of it into the entry's
             // readback buffer ([`size_copied`]), which is what its CPU reads.
             if crate::regions::owned(dest as usize, 8) {
-                let from = post.data as usize + 8 * *slot as usize;
+                let from = src_post.data as usize + 8 * src_slot as usize;
                 l.defer_write(dest as *mut u8, crate::queue::Written::Mapped(from), 8);
-                SLOTS.lock().unwrap_or_else(|e| e.into_inner()).insert(dest, (post.clone(), from));
+                SLOTS.lock().unwrap_or_else(|e| e.into_inner()).insert(dest, (src_post.clone(), from));
                 continue;
             }
             let Some(copy) = crate::shadow::find(dest, 8).filter(|c| c.left(dest) >= 8 && !c.owned() && !c.uploaded())
@@ -3577,9 +3588,12 @@ fn give_sizes(
             };
             copy.refresh(l, dest, 8, Ask::sized(Who::RtRange, 8));
             copy.gpu_writes(l, dest, 8);
+            l.keep(&src_post.resource);
             // SAFETY: an open list; both buffers live while the list holds them (the copy is
-            // kept by its refresh).
-            unsafe { l.list.CopyBufferRegion(&copy.buffer, copy.offset(dest), &post.resource, 8 * u64::from(*slot), 8) };
+            // kept by its refresh and `src_post.resource` is kept above).
+            unsafe {
+                l.list.CopyBufferRegion(&copy.buffer, copy.offset(dest), &src_post.resource, 8 * u64::from(src_slot), 8);
+            }
             C[C_POST_GIVEN].fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -5148,28 +5162,6 @@ pub(crate) fn report(frames: f64) {
 }
 
 #[cfg(test)]
-mod compaction_tests {
-    use super::{ALLOW_COMPACTION, keeps_compaction};
-
-    const ALLOW_UPDATE: u32 = 0x1;
-
-    #[test]
-    fn a_full_build_takes_compaction_from_its_own_flags() {
-        assert!(keeps_compaction(false, ALLOW_UPDATE | ALLOW_COMPACTION, false));
-        assert!(!keeps_compaction(false, ALLOW_UPDATE, true));
-    }
-
-    #[test]
-    fn an_update_recorded_without_allow_compaction_keeps_the_full_builds_compaction() {
-        // The host update strips ALLOW_COMPACTION (no post-build size on an update); the skinned
-        // bottom level the title compacts after its updates must still take the compaction copy.
-        let host_update_flags = (ALLOW_UPDATE | ALLOW_COMPACTION | 0x20) & !ALLOW_COMPACTION;
-        assert!(keeps_compaction(true, host_update_flags, true));
-        assert!(!keeps_compaction(true, host_update_flags | ALLOW_COMPACTION, false));
-    }
-}
-
-#[cfg(test)]
 mod live_parts_tests {
     use super::live_parts;
 
@@ -5287,5 +5279,33 @@ mod live_parts_tests {
         let blob = code.expect("compiled DXBC blob");
         // SAFETY: valid COM blob returned by D3DCompile.
         assert!(unsafe { blob.GetBufferSize() } > 0);
+    }
+
+    #[test]
+    fn update_preserves_allow_compaction_and_skips_only_wine_post_build_query() {
+        use super::{ALLOW_COMPACTION, emit_post_build_query, normalize_update_flags};
+
+        let source_flags = ALLOW_COMPACTION | 0x1; // ALLOW_UPDATE
+        let update_req = source_flags | 0x20; // PERFORM_UPDATE
+
+        // Valid in-place update keeps exact source flags (including ALLOW_COMPACTION).
+        let (norm_flags, updating, fell_back) = normalize_update_flags(update_req, true);
+        assert!(updating);
+        assert!(!fell_back);
+        assert_eq!(norm_flags & !0x20, source_flags);
+        assert_ne!(norm_flags & ALLOW_COMPACTION, 0);
+
+        // Missing/non-updatable target falls back to full build while keeping ALLOW_COMPACTION.
+        let (fb_flags, fb_updating, fb_flag) = normalize_update_flags(update_req, false);
+        assert!(!fb_updating);
+        assert!(fb_flag);
+        assert_eq!(fb_flags, source_flags);
+
+        // Post-build query suppression only applies to Wine in-place updates.
+        assert!(!emit_post_build_query(true, true, true));
+        assert!(emit_post_build_query(true, false, true));
+        assert!(emit_post_build_query(true, true, false));
+        assert!(!emit_post_build_query(false, false, true));
+        assert!(!emit_post_build_query(false, true, false));
     }
 }
