@@ -767,6 +767,9 @@ impl<'a> L<'a> {
         if ty.bits() != 32 * regs.len() as u32 {
             return Err("a result of another width than its registers");
         }
+        for (k, v) in values.iter().enumerate() {
+            self.f.map.results.insert(v.0, Piece { value: x, elem: k as u8 });
+        }
         match guard {
             Some(g) if regs.iter().any(|r| matches!(r, Reg::V(_))) => {
                 let n = regs.len() as u8;
@@ -1513,6 +1516,7 @@ impl<'a> L<'a> {
         };
         // old values into variables, the op under the guard
         let mut vars = Vec::new();
+
         for &r in &regs {
             let old = inst.read(r).ok_or("a guarded write without its old value")?;
             let old = self.dword_as(old, Ty::I32)?;
@@ -1525,6 +1529,13 @@ impl<'a> L<'a> {
         let i = self.inst(op, ty, args);
         let d = i.dst;
         self.code.push(i);
+        if let Some(d) = d {
+            for (k, &r) in regs.iter().enumerate() {
+                if let Some(v) = inst.write(r) {
+                    self.f.map.results.insert(v.0, Piece { value: d, elem: k as u8 });
+                }
+            }
+        }
         if let Some(d) = d {
             for (k, &var) in vars.iter().enumerate() {
                 let e = if n == 1 { d } else { self.emit(Op::Extract(k as u8), Ty::I32, vec![d]) };

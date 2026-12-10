@@ -627,6 +627,13 @@ pub struct Correspondence {
     pub values: std::collections::HashMap<u32, Piece>,
     /// Lane masks (`ir::Value` of the low dword) → the I1 value of the lane's bit.
     pub masks: std::collections::HashMap<u32, V>,
+    /// `ir::Value` index → the result of the DIR op that computes it, where that differs
+    /// from what [`Self::values`] says the register holds afterwards: under a guard (the
+    /// register keeps its old value in the other lanes: a select or a variable), or a d16
+    /// load's half merged into its register. Equal to the machine value in the lanes where
+    /// the op runs. Every op result that writes registers is here, so a backend can find
+    /// the machine dwords of a sample, load or interpolation result vector element-wise.
+    pub results: std::collections::HashMap<u32, Piece>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

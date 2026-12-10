@@ -169,6 +169,9 @@ fn guarded_effects_run_under_an_if() {
     assert_eq!(s.matches("if(").count(), 2, "{s}");
     assert_eq!(count(f, |o| matches!(o, Op::Store { .. })), 2);
     assert_eq!(count(f, |o| matches!(o, Op::Load { .. })), 1);
+    // the load's own result is in the correspondence (the register then holds a variable)
+    let load = f.insts().into_iter().find(|i| matches!(i.op, Op::Load { .. })).and_then(|i| i.dst).expect("the load");
+    assert!(f.map.results.values().any(|p| p.value == load && p.elem == 0));
 }
 
 /// A scalar the console's wave computes inside a divergent `if` is the whole wave's after
