@@ -329,12 +329,34 @@ fn lists_submitted_outside_the_frames_are_dropped_and_untaped_ones_named() {
     end(&warm, b, Cmd::new("dispatch"));
     FRAME.store(99, Relaxed);
     submitted(0, &[&warm]);
-    assert!(!warm.tape.has.load(Relaxed), "a warm-up frame's list is dropped at its submission");
+    landed(&warm, 0);
+    assert!(warm.tape.has.load(Relaxed), "kept: the title may submit it again in the frames");
     FRAME.store(101, Relaxed);
     submitted(0, &[&plain]);
+    crate::tape::reset(&warm);
+    assert!(!warm.tape.has.load(Relaxed), "gone at its reset");
     let lines = tape.lines();
-    assert_eq!(lines.len(), 1);
+    assert_eq!(lines.len(), 1, "{lines:?}");
     assert!(lines[0].2.contains(&format!("\"lists\":[],\"untaped\":[{}]", plain.id())), "{}", lines[0].2);
+}
+
+#[test]
+fn a_list_submitted_twice_is_on_the_tape_twice() {
+    let tape = Taping::new();
+    let (list, _log) = mock_host_list();
+    let b = begin(&list, "dispatch", None);
+    end(&list, b, Cmd::new("dispatch").shape(Shape::Grid([1, 1, 1])));
+    close(&list);
+    submitted(2, &[&list]);
+    landed(&list, 1);
+    FRAME.store(101, Relaxed);
+    submitted(2, &[&list]);
+    // Waited for at once: no landing, its reset makes its lines.
+    crate::tape::reset(&list);
+    let cmds: Vec<_> = tape.lines().into_iter().filter(|l| l.2.starts_with("{\"t\":\"cmd\"")).collect();
+    assert_eq!(cmds.len(), 2, "{cmds:?}");
+    assert_eq!((cmds[0].0, cmds[1].0), (100, 101));
+    assert!(cmds[0].1.0 < cmds[1].1.0, "each under its own submission");
 }
 
 #[test]
