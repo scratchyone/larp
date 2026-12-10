@@ -541,32 +541,11 @@ pub fn v_pk_mul_f16<B: Bv>(i: &LaneIn<B>) -> LaneOut<B> {
     halves(i, |s| pk_lane(&m, s, |c| fp::mul(F16, &s[0], &s[1], c)))
 }
 
-/// The guide's v_min/v_max rule: with IEEE=1 a signaling NaN operand is returned
-/// quieted; otherwise a NaN operand yields the other operand; −0 < +0. Inputs
-/// flushed by MODE[6], results not (AnyPS5, gfx1035/gfx1031/gfx1036).
+/// One lane is farith's v_min_f16 / v_max_f16: the guide's rule, except that two
+/// NaN operands give S0 (measured, scalar: AnyPS5 F16MinMaxNan; packed: AnyPS5
+/// PackedMinMaxF16RoundModes, gfx1036). Inputs flushed by MODE[6], results not.
 fn minmax1<B: Bv>(m: &Mode<B>, a: &B, b: &B, max: bool) -> B {
-    let a = fp::flush_in(F16, a, &m.din16);
-    let b = fp::flush_in(F16, b, &m.din16);
-    let c = ctl(&m.r16, &B::t(), &B::t(), m);
-    let (lt, _, _) = fp::compare(F16, &a, &b, &c);
-    let (gt, _, _) = fp::compare(F16, &b, &a, &c);
-    let both_zero = fp::is_zero(F16, &a).band(&fp::is_zero(F16, &b));
-    // −0 vs +0: min takes the negative one, max the positive one
-    let zero_pick = if max {
-        B::ite(&fp::sign(F16, &a), &b, &a)
-    } else {
-        B::ite(&fp::sign(F16, &a), &a, &b)
-    };
-    let pick = if max {
-        B::ite(&gt, &a, &b)
-    } else {
-        B::ite(&lt, &a, &b)
-    };
-    let r = B::ite(&both_zero, &zero_pick, &pick);
-    let r = B::ite(&fp::is_nan(F16, &b), &a, &r);
-    let r = B::ite(&fp::is_nan(F16, &a), &b, &r);
-    let r = B::ite(&m.ieee.band(&fp::is_snan(F16, &b)), &fp::quiet(F16, &b), &r);
-    B::ite(&m.ieee.band(&fp::is_snan(F16, &a)), &fp::quiet(F16, &a), &r)
+    super::farith::minmax(F16, a, b, &ctl(&m.r16, &m.din16, &B::t(), m), max)
 }
 
 pub fn v_pk_min_f16<B: Bv>(i: &LaneIn<B>) -> LaneOut<B> {
