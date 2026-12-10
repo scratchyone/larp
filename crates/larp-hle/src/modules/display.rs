@@ -1,5 +1,5 @@
 //! The display and what the system shell does for a title: HDR mode, screen
-//! timeout deferrals, launching URIs, screenshots.
+//! timeout deferrals, launching URIs, screenshots (`screenshots`).
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::{c_char, c_void};
@@ -36,8 +36,9 @@ pub const CAPTURE_PROVIDER: Guid = Guid::new(
     0x4485,
     [0xb0, 0x08, 0xa7, 0xc2, 0x6d, 0x52, 0xac, 0x27],
 );
-/// As the title (2026) asks for it; it calls 0x28 (take a
-/// screenshot) with the public API's arguments.
+/// `IXAppCaptureImpl4`, as the title (2026) asks for it; it calls 0x28
+/// (`XAppCaptureTakeScreenshot`) with the public API's arguments. Its
+/// methods are `screenshots`'.
 pub const CAPTURE_IID_2026: Guid = Guid::new(
     0x22e6_72d7,
     0xb4e3,
@@ -47,7 +48,7 @@ pub const CAPTURE_IID_2026: Guid = Guid::new(
 
 pub static HDR_OBJECT: Object = Object::new("hdr", &HDR_VTABLE);
 pub static SHELL_OBJECT: Object = Object::new("shell", &SHELL_VTABLE);
-pub static CAPTURE_OBJECT: Object = Object::new("capture", &CAPTURE_VTABLE);
+pub static CAPTURE_OBJECT: Object = Object::new("capture", &super::screenshots::CAPTURE_VTABLE);
 
 pub const INTERFACES: &[Interface] = &[
     (HDR_PROVIDER, HDR_IID, &HDR_OBJECT),
@@ -155,15 +156,6 @@ fn last_error() -> HRESULT {
     (0x8007_0000 | (code & 0xffff)) as i32
 }
 
-// shortcut: screenshots fail as if capture were unavailable. Taking one needs
-// a hook in the GPU side: the last presented frame read back as BGRA8 (size,
-// row pitch, bytes) on request, e.g. `larp_gpu::last_frame() ->
-// Option<Frame>`, copied from the back buffer after `PresentX`.
-extern "system" fn take_screenshot(_: This, _user: *const c_void, _result: *mut c_void) -> HRESULT {
-    tracing::debug!("screenshot: not taken");
-    NOT_SUPPORTED
-}
-
 static HDR_VTABLE: Methods<5> = Methods([
     missing::<0> as *const (),
     add_ref as *const (),
@@ -179,13 +171,4 @@ static SHELL_VTABLE: Methods<6> = Methods([
     launch_uri as *const (),       // 0x18
     acquire_deferral as *const (), // 0x20
     close_deferral as *const (),   // 0x28
-]);
-
-static CAPTURE_VTABLE: Methods<6> = Methods([
-    missing::<0> as *const (),
-    add_ref as *const (),
-    add_ref as *const (),
-    missing::<3> as *const (),    // 0x18 diagnostic screenshot
-    missing::<4> as *const (),    // 0x20 diagnostic clip
-    take_screenshot as *const (), // 0x28
 ]);

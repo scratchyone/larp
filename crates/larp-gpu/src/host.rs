@@ -19195,7 +19195,11 @@ impl Host {
         }
         // Frame generation shows the frame itself, behind the frames it
         // generates before it, unless the frame is read back at once.
-        let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
+        // A screenshot the title asked for (`crate::screenshot`) is read
+        // back at once too: this frame takes it, or gives it back to the
+        // next if it steps aside before reading it.
+        let shot = crate::screenshot::claim();
+        let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame) || shot.is_some();
         let laid: Vec<crate::dlssfg::Over> = over.iter()
             .map(|plane| (plane.0, plane.1, plane.4.placement, plane.4.color_space))
             .collect();
@@ -19303,7 +19307,8 @@ impl Host {
                     return None;
                 }
             }
-            let capture = crate::capture::wanted(frame)
+            let saved = crate::capture::wanted(frame);
+            let capture = (saved || shot.is_some())
                 .then(|| {
                     if drawn {
                         to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -19429,7 +19434,10 @@ impl Host {
                 // Until the list that copies from it has run.
                 retire(panel);
             }
-            if let Some((buffer, footprint)) = capture {
+            if let Some(shot) = shot {
+                shot.taken(capture.as_ref(), color_space.0);
+            }
+            if let Some((buffer, footprint)) = capture.filter(|_| saved) {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
             }
             {
