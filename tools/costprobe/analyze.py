@@ -229,19 +229,18 @@ def main():
             grec["reference_negative_zero_outputs"] = neg0
         out["groups"][g] = grec
 
-    # One-operand rings carry an extra xor per application (gen.py); subtract at_id's ring.
-    base = out["forms"].get("at_id", {}).get("variants", {}).get("o3", {})
+    # One-operand rings carry one mixing xor per application (gen.py). at_id's own
+    # ring folds (x^x cancels), so assume the xor costs one 16-byte instruction.
     for f, rec in out["forms"].items():
         if forms[f]["arity"] != 1 or f == "at_id":
             continue
         for v, r in rec["variants"].items():
-            for k in ("d3d12_bytes_per_app_ring", "vk_bytes_per_app_ring"):
-                if r.get(k) is not None and base.get(k) is not None:
-                    r[k + "_net"] = r[k] - base[k]
-                    r[k.replace("bytes_per_app", "sass_est").replace("vk_sass", "sass_est_vk").replace("d3d12_sass", "sass_est_d3d12") + "_net"] = round((r[k] - base[k]) / 16, 2)
-            if r.get("ns_per_kapp") is not None and base.get("ns_per_kapp") is not None:
-                r["ns_per_kapp_net"] = round(r["ns_per_kapp"] - base["ns_per_kapp"], 6)
-    out["units"]["_net"] = "one-operand forms: ring value minus at_id's (the mixing xor)"
+            for k, e in (("d3d12_bytes_per_app_ring", "sass_est_d3d12_ring_net"),
+                         ("vk_bytes_per_app_ring", "sass_est_vk_ring_net")):
+                if r.get(k) is not None:
+                    r[e] = round((r[k] - 16) / 16, 2)
+    out["units"]["_net"] = ("one-operand forms: ring estimate minus the mixing xor (assumed 1 instruction); "
+                            "associative/idempotent bitwise ops (and/xor/or chains) fold in rings: use the fresh column")
 
     Path(a.json).write_text(json.dumps(out, indent=1))
 
