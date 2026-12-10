@@ -74,7 +74,14 @@ static SKIPS: AtomicU64 = AtomicU64::new(0);
 pub(crate) fn install(dev: Arc<VkDevice>) -> bool {
     let mem = Memory::new(dev.clone());
     let sparse = SparseSet::new(mem.pools.clone());
-    WORLD.set(VkMem { dev, mem, sparse, va: VaMap::new() }).is_ok()
+    WORLD
+        .set(VkMem {
+            dev,
+            mem,
+            sparse,
+            va: VaMap::new(),
+        })
+        .is_ok()
 }
 
 pub(crate) fn get() -> Option<&'static VkMem> {
@@ -125,9 +132,19 @@ mod tests {
 
     #[test]
     fn vocabulary_maps_one_to_one() {
-        let kinds = [Kind::Card, Kind::Upload, Kind::ReadBack, Kind::Shared, Kind::TexTiles];
+        let kinds = [
+            Kind::Card,
+            Kind::Upload,
+            Kind::ReadBack,
+            Kind::Shared,
+            Kind::TexTiles,
+        ];
         for k in kinds {
-            assert_eq!(kind(k) as usize, k as usize, "kind numbers are the same table index");
+            assert_eq!(
+                kind(k) as usize,
+                k as usize,
+                "kind numbers are the same table index"
+            );
         }
         for c in [Class::Positions, Class::Structures, Class::Geometry] {
             assert_eq!(class(c) as usize, c as usize);
