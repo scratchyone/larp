@@ -335,11 +335,7 @@ impl Module {
         // Guard conditions read only by guards of this block (laned now or in a later round) or
         // each other die once those guards are laned: the slow side reads clones of them.
         let laned_set: HashSet<u32> = laned.iter().copied().collect();
-        let mut cond: HashSet<u32> = cond_nodes
-            .iter()
-            .copied()
-            .filter(|i| !in_s.contains(i))
-            .collect();
+        let mut cond: HashSet<u32> = cond_nodes.iter().copied().collect();
         loop {
             let drop: Vec<u32> = cond
                 .iter()
@@ -391,9 +387,11 @@ impl Module {
             .collect();
         let is_bitcast =
             |m: &Module, i: u32| matches!(m.insts[i as usize].op, Op::Cast(Cast::Bitcast, _));
-        let before = (region.len() + dying.len()) as u32;
+        // Conditions in the region die on its fast side too; those before it, on both.
+        let dying_in = dying.iter().filter(|i| in_s.contains(i)).count();
+        let before = (region.len() + dying.len() - dying_in) as u32;
         let before_alu = before - region.iter().filter(|&&i| is_bitcast(self, i)).count() as u32;
-        let work = (region.len() - laned.len()) as u32;
+        let work = (region.len() - laned.len() - dying_in) as u32;
         let work_alu = work - region.iter().filter(|&&i| is_bitcast(self, i)).count() as u32;
         let nf = factors.len() as u32;
         // bitcast, shl, umin per factor (the first no umin), one compare.
@@ -681,7 +679,8 @@ mod tests {
         let mut plain = m.clone();
         for i in 0..plain.insts.len() {
             if let Some((g, _)) = plain.legacy_guard(i as u32) {
-                plain.insts[i].op = super::super::super::Op::Bin(Bin::Or, g.prod, g.prod);
+                let nz = plain.f32(0x8000_0000);
+                plain.insts[i].op = super::super::super::Op::Bin(Bin::Add, g.prod, nz);
             }
         }
         let differs = (0..64u64).any(|seed| {
