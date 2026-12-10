@@ -1293,6 +1293,33 @@ fn hw_fma_mix_nan_sources() {
     }
 }
 
+/// v_interp_p1ll_f16 / v_interp_p2_f16 in 16 IEEE / f32 / f16 denormal / f16
+/// round combinations (tests/data/anyps5_interp16.txt, gfx1035/gfx1036). The
+/// f16 operands are stored widened; narrowing them back is exact.
+#[test]
+fn hw_interp16() {
+    let (p1, p2) = (op("v_interp_p1ll_f16"), op("v_interp_p2_f16"));
+    let to16 = |x: u32| -> u64 {
+        if nan32(x) {
+            ((x >> 16 & 0x8000) | 0x7c00 | (x & 0x7f_ffff) >> 13) as u64
+        } else {
+            let mut lost = false;
+            let h: Half = Single::from_bits(x as u128).convert(&mut lost).value;
+            assert!(!lost, "{x:#x} is not a widened f16");
+            h.to_bits() as u64
+        }
+    };
+    let rows = hex_rows(include_str!("data/anyps5_interp16.txt"));
+    assert_eq!(rows.len(), 512);
+    for r in &rows {
+        let raw = r[0] << 9 | r[1] << 4 | r[2] << 6 | r[3] << 2 | 1 << 8;
+        let got = ours(&p1, &[r[5] as u64, to16(r[6]), to16(r[4])], raw) as u32;
+        assert_eq!(got, r[7], "p1ll P10 {:#x} I {:#x} P0 {:#x} mode {raw:#x}", r[4], r[5], r[6]);
+        let got = ours(&p2, &[r[9] as u64, to16(r[8]), r[10] as u64], raw) as u32;
+        assert_eq!(got, r[11], "p2_f16 P20 {:#x} J {:#x} S2 {:#x} mode {raw:#x}", r[8], r[9], r[10]);
+    }
+}
+
 /// Measured single rows quoted in AnyPS5's notes (gfx1036/gfx1030).
 #[test]
 fn hw_rows() {
