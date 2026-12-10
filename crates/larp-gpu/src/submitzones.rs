@@ -242,14 +242,8 @@ pub(crate) enum Count {
     CopyBytes,
     CopyLists,
     Sends,
+    /// The first of four classes' (copies, KB) pairs ([`count_class`]).
     HeapCopies,
-    HeapKB,
-    ObjectCopies,
-    ObjectKB,
-    TakenCopies,
-    TakenKB,
-    PiecesCopies,
-    PiecesKB,
 }
 const COUNTS: [&str; 12] = [
     "copies",
@@ -312,7 +306,8 @@ pub(crate) fn parts_line(frames: f64) -> Option<String> {
         .collect();
     let counts: Vec<String> = (0..COUNTS.len())
         .map(|i| {
-            let kb = i == Count::CopyBytes as usize || (i >= Count::HeapCopies as usize && (i - Count::HeapCopies as usize) % 2 == 1);
+            let kb = i == Count::CopyBytes as usize
+                || (i >= Count::HeapCopies as usize && (i - Count::HeapCopies as usize) % 2 == 1);
             let v = if kb { counts[i] as f64 / 1024.0 } else { counts[i] as f64 };
             format!("{} {:.1}", COUNTS[i], v / frames)
         })
