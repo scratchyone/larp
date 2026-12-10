@@ -302,7 +302,14 @@ pub fn specs(t: &Tiers) -> Vec<Spec> {
     // `fadd.twice` needs the constant 2.0 per type, which the template can't
     // spell: it is filled in below and the placeholder dropped.
     let mut out: Vec<Spec> = Vec::new();
-    for s in b.out {
+    for mut s in b.out {
+        // a float rule whose result is one of its operands can put an fmul
+        // straight in front of an add that a select or bitcast used to
+        // separate: contraction-sensitive (and it could make two pipelines
+        // that share a position computation contract differently)
+        if s.ty.is_float() && s.rhs.starts_with('?') {
+            s.tier = "contraction";
+        }
         if s.tier == "contraction" && !t.contraction {
             continue;
         }
