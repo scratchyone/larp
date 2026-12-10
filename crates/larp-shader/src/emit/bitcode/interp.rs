@@ -51,6 +51,11 @@ fn hash_all(seed: u64, xs: &[u64]) -> u64 {
     xs.iter().fold(seed, |h, &x| mix(h, x))
 }
 
+/// The byte offset raw accesses are clamped to (`shader.rs`, `Shader::op`):
+/// it and every place above it lie past every host view, so a read there
+/// gives zeros and a store there is dropped.
+const PAST_EVERY_VIEW: u64 = 0x7fff_ffc0;
+
 /// A handle of one of the host's own tables (`t<slot>` in ROOT_CBV_SPACE).
 const HOST_TABLE: u64 = 0xb0a7_0000_0000_0000;
 
@@ -675,6 +680,10 @@ impl Machine<'_> {
                     let mut out = Vec::new();
                     for k in 0..4u64 {
                         let place = (base + 4 * k) & 0xffff_ffff;
+                        if place >= PAST_EVERY_VIEW {
+                            out.push(Val::S(0));
+                            continue;
+                        }
                         let x = self
                             .mem
                             .get(&(handle, place))
@@ -699,7 +708,7 @@ impl Machine<'_> {
                     let base = a[2].wrapping_add(a[3]) & 0xffff_ffff;
                     let mask = a[8];
                     for k in 0..4u64 {
-                        if mask >> k & 1 != 0 {
+                        if mask >> k & 1 != 0 && (base + 4 * k) & 0xffff_ffff < PAST_EVERY_VIEW {
                             self.mem
                                 .insert((handle, (base + 4 * k) & 0xffff_ffff), a[4 + k as usize]);
                         }

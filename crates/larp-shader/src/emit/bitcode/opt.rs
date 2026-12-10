@@ -51,6 +51,12 @@
 //!   and a `shifted(off, shift)` clamped to `k < 2^31` with `shift <= k`
 //!   is `umin(off, k - shift) + shift`, the same value for every `off`
 //!   (see [`Module::unwrap_shifted`]).
+//! - [`WIDEN_LOADS`]: with [`CS_HOT`], a read of a place within 16 bytes
+//!   past a read above it (same view, base and shift, in a block every path
+//!   to it has run, of memory nothing in the program changes) is that read's
+//!   lane, the read's mask grown to cover it. Clamped places whose sum
+//!   passes the clamp read zeros either way (`Shader::op`: past every host
+//!   view), so only the sum must not wrap.
 //! - [`FINITE_MUL`]: eliminates or narrows `v_mul_legacy_f32` zero-guards
 //!   (`select(a == 0 || b == 0, +0.0, a * b)`) whenever sound float interval
 //!   analysis proves `0 * Inf` / `0 * NaN` cannot occur and `-0.0` is either
@@ -194,6 +200,12 @@ pub const MS_PS_REMAT: u32 = 8_388_608;
 /// are that value ([`Module::eliminate_uniform_wave_reads`] in its graphics
 /// form).
 pub const MS_PS_UNIFORM: u32 = 16_777_216;
+/// With [`CS_HOT`]: a dominated `rawBufferLoad` of a place a dominating read
+/// of the same `(handle, base, shift)` stops just short of (at most 16 bytes
+/// from that read's first dword) is answered by widening the dominating
+/// read's mask, where [`CS_HOT`]'s forwarding needs it to cover the place
+/// already ([`Module::forward_overlapping_raw_loads`]).
+pub const WIDEN_LOADS: u32 = 33_554_432;
 /// The passes over the module.
 pub const MODULE: u32 = DEAD
     | FOLD
@@ -215,7 +227,8 @@ pub const MODULE: u32 = DEAD
     | CS_HOT
     | MESH_PSO_OPT
     | MS_PS_REMAT
-    | MS_PS_UNIFORM;
+    | MS_PS_UNIFORM
+    | WIDEN_LOADS;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST | F16_HW_NEAREST | NATIVE_BFE | NATIVE_16BIT;
 
@@ -7980,6 +7993,9 @@ impl Module {
         let mut undo: Vec<Key> = Vec::new();
         // Per forwarded extract user: (extract_inst, dom_inst, use_is_f32, dom_is_f32, dom_lane)
         let mut lane_forwards: Vec<(u32, u32, bool, bool, u32)> = Vec::new();
+        // Dominating reads [`WIDEN_LOADS`] grows: lanes each must read.
+        let widen = passes & WIDEN_LOADS != 0;
+        let mut widened: HashMap<u32, u32> = HashMap::new();
 
         enum Step {
             Enter(usize),
@@ -8025,18 +8041,32 @@ impl Module {
                             && let Some(users) = extract_users.get(&id)
                             && !users.is_empty()
                         {
-                            let find_lane = |target_off: u32, list: &[Entry]| -> Option<(u32, bool, u32)> {
+                            // `(dom_inst, dom_f32, dom_lane, lanes the dominating read
+                            // must grow to, or 0 when it covers the place already)`.
+                            let find_lane = |target_off: u32, list: &[Entry]| -> Option<(u32, bool, u32, u32)> {
                                 let cs_hot = passes & CS_HOT != 0;
+                                let mut grown = None;
                                 for &(dom_inst, dom_f32, dom_off, dom_lanes) in list {
                                     if target_off < dom_off || (target_off - dom_off) % 4 != 0 {
                                         continue;
                                     }
                                     let dom_lane = (target_off - dom_off) / 4;
-                                    if dom_lane >= dom_lanes {
+                                    let covered = dom_lane < dom_lanes;
+                                    if !covered
+                                        && (!widen
+                                            || dom_lane >= 4
+                                            || grown.is_some()
+                                            || bad_use[dom_inst as usize])
+                                    {
                                         continue;
                                     }
+                                    let need = if covered { 0 } else { dom_lane + 1 };
                                     if dom_off == info.offset {
-                                        return Some((dom_inst, dom_f32, dom_lane));
+                                        if covered {
+                                            return Some((dom_inst, dom_f32, dom_lane, 0));
+                                        }
+                                        grown = Some((dom_inst, dom_f32, dom_lane, need));
+                                        continue;
                                     }
                                     let bmax = info.base.map_or(0u64, |bv| {
                                         u64::from(self.max_u32_bound_with(bv, 4, cs_hot))
@@ -8044,8 +8074,18 @@ impl Module {
                                     let smax = info.shift.map_or(0u64, |sv| {
                                         u64::from(self.max_u32_bound_with(sv, 4, cs_hot))
                                     });
+                                    // Clamped, a place whose sum passes `0x7fff_ffc0` is read
+                                    // at `0x7fff_ffc0`, past every host view (`shader.rs`,
+                                    // `Shader::op`): zeros, as the dominating read's lane
+                                    // there is (at most 12 bytes further, below 2^31). So
+                                    // under [`WIDEN_LOADS`] only the sum must not wrap
+                                    // (base, offset and shift), nor the clamp's limit.
                                     let non_wrap = if info.clamped {
                                         bmax + u64::from(target_off) + smax <= 0x7fff_ffc0
+                                            || (widen
+                                                && smax <= 0x7fff_ffc0
+                                                && bmax + u64::from(target_off) + 3 + smax
+                                                    <= u64::from(u32::MAX))
                                     } else if info.shift.is_some() {
                                         bmax + u64::from(target_off) + 3 + smax
                                             <= u64::from(u32::MAX)
@@ -8065,13 +8105,17 @@ impl Module {
                                         }
                                     };
                                     if non_wrap {
-                                        return Some((dom_inst, dom_f32, dom_lane));
+                                        if covered {
+                                            return Some((dom_inst, dom_f32, dom_lane, 0));
+                                        }
+                                        grown = Some((dom_inst, dom_f32, dom_lane, need));
                                     }
                                 }
-                                None
+                                grown
                             };
 
                             let mut resolved = Vec::with_capacity(users.len());
+                            let mut grows: Vec<(u32, u32)> = Vec::new();
                             let mut ok = true;
                             for &(u, lane) in users {
                                 let Some(target_off) = info.offset.checked_add(4 * lane) else {
@@ -8084,17 +8128,22 @@ impl Module {
                                 {
                                     hit = find_lane(target_off, list);
                                 }
-                                if hit.is_none()
+                                if hit.is_none_or(|h| h.3 != 0)
                                     && passes & LOADS != 0
                                     && let Some(list) = blk_map.get(&key)
+                                    && let Some(h) = find_lane(target_off, list)
+                                    && (hit.is_none() || h.3 == 0)
                                 {
-                                    hit = find_lane(target_off, list);
+                                    hit = Some(h);
                                 }
-                                if let Some((dom_inst, dom_f32, dom_lane)) = hit
+                                if let Some((dom_inst, dom_f32, dom_lane, need)) = hit
                                     && (dom_f32 == info.is_f32
                                         || (f32_ty.is_some() && i32_ty.is_some()))
                                 {
                                     resolved.push((u, dom_inst, info.is_f32, dom_f32, dom_lane));
+                                    if need != 0 {
+                                        grows.push((dom_inst, need));
+                                    }
                                 } else {
                                     ok = false;
                                     break;
@@ -8102,6 +8151,18 @@ impl Module {
                             }
                             if ok {
                                 all_lanes_hit = Some(resolved);
+                                for (dom_inst, need) in grows {
+                                    for list in [dom_map.get_mut(&key), blk_map.get_mut(&key)]
+                                        .into_iter()
+                                        .flatten()
+                                    {
+                                        for e in list.iter_mut().filter(|e| e.0 == dom_inst) {
+                                            e.3 = e.3.max(need);
+                                            let lanes = widened.entry(dom_inst).or_insert(0);
+                                            *lanes = (*lanes).max(e.3);
+                                        }
+                                    }
+                                }
                             }
                         }
 
@@ -8128,6 +8189,13 @@ impl Module {
 
         if lane_forwards.is_empty() {
             return false;
+        }
+
+        for (dom_inst, lanes) in widened {
+            let mask = self.i8(((1u32 << lanes) - 1) as u8);
+            if let Op::Call(_, ref mut args) = self.insts[dom_inst as usize].op {
+                args[4] = mask;
+            }
         }
 
         let mut insert_before: HashMap<u32, u32> = HashMap::new();
@@ -15097,6 +15165,152 @@ mod cfg_tests {
             assert!(got.finished && exp.effects == got.effects, "mismatch for seed {seed}");
         }
         m.write();
+    }
+
+    /// One module for the [`WIDEN_LOADS`] tests: the entry block reads
+    /// `[base + 0]` (one dword) and branches on bit 0 of the thread index;
+    /// `then` reads `[base + 4]` and `[base + 8..16)`, `else` reads
+    /// `[base + 16]` (outside a 16-byte window of the entry read). Every
+    /// place is clamped as `Shader::op` clamps it (`umin(x, 0x7fff_ffc0)`).
+    /// `near_top`: the base is `(tid >> 1) | 0x7fff_ff00`, so the sums cross
+    /// the clamp for some threads; otherwise it is the thread index itself
+    /// (no bound at all).
+    fn widen_module(near_top: bool) -> (Module, [usize; 3]) {
+        let mut m = Module::default();
+        let voidt = m.void();
+        let i1t = m.int(1);
+        let i8t = m.int(8);
+        let i32t = m.int(32);
+        let f32t = m.float();
+        let i8p = m.ptr(i8t);
+        let handle_ty = m.named_struct("dx.types.Handle", vec![i8p]);
+        let props_ty = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+        let resret_f = m.named_struct("dx.types.ResRet.f32", vec![f32t, f32t, f32t, f32t, i32t]);
+        let tid_ty = m.ty(TypeDef::Func(i32t, vec![i32t, i32t]));
+        let tid = m.function("dx.op.threadId.i32", tid_ty, Some(Attr::ReadNone), false);
+        let heap_ty = m.ty(TypeDef::Func(handle_ty, vec![i32t, i32t, i1t, i1t]));
+        let heap = m.function("dx.op.createHandleFromHeap", heap_ty, Some(Attr::ReadNone), false);
+        let ann_ty = m.ty(TypeDef::Func(handle_ty, vec![i32t, handle_ty, props_ty]));
+        let ann = m.function("dx.op.annotateHandle", ann_ty, Some(Attr::ReadNone), false);
+        let raw_ty = m.ty(TypeDef::Func(resret_f, vec![i32t, handle_ty, i32t, i32t, i8t, i32t]));
+        let raw_load = m.function("dx.op.rawBufferLoad.f32", raw_ty, Some(Attr::ReadOnly), false);
+        let umin_ty = m.ty(TypeDef::Func(i32t, vec![i32t, i32t, i32t]));
+        let umin = m.function("dx.op.binary.i32", umin_ty, Some(Attr::ReadNone), false);
+        let sink_ty = m.ty(TypeDef::Func(voidt, vec![f32t, f32t, f32t]));
+        let sink = m.function("dx.op.testSink.f32", sink_ty, None, false);
+        let main_ty = m.ty(TypeDef::Func(voidt, vec![]));
+        m.function("main", main_ty, None, true);
+
+        let entry = m.new_block();
+        let then = m.new_block();
+        let other = m.new_block();
+        let exit = m.new_block();
+        let (k0, k1, k4, k8, k11, k16, k40, k93, k139, k216, k218) = (
+            m.i32(0),
+            m.i32(1),
+            m.i32(4),
+            m.i32(8),
+            m.i32(11),
+            m.i32(16),
+            m.i32(40),
+            m.i32(93),
+            m.i32(139),
+            m.i32(216),
+            m.i32(218),
+        );
+        let clamp = m.i32(0x7fff_ffc0);
+        let top = m.i32(0x7fff_ff00);
+        let mask1 = m.i8(1);
+        let mask3 = m.i8(3);
+        let kfalse = m.bool(false);
+        let undef_i32 = m.undef(i32t);
+
+        let t = m.call(entry, tid, vec![k93, k0]);
+        let h_raw = m.call(entry, heap, vec![k218, k0, kfalse, kfalse]);
+        let srv_props = m.aggregate(props_ty, &[k11, k0]);
+        let h = m.call(entry, ann, vec![k216, h_raw, srv_props]);
+        let base = if near_top {
+            let half = m.bin(entry, Bin::LShr, t, k1);
+            m.bin(entry, Bin::Or, half, top)
+        } else {
+            t
+        };
+        let read = |m: &mut Module, b: usize, off: V, mask: V| {
+            let sum = m.bin(b, Bin::Add, base, off);
+            let at = m.call(b, umin, vec![k40, sum, clamp]);
+            m.call(b, raw_load, vec![k139, h, at, undef_i32, mask, k4])
+        };
+        let l0 = read(&mut m, entry, k0, mask1);
+        let e0 = m.extract(entry, l0, 0);
+        let bit = m.bin(entry, Bin::And, t, k1);
+        let c = m.cmp(entry, pred::EQ, bit, k0);
+        m.terminate(entry, Term::CondBr(c, then, other));
+
+        let l4 = read(&mut m, then, k4, mask1);
+        let e4 = m.extract(then, l4, 0);
+        let l8 = read(&mut m, then, k8, mask3);
+        let e12 = m.extract(then, l8, 1);
+        m.call(then, sink, vec![e0, e4, e12]);
+        m.terminate(then, Term::Br(exit));
+
+        let l16 = read(&mut m, other, k16, mask1);
+        let e16 = m.extract(other, l16, 0);
+        m.call(other, sink, vec![e0, e16, e16]);
+        m.terminate(other, Term::Br(exit));
+        m.terminate(exit, Term::Ret);
+        (m, [entry, then, other])
+    }
+
+    fn raw_masks(m: &Module, b: usize) -> Vec<u64> {
+        m.blocks[b]
+            .body
+            .iter()
+            .filter_map(|&id| match &m.insts[id as usize].op {
+                Op::Call(f, args) if m.funcs[*f as usize].name == "dx.op.rawBufferLoad.f32" => {
+                    m.int_k(args[4]).map(|(_, k)| k)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn widen_loads_grows_a_dominating_read_across_blocks_bit_exact() {
+        let passes = DEAD | FOLD | REUSE | LOADS | FIXED | CS_HOT;
+        for widen in [false, true] {
+            let (mut m, [entry, then, other]) = widen_module(true);
+            let before: Vec<_> = (0..64).map(|s| super::super::interp::run(&m, s, 10_000)).collect();
+            m.optimise(passes | if widen { WIDEN_LOADS } else { 0 });
+            if widen {
+                assert_eq!(raw_masks(&m, entry), vec![15], "the entry read grows to cover +4 and +12");
+                assert!(raw_masks(&m, then).is_empty(), "then's reads are the entry read's lanes");
+            } else {
+                assert_eq!(raw_masks(&m, entry), vec![1]);
+                assert_eq!(raw_masks(&m, then).len(), 2);
+            }
+            assert_eq!(raw_masks(&m, other), vec![1], "+16 lies outside the entry read's 16 bytes");
+            for (seed, exp) in before.iter().enumerate() {
+                let got = super::super::interp::run(&m, seed as u64, 10_000);
+                assert!(
+                    got.finished && exp.effects == got.effects,
+                    "widen={widen}: mismatch for seed {seed}"
+                );
+            }
+            m.write();
+        }
+    }
+
+    #[test]
+    fn widen_loads_keeps_reads_whose_sum_may_wrap() {
+        let (mut m, [entry, then, _]) = widen_module(false);
+        let before: Vec<_> = (0..64).map(|s| super::super::interp::run(&m, s, 10_000)).collect();
+        m.optimise(DEAD | FOLD | REUSE | LOADS | FIXED | CS_HOT | WIDEN_LOADS);
+        assert_eq!(raw_masks(&m, entry), vec![1], "an unbounded base may wrap past 2^32 between +0 and +12");
+        assert_eq!(raw_masks(&m, then).len(), 2);
+        for (seed, exp) in before.iter().enumerate() {
+            let got = super::super::interp::run(&m, seed as u64, 10_000);
+            assert!(got.finished && exp.effects == got.effects, "mismatch for seed {seed}");
+        }
     }
 
     #[test]
