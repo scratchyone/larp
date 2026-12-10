@@ -1,0 +1,459 @@
+//! Idiom rules (T2): console-workaround forms → native forms, each applied only where the
+//! facts ([`crate::facts`]) discharge its side condition.
+//!
+//! Every rule is `{id, pattern, side condition, replacement}`. The side condition has two
+//! layers, both machine-checked:
+//! 1. a *value-level* predicate `side(args)` under which `pattern ≡ replacement` bit for bit;
+//!    that implication is the rule's Layer-A obligation, written as SMT-LIB in
+//!    `crates/larp-decomp/rules/<name>.smt2` (QF_FP; both denorm modes) for T4's harness;
+//! 2. a *fact-level* test here (`fact_side`) that implies `side` for every value the facts
+//!    allow (the facts' concretisation). The fact-level tests are written directly over the
+//!    class predicates of [`FFact`]/[`IFact`], whose meaning is fixed in `facts.rs`.
+//!
+//! `saves` is the reference lowering's instruction count minus the native form's, read off
+//! lower.rs for the op (an estimate of DXIL removed: bitcode::opt may already have removed
+//! some of the reference's scaffolding; T6's attribution measures what survives).
+
+use crate::dag::{ExprDag, NodeId, NodeOp};
+use crate::facts::{FFact, FactTable};
+use crate::ir::{Cc, Op, Scalar};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RuleId(pub u16);
+
+#[derive(Debug, Clone, Copy)]
+pub struct Rule {
+    pub id: RuleId,
+    pub name: &'static str,
+    pub pattern: &'static str,
+    pub side: &'static str,
+    pub replacement: &'static str,
+    /// Reference DXIL instructions removed per application (lower.rs's lowering).
+    pub saves: u32,
+}
+
+macro_rules! rules {
+    ($($c:ident = $id:literal, $name:literal, $pat:literal, $side:literal, $rep:literal, $saves:literal;)*) => {
+        $(pub const $c: RuleId = RuleId($id);)*
+        pub const RULES: &[Rule] = &[$(Rule { id: RuleId($id), name: $name, pattern: $pat, side: $side, replacement: $rep, saves: $saves }),*];
+    };
+}
+
+rules! {
+    LM_NATIVE = 1, "legacy_mul_native",
+        "(MulLegacy a b) = select(a==0 || b==0, +0, a*b)",
+        "ok(a,b) && ok(b,a); ok(s,o) := zero(s) -> (finite(o) && sign(s) == sign(o))",
+        "(FMul a b)", 4;
+    LM_DROP_A = 2, "legacy_mul_drop_test_a",
+        "(MulLegacy a b)",
+        "ok(a,b)",
+        "select(b==0, +0, a*b)", 2;
+    LM_DROP_B = 3, "legacy_mul_drop_test_b",
+        "(MulLegacy a b)",
+        "ok(b,a)",
+        "select(a==0, +0, a*b)", 2;
+    LM_SIGN_SINK = 4, "legacy_mul_sign_sink",
+        "(MulLegacy a b) read only by zero-sign-insensitive users",
+        "(zero(a) -> finite(b)) && (zero(b) -> finite(a)) && every user u: u(+0) == u(-0)",
+        "(FMul a b)", 4;
+    LMAD_NATIVE = 5, "mad_legacy_native",
+        "(MadLegacy a b c) = select(a==0 || b==0, +0, a*b) + c",
+        "(zero(a) -> finite(b)) && (zero(b) -> finite(a)) && c != -0",
+        "(FAdd (FMul a b) c)", 4;
+    MM_NOFIX = 6, "maxmin_no_zero_fixup",
+        "(FMax a b) / (FMin a b) with lower.rs's both-zero sign fixup",
+        "!(exact0(a) && exact0(b)) || zeros of a,b share one sign",
+        "dx.op FMax/FMin", 8;
+    MM_SIGN_SINK = 7, "maxmin_sign_sink",
+        "(FMax a b) / (FMin a b) read only by zero-sign-insensitive users",
+        "every user u: u(+0) == u(-0)",
+        "dx.op FMax/FMin", 8;
+    MUL24_NATIVE = 8, "mul_u24_native",
+        "(IMul24 a b) = (a & 0xFFFFFF) * (b & 0xFFFFFF)",
+        "a < 2^24 && b < 2^24",
+        "(IMul a b)", 2;
+    AND_NOP = 9, "and_known_mask",
+        "(And x k)",
+        "known_zero(x) | k == ~0",
+        "x", 1;
+    BFE_SHIFT = 10, "bfe_to_shift",
+        "(Bfe x off w), off,w const",
+        "x >> off < 2^w",
+        "(LShr x off)", 1;
+    RFL_UNIFORM = 11, "readfirstlane_uniform",
+        "(ReadFirstLane x)",
+        "uniform(x)",
+        "x", 1;
+    FCMP_FOLD = 12, "fcmp_fold",
+        "(FCmp cc a b)",
+        "facts decide the comparison",
+        "true / false", 1;
+}
+
+pub fn rule(id: RuleId) -> &'static Rule {
+    RULES.iter().find(|r| r.id == id).expect("rule id")
+}
+
+/// `ok(s, o)`: whenever `s` acts as zero (±0, or a denormal a flushing mode treats as 0),
+/// `s * o` is +0 (so the legacy test on `s` is redundant).
+pub fn ok(s: &FFact, o: &FFact) -> bool {
+    !s.zeroish() || (o.finite() && !(s.zeroish_neg() && o.sign_pos()) && !(s.zeroish_pos() && o.sign_neg()))
+}
+
+/// The zero case of a legacy product cannot make NaN: `zero(s) -> finite(o)` both ways.
+fn no_zero_nan(a: &FFact, b: &FFact) -> bool {
+    (!a.zeroish() || b.finite()) && (!b.zeroish() || a.finite())
+}
+
+fn exact0(f: &FFact) -> bool {
+    f.nzero || f.pzero
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rewrite {
+    pub node: NodeId,
+    pub rule: RuleId,
+}
+
+/// Whether `user` reads `v` (one of its args) only in a way where +0 and −0 in `v` give
+/// the same bits out.
+fn sign_insensitive_use(dag: &ExprDag, facts: &FactTable, user: NodeId, v: NodeId) -> bool {
+    let u = dag.node(user);
+    let other = |k: usize| facts.get(u.args[k]).f();
+    let NodeOp::Ir(op) = &u.op else { return false };
+    let pos: Vec<usize> = u.args.iter().enumerate().filter(|(_, a)| **a == v).map(|(i, _)| i).collect();
+    match op {
+        Op::FCmp(cc) => !matches!(cc, Cc::Class),
+        Op::MulLegacy => true,
+        // as a factor the legacy test treats ±0 alike; as the addend, no
+        Op::MadLegacy { .. } => pos.iter().all(|&p| p < 2),
+        Op::FAdd if pos.len() == 1 => !other(1 - pos[0]).nzero,
+        Op::FSub if pos == [0] => !other(1).pzero,
+        Op::FSub if pos == [1] => !other(0).nzero,
+        Op::FToI { .. } | Op::Exp2 | Op::Cos => true,
+        _ => false,
+    }
+}
+
+/// Finds every rewrite the facts allow, one per node (the best-saving one).
+pub fn find(dag: &ExprDag, facts: &FactTable) -> Vec<Rewrite> {
+    let users = dag.users();
+    let roots = dag.is_root();
+    let insensitive = |n: NodeId| -> bool {
+        !roots[n.ix()] && !users[n.ix()].is_empty() && users[n.ix()].iter().all(|&u| sign_insensitive_use(dag, facts, u, n))
+    };
+    let mut out = Vec::new();
+    for (i, node) in dag.nodes.iter().enumerate() {
+        let id = NodeId(i as u32);
+        let NodeOp::Ir(op) = &node.op else { continue };
+        let f = |k: usize| facts.get(node.args[k]).f();
+        let r = match (op, node.ty) {
+            (Op::MulLegacy, Scalar::F32) => {
+                let (a, b) = (f(0), f(1));
+                let (oa, ob) = (ok(&a, &b), ok(&b, &a));
+                if oa && ob {
+                    Some(LM_NATIVE)
+                } else if no_zero_nan(&a, &b) && insensitive(id) {
+                    Some(LM_SIGN_SINK)
+                } else if oa {
+                    Some(LM_DROP_A)
+                } else if ob {
+                    Some(LM_DROP_B)
+                } else {
+                    None
+                }
+            }
+            (Op::MadLegacy { .. }, Scalar::F32) => {
+                let (a, b, c) = (f(0), f(1), f(2));
+                let (oa, ob) = (ok(&a, &b), ok(&b, &a));
+                if (oa && ob) || (no_zero_nan(&a, &b) && !c.nzero) {
+                    Some(LMAD_NATIVE)
+                } else if oa {
+                    Some(LM_DROP_A)
+                } else if ob {
+                    Some(LM_DROP_B)
+                } else {
+                    None
+                }
+            }
+            (Op::FMax { .. } | Op::FMin { .. }, Scalar::F32) => {
+                let (a, b) = (f(0), f(1));
+                let fix_dead = !(exact0(&a) && exact0(&b)) || (!a.nzero && !b.nzero) || (!a.pzero && !b.pzero);
+                if fix_dead {
+                    Some(MM_NOFIX)
+                } else if insensitive(id) {
+                    Some(MM_SIGN_SINK)
+                } else {
+                    None
+                }
+            }
+            (Op::IMul24 { hi: false, signed: false } | Op::IMad24 { signed: false }, Scalar::I32) => {
+                let (a, b) = (facts.get(node.args[0]).i(), facts.get(node.args[1]).i());
+                (a.hi < 1 << 24 && b.hi < 1 << 24).then_some(MUL24_NATIVE)
+            }
+            (Op::And, Scalar::I32) => {
+                let (x, y) = (facts.get(node.args[0]).i(), facts.get(node.args[1]).i());
+                let red = |x: &crate::facts::IFact, k: Option<u32>| k.is_some_and(|k| x.zeros | k == !0);
+                (red(&x, y.known()) || red(&y, x.known())).then_some(AND_NOP)
+            }
+            (Op::Bfe { signed: false }, Scalar::I32) => {
+                let (x, off, w) = (facts.get(node.args[0]).i(), facts.get(node.args[1]).i().known(), facts.get(node.args[2]).i().known());
+                match (off, w) {
+                    (Some(off), Some(w)) if w & 31 != 0 && (u64::from(x.hi) >> (off & 31)) < (1u64 << (w & 31)) => Some(BFE_SHIFT),
+                    _ => None,
+                }
+            }
+            (Op::ReadFirstLane, _) => dag.node(node.args[0]).uniform.then_some(RFL_UNIFORM),
+            (Op::FCmp(_), Scalar::I1) => {
+                let b = facts.get(id).b();
+                (b.can_true != b.can_false).then_some(FCMP_FOLD)
+            }
+            _ => None,
+        };
+        if let Some(rule) = r {
+            out.push(Rewrite { node: id, rule });
+        }
+    }
+    out
+}
+
+/// Applies rewrites: returns the new graph (same node ids for every kept node; new nodes
+/// appended) and the rule ids used, the log T4's certificate checker replays.
+pub fn apply(dag: &ExprDag, rewrites: &[Rewrite]) -> (ExprDag, Vec<RuleId>) {
+    let mut d = dag.clone();
+    let mut used = Vec::new();
+    for rw in rewrites {
+        let n = rw.node;
+        let node = d.node(n).clone();
+        let zero = |d: &mut ExprDag| d.konst(Scalar::F32, 0);
+        match rw.rule {
+            LM_NATIVE | LM_SIGN_SINK => {
+                d.nodes[n.ix()].op = NodeOp::Ir(Op::FMul);
+            }
+            LMAD_NATIVE => {
+                let m = d.push(NodeOp::Ir(Op::FMul), Scalar::F32, node.args[..2].to_vec(), node.uniform);
+                d.nodes[n.ix()] = crate::dag::Node { op: NodeOp::Ir(Op::FAdd), ty: Scalar::F32, args: vec![m, node.args[2]], uniform: node.uniform };
+            }
+            LM_DROP_A | LM_DROP_B => {
+                let t = if rw.rule == LM_DROP_A { node.args[1] } else { node.args[0] };
+                let m = d.push(NodeOp::Ir(Op::FMul), Scalar::F32, node.args[..2].to_vec(), node.uniform);
+                let z = zero(&mut d);
+                let c = d.push(NodeOp::Ir(Op::FCmp(Cc::Eq)), Scalar::I1, vec![t, z], node.uniform);
+                let mut prod = m;
+                if let Op::MadLegacy { .. } = op_of(&node) {
+                    let sel = d.push(NodeOp::Ir(Op::Select), Scalar::F32, vec![c, z, m], node.uniform);
+                    prod = d.push(NodeOp::Ir(Op::FAdd), Scalar::F32, vec![sel, node.args[2]], node.uniform);
+                    d.nodes[n.ix()] = d.nodes[prod.ix()].clone();
+                } else {
+                    d.nodes[n.ix()] = crate::dag::Node { op: NodeOp::Ir(Op::Select), ty: Scalar::F32, args: vec![c, z, prod], uniform: node.uniform };
+                }
+            }
+            MM_NOFIX | MM_SIGN_SINK => {
+                // the op stays FMax/FMin; the emitter maps it to the bare dx.op (no fixup)
+                d.nodes[n.ix()].op = NodeOp::Ir(match op_of(&node) {
+                    Op::FMax { .. } => Op::FMax { ieee: true },
+                    _ => Op::FMin { ieee: true },
+                });
+            }
+            MUL24_NATIVE => {
+                d.nodes[n.ix()].op = NodeOp::Ir(match op_of(&node) {
+                    Op::IMad24 { .. } => Op::IMad24 { signed: false },
+                    _ => Op::IMul { hi: false, signed: false },
+                });
+            }
+            AND_NOP | RFL_UNIFORM => {
+                let keep = node.args[0];
+                d.nodes[n.ix()] = crate::dag::Node { op: NodeOp::Phi, ty: node.ty, args: vec![keep], uniform: node.uniform };
+            }
+            BFE_SHIFT => {
+                d.nodes[n.ix()] = crate::dag::Node { op: NodeOp::Ir(Op::LShr), ty: node.ty, args: vec![node.args[0], node.args[1]], uniform: node.uniform };
+            }
+            FCMP_FOLD => {}
+            _ => continue,
+        }
+        used.push(rw.rule);
+    }
+    (d, used)
+}
+
+fn op_of(n: &crate::dag::Node) -> Op {
+    match &n.op {
+        NodeOp::Ir(op) => op.clone(),
+        _ => Op::Undef,
+    }
+}
+
+/// Which parts of lower.rs's f32 → f16 narrowing (`f16_bits_nearest`, 27 DXIL; `f16_bits`
+/// toward zero with the host's RTZ convert, 1 DXIL + a 6-DXIL NaN fixup) the facts of the
+/// narrowed value make dead. Each `false` is a sub-sequence the emitter may drop; the
+/// Layer-A obligations are `rules/f16_rne_*.smt2` (exhaustive over the 2^32 inputs too).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct F16Needs {
+    /// NaN path (is_nan compare, payload shift/mask/or, select): 5 DXIL.
+    pub nan: bool,
+    /// Sign extraction and re-insertion (lshr, and, or): 3 DXIL.
+    pub sign: bool,
+    /// f16-denormal path (×2^24, fptoui, compare, select) and the exponent floor (umax): 5 DXIL.
+    pub denorm: bool,
+    /// Clamp at infinity (umin): 1 DXIL.
+    pub overflow: bool,
+}
+
+pub const F16_RNE_TOTAL: u32 = 27;
+
+impl F16Needs {
+    pub fn of(x: &FFact) -> F16Needs {
+        // normal f16 results only: |x| at least the smallest normal half (2^-14) and no zero
+        let normal_only = x.numeric() && !x.zeroish() && (x.lo >= 6.103515625e-5 || x.hi <= -6.103515625e-5);
+        F16Needs {
+            nan: x.nan,
+            sign: x.sign_neg() || x.nan,
+            denorm: !normal_only,
+            overflow: !(x.numeric() && x.lo > -65520.0 && x.hi < 65520.0),
+        }
+    }
+
+    /// DXIL removed from the 27-instruction nearest-even sequence.
+    pub fn rne_saves(&self) -> u32 {
+        5 * u32::from(!self.nan) + 3 * u32::from(!self.sign) + 5 * u32::from(!self.denorm) + u32::from(!self.overflow)
+    }
+}
+
+/// lower.rs `f16_bits_nearest` on concrete bits, with the parts [`F16Needs`] marks dead
+/// dropped (`keep`), and f32 denormals flushed in the adds when `ftz`.
+pub fn f16_rne_bits(x: u32, keep: F16Needs, ftz: bool) -> u32 {
+    let fl = |v: f32| if ftz && v != 0.0 && v.abs() < f32::MIN_POSITIVE { f32::from_bits(v.to_bits() & 0x8000_0000) } else { v };
+    let sign = if keep.sign { (x >> 16) & 0x8000 } else { 0 };
+    let a = x & 0x7FFF_FFFF;
+    let e = a & 0x7F80_0000;
+    let least = 0x3880_0000u32;
+    let e = if keep.denorm { e.max(least) } else { e };
+    let e = e.wrapping_add(13 << 23);
+    let magic = fl(f32::from_bits(e));
+    let af = fl(f32::from_bits(a));
+    let up = fl(af + magic);
+    let r = fl(up - magic);
+    let rb = r.to_bits();
+    let normal = rb.wrapping_sub(0x3800_0000) >> 13;
+    let mut out = normal;
+    if keep.denorm {
+        let units = fl(r * 16_777_216.0);
+        let den = if units.is_nan() { 0 } else { units as u32 };
+        if rb < least {
+            out = den;
+        }
+    }
+    if keep.overflow {
+        out = out.min(0x7C00);
+    }
+    if keep.nan && a > 0x7F80_0000 {
+        out = ((a >> 13) & 0x3FF) | 0x7E00;
+    }
+    out | sign
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::facts::FFact;
+
+    const ALL: F16Needs = F16Needs { nan: true, sign: true, denorm: true, overflow: true };
+
+    /// The most each input allows dropped (the per-value predicates the facts imply).
+    fn max_drop(x: u32) -> F16Needs {
+        let f = f32::from_bits(x);
+        F16Needs {
+            nan: f.is_nan(),
+            sign: x & 0x8000_0000 != 0,
+            denorm: !(f.is_nan() || f.abs() >= 6.103515625e-5),
+            overflow: !(f.is_nan() || f.abs() < 65520.0),
+        }
+    }
+
+    fn check_range(step: usize) {
+        for ftz in [false, true] {
+            for x in (0..=u32::MAX).step_by(step) {
+                let full = f16_rne_bits(x, ALL, ftz);
+                let m = max_drop(x);
+                assert_eq!(f16_rne_bits(x, m, ftz), full, "x={x:#x} drop all {m:?} ftz={ftz}");
+                for k in 0..4 {
+                    let mut one = ALL;
+                    match k {
+                        0 => one.nan = m.nan,
+                        1 => one.sign = m.sign,
+                        2 => one.denorm = m.denorm,
+                        _ => one.overflow = m.overflow,
+                    }
+                    assert_eq!(f16_rne_bits(x, one, ftz), full, "x={x:#x} drop {k} ftz={ftz}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn f16_rne_drops_are_exact_sampled() {
+        check_range(65_521);
+        for &x in &[0u32, 0x8000_0000, 0x3880_0000, 0x387F_FFFF, 0x477F_EFFF, 0x477F_F000, 0x7F80_0000, 0xFF80_0000, 0x7FC0_0001, 0xFFC0_1234, 1, 0x8000_0001] {
+            let full = f16_rne_bits(x, ALL, false);
+            assert_eq!(f16_rne_bits(x, max_drop(x), false), full, "{x:#x}");
+        }
+    }
+
+    /// All 2^32 inputs, both denorm modes (`cargo test --release -- --ignored`).
+    #[test]
+    #[ignore]
+    fn f16_rne_drops_are_exact_exhaustive() {
+        check_range(1);
+    }
+
+    #[test]
+    fn f16_needs_from_facts_imply_value_predicates() {
+        // facts → needs must never drop a part some allowed value needs
+        let samples = [0u32, 0x8000_0000, 0x3F80_0000, 0x3880_0000, 0x477F_F000, 0x7F80_0000, 0x7FC0_0000, 0xBF80_0000, 1, 0x4780_0000];
+        for &lo in &samples {
+            for &hi in &samples {
+                let (l, h) = (f32::from_bits(lo), f32::from_bits(hi));
+                if l.is_nan() || h.is_nan() || l > h {
+                    continue;
+                }
+                let fact = FFact::konst(lo).join(&FFact::konst(hi));
+                let needs = F16Needs::of(&fact);
+                for &x in &samples {
+                    let v = f32::from_bits(x);
+                    let inside = !v.is_nan() && v >= l && v <= h && (v != 0.0 || (if v.is_sign_negative() { fact.nzero } else { fact.pzero }));
+                    if inside {
+                        let m = max_drop(x);
+                        assert!(needs.nan || !m.nan);
+                        assert!(needs.sign || !m.sign, "{lo:#x}..{hi:#x} x={x:#x}");
+                        assert!(needs.denorm || !m.denorm);
+                        assert!(needs.overflow || !m.overflow);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_mul_rules_on_edges() {
+        // ok() against concrete legacy semantics over edge values, both denorm modes
+        let vals: Vec<f32> = vec![0.0, -0.0, 1.0, -1.0, 2.5, f32::INFINITY, f32::NEG_INFINITY, f32::NAN, f32::from_bits(1), -f32::from_bits(1), 1e30, -1e-30, f32::MIN_POSITIVE];
+        for ftz in [false, true] {
+            let fl = |v: f32| if ftz && v != 0.0 && v.abs() < f32::MIN_POSITIVE { f32::from_bits(v.to_bits() & 0x8000_0000) } else { v };
+            for &a in &vals {
+                for &b in &vals {
+                    let (fa, fb) = (FFact::konst(a.to_bits()), FFact::konst(b.to_bits()));
+                    let (x, y) = (fl(a), fl(b));
+                    let legacy = if x == 0.0 || y == 0.0 { 0.0f32 } else { fl(x * y) };
+                    let native = fl(x * y);
+                    if ok(&fa, &fb) && ok(&fb, &fa) {
+                        assert_eq!(legacy.to_bits(), native.to_bits(), "native {a:?} {b:?} ftz={ftz}");
+                    }
+                    if ok(&fa, &fb) {
+                        let drop_a = if y == 0.0 { 0.0f32 } else { native };
+                        assert_eq!(legacy.to_bits(), drop_a.to_bits(), "drop a {a:?} {b:?}");
+                    }
+                }
+            }
+        }
+    }
+}

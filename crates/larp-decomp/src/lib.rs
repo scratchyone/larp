@@ -5,7 +5,11 @@
 //! Modules by owner: `ir`, `dump`, `lift` (T1). Others add theirs (`facts`, `idiom`,
 //! `opt`, `emit_dxil`, `check`, `wave`).
 
+pub mod dag;
 pub mod dump;
+pub mod facts;
+pub mod idiom;
+pub mod isa_dag;
 pub mod ir;
 pub mod lift;
 
