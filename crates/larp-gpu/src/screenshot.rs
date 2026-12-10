@@ -3,7 +3,10 @@
 //! as it goes to the screen, at full size, as an 8-bit sRGB PNG. An HDR10
 //! or scRGB frame is tone-mapped to SDR: the title's SDR interface white
 //! ([`crate::hdr::paper_white`]) is SDR white, and highlights above it
-//! roll off smoothly instead of clipping.
+//! roll off smoothly instead of clipping. An HDR frame is also kept as it
+//! was shown, in two files: a 16-bit PQ Rec.2020 PNG that says so
+//! (`cICP`, `mDCv`, `cLLi`; [`encode_png_pq`]) and a JPEG XR file of scRGB
+//! half floats ([`encode_jxr`], Windows' HDR screenshot format).
 //!
 //! [`request`] asks for a shot and gives its ticket; the present
 //! ([`claim`]) reads the frame back on a list of its own that it waits
@@ -24,6 +27,14 @@ pub struct Shot {
     /// Whether the frame was HDR (tone-mapped for the PNG).
     pub hdr: bool,
     pub png: Vec<u8>,
+    /// An HDR frame as it was shown: a 16-bit PNG in Rec.2020 primaries
+    /// with the PQ curve, said so by its `cICP` chunk, with its light
+    /// levels (`cLLi`) and mastering display (`mDCv`).
+    pub hdr_png: Option<Vec<u8>>,
+    /// An HDR frame as a JPEG XR file (scRGB half floats, as the Xbox Game
+    /// Bar and Windows save HDR shots); `None` for SDR, or where Windows
+    /// had no JPEG XR encoder.
+    pub jxr: Option<Vec<u8>>,
 }
 
 /// A shot asked for, taken or failed.
@@ -131,9 +142,42 @@ impl Drop for Claim {
     }
 }
 
+/// The note a saved shot shows at the top: its number and when it came.
+static TOAST: Mutex<Option<(u64, Instant)>> = Mutex::new(None);
+/// [`TOAST`] holds a note, for the present to look at without the lock.
+static TOASTING: AtomicBool = AtomicBool::new(false);
+/// How long the note of a saved shot shows.
+const TOAST_FOR: Duration = Duration::from_secs(3);
+
+/// Shows `text` at the top of the picture for a few seconds (larp's own
+/// overlay, which no shot holds): the note that a shot is saved.
+pub fn toast(text: &str) {
+    let mut toast = TOAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((number, _)) = toast.take() {
+        crate::overlay::hide_top_if(number);
+    }
+    *toast = crate::overlay::toast_at_top(text).map(|number| (number, Instant::now()));
+    TOASTING.store(toast.is_some(), Ordering::Release);
+}
+
+fn toast_turn() {
+    if !TOASTING.load(Ordering::Acquire) {
+        return;
+    }
+    let mut toast = TOAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((number, at)) = *toast
+        && at.elapsed() >= TOAST_FOR
+    {
+        crate::overlay::hide_top_if(number);
+        *toast = None;
+        TOASTING.store(false, Ordering::Release);
+    }
+}
+
 /// At a present: the shot asked for, if any, now this frame's.
 pub(crate) fn claim() -> Option<Claim> {
     PRESENTER.store(current_thread(), Ordering::Relaxed);
+    toast_turn();
     if !ASKED.load(Ordering::Acquire) {
         return None;
     }
@@ -179,14 +223,29 @@ impl Claim {
         let paper_white = if color_space == SPACE_SDR { 0.0 } else { crate::hdr::paper_white() };
         let encode = move || {
             let started = Instant::now();
-            let result = to_srgb8(format, color_space, width, height, pitch, &rows, paper_white)
-                .map(|rgb| Shot {
-                    width,
-                    height,
-                    hdr: color_space != SPACE_SDR,
-                    png: encode_png(width, height, &rgb),
-                })
-                .ok_or_else(|| format!("swap chain format {format} in colour space {color_space} is not one a screenshot is made of"));
+            let hdr = color_space != SPACE_SDR;
+            let result = std::thread::scope(|scope| {
+                let pq = hdr.then(|| {
+                    scope.spawn(|| {
+                        to_pq16(format, color_space, width, height, pitch, &rows)
+                            .map(|(rgb, levels)| encode_png_pq(width, height, &rgb, levels))
+                    })
+                });
+                let jxr = hdr.then(|| {
+                    scope.spawn(|| {
+                        let half = to_scrgb_half(format, color_space, width, height, pitch, &rows)?;
+                        encode_jxr(width, height, &half)
+                            .inspect_err(|error| tracing::warn!(ticket, %error, "screenshot: no JPEG XR file"))
+                            .ok()
+                    })
+                });
+                let sdr = to_srgb8(format, color_space, width, height, pitch, &rows, paper_white)
+                    .map(|rgb| encode_png(width, height, &rgb));
+                let hdr_png = pq.and_then(|h| h.join().ok().flatten());
+                let jxr = jxr.and_then(|h| h.join().ok().flatten());
+                sdr.map(|png| Shot { width, height, hdr, png, hdr_png, jxr })
+            })
+            .ok_or_else(|| format!("swap chain format {format} in colour space {color_space} is not one a screenshot is made of"));
             match &result {
                 Ok(shot) => tracing::info!(
                     ticket,
@@ -194,6 +253,8 @@ impl Claim {
                     height,
                     hdr = shot.hdr,
                     bytes = shot.png.len(),
+                    hdr_png_bytes = shot.hdr_png.as_ref().map_or(0, Vec::len),
+                    jxr_bytes = shot.jxr.as_ref().map_or(0, Vec::len),
                     ms = started.elapsed().as_millis() as u64,
                     "screenshot: frame taken"
                 ),
@@ -320,6 +381,53 @@ pub fn bt2020_to_bt709([r, g, b]: [f32; 3]) -> [f32; 3] {
     ]
 }
 
+/// Linear BT.709 RGB to linear BT.2020 RGB (ITU-R BT.2087).
+pub fn bt709_to_bt2020([r, g, b]: [f32; 3]) -> [f32; 3] {
+    [
+        0.627_403_9 * r + 0.329_283_04 * g + 0.043_313_06 * b,
+        0.069_097_29 * r + 0.919_540_4 * g + 0.011_362_32 * b,
+        0.016_391_44 * r + 0.088_013_31 * g + 0.895_595_3 * b,
+    ]
+}
+
+/// Nits to a SMPTE ST 2084 code (0..=1).
+pub fn nits_to_pq(nits: f32) -> f32 {
+    let y = (nits / 10000.0).clamp(0.0, 1.0).powf(0.159_301_76);
+    ((0.835_937_5 + 18.851_563 * y) / (1.0 + 18.6875 * y)).powf(78.843_75)
+}
+
+/// An f32 as a half float, rounded to nearest even; past the largest half,
+/// infinity; NaN stays NaN.
+pub fn f32_to_half(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let man = bits & 0x7f_ffff;
+    if exp == 0xff {
+        return sign | 0x7c00 | if man != 0 { 0x200 } else { 0 };
+    }
+    let e = exp - 127 + 15;
+    if e >= 0x1f {
+        return sign | 0x7c00;
+    }
+    if e <= 0 {
+        if e < -10 {
+            return sign;
+        }
+        let m = man | 0x80_0000;
+        let shift = (14 - e) as u32;
+        let half = m >> shift;
+        let rest = m & ((1 << shift) - 1);
+        let mid = 1 << (shift - 1);
+        let round = rest > mid || (rest == mid && half & 1 == 1);
+        return sign | (half + u32::from(round)) as u16;
+    }
+    let half = ((e as u32) << 10) | (man >> 13);
+    let rest = man & 0x1fff;
+    let round = rest > 0x1000 || (rest == 0x1000 && half & 1 == 1);
+    sign | (half + u32::from(round)) as u16
+}
+
 fn half_to_f32(h: u16) -> f32 {
     let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
     let exp = i32::from((h >> 10) & 0x1f);
@@ -376,9 +484,17 @@ impl ToneMap {
 }
 
 /// Tightly packed 8-bit RGB rows as a PNG file (each row's filter chosen
-/// by the least sum of absolute differences, as libpng does).
+/// by the least sum of absolute differences, as libpng does), said to be
+/// sRGB.
 pub fn encode_png(width: u32, height: u32, rgb: &[u8]) -> Vec<u8> {
-    let stride = width as usize * 3;
+    encode_png_with(width, height, 8, rgb, &[(b"sRGB", vec![0])])
+}
+
+/// Tightly packed RGB rows of `depth` bits a channel (8, or 16 big-endian)
+/// as a PNG file, with `chunks` between its header and its pixels.
+pub fn encode_png_with(width: u32, height: u32, depth: u8, rgb: &[u8], chunks: &[(&[u8; 4], Vec<u8>)]) -> Vec<u8> {
+    let bpp = 3 * usize::from(depth / 8);
+    let stride = width as usize * bpp;
     let mut raw = Vec::with_capacity((stride + 1) * height as usize);
     let mut candidate = vec![0u8; stride];
     let mut best = vec![0u8; stride];
@@ -390,9 +506,9 @@ pub fn encode_png(width: u32, height: u32, rgb: &[u8]) -> Vec<u8> {
         let mut best_cost = u64::MAX;
         for kind in 0..5u8 {
             for x in 0..stride {
-                let a = if x >= 3 { row[x - 3] } else { 0 };
+                let a = if x >= bpp { row[x - bpp] } else { 0 };
                 let b = up[x];
-                let c = if x >= 3 { up[x - 3] } else { 0 };
+                let c = if x >= bpp { up[x - bpp] } else { 0 };
                 let predicted = match kind {
                     0 => 0,
                     1 => a,
@@ -416,15 +532,183 @@ pub fn encode_png(width: u32, height: u32, rgb: &[u8]) -> Vec<u8> {
     let mut header = Vec::with_capacity(13);
     header.extend(width.to_be_bytes());
     header.extend(height.to_be_bytes());
-    header.extend([8, 2, 0, 0, 0]); // 8-bit RGB
+    header.extend([depth, 2, 0, 0, 0]); // RGB
     chunk(&mut png, b"IHDR", &header);
-    chunk(&mut png, b"sRGB", &[0]);
+    for (kind, data) in chunks {
+        chunk(&mut png, kind, data);
+    }
     let mut compressed = vec![0u8; zlib_rs::compress_bound(raw.len())];
     let (idat, rc) = zlib_rs::compress_slice(&mut compressed, &raw, zlib_rs::DeflateConfig::new(6));
     debug_assert_eq!(rc, zlib_rs::ReturnCode::Ok);
     chunk(&mut png, b"IDAT", idat);
     chunk(&mut png, b"IEND", &[]);
     png
+}
+
+/// An HDR frame's light: the brightest channel of its brightest pixel and
+/// the mean over the frame of each pixel's brightest channel, in nits
+/// (CTA-861.3 MaxCLL and MaxFALL).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Levels {
+    pub max_cll: f32,
+    pub max_fall: f32,
+}
+
+/// Swap chain rows of an HDR frame (HDR10 or scRGB) as tightly packed
+/// 16-bit big-endian RGB in Rec.2020 primaries with the PQ curve, and the
+/// frame's [`Levels`]; `None` for an SDR frame or another format. HDR10
+/// keeps its codes exactly (10 bits widened to 16).
+pub fn to_pq16(format: u32, color_space: i32, width: u32, height: u32, pitch: usize, rows: &[u8]) -> Option<(Vec<u8>, Levels)> {
+    let (w, h) = (width as usize, height as usize);
+    let bytes = match (format, color_space) {
+        (RGB10A2, SPACE_HDR10) => 4,
+        (RGBA16F, SPACE_SCRGB | SPACE_HDR10) => 8,
+        _ => return None,
+    };
+    if w == 0 || h == 0 || pitch < w * bytes || rows.len() < pitch * (h - 1) + w * bytes {
+        return None;
+    }
+    let mut out = Vec::with_capacity(w * h * 6);
+    let (mut max_cll, mut sum) = (0f32, 0f64);
+    let row = |y: usize| &rows[y * pitch..y * pitch + w * bytes];
+    if format == RGB10A2 {
+        let nits: Vec<f32> = (0..1024u16).map(|code| pq_to_nits(f32::from(code) / 1023.0)).collect();
+        for y in 0..h {
+            for p in row(y).chunks_exact(4) {
+                let v = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
+                let mut top = 0u32;
+                for shift in [0, 10, 20] {
+                    let code = (v >> shift) & 0x3ff;
+                    top = top.max(code);
+                    out.extend((((code << 6) | (code >> 4)) as u16).to_be_bytes());
+                }
+                let light = nits[top as usize];
+                max_cll = max_cll.max(light);
+                sum += f64::from(light);
+            }
+        }
+    } else {
+        for y in 0..h {
+            for p in row(y).chunks_exact(8) {
+                let c = |i: usize| {
+                    let v = half_to_f32(u16::from_le_bytes([p[i], p[i + 1]])) * 80.0;
+                    if v.is_finite() { v } else { 0.0 }
+                };
+                let rgb = bt709_to_bt2020([c(0), c(2), c(4)]).map(|v| v.clamp(0.0, 10000.0));
+                let light = rgb[0].max(rgb[1]).max(rgb[2]);
+                max_cll = max_cll.max(light);
+                sum += f64::from(light);
+                for v in rgb {
+                    out.extend(((nits_to_pq(v) * 65535.0 + 0.5) as u16).to_be_bytes());
+                }
+            }
+        }
+    }
+    Some((out, Levels { max_cll, max_fall: (sum / (w * h) as f64) as f32 }))
+}
+
+/// 16-bit PQ Rec.2020 RGB rows ([`to_pq16`]) as a PNG file that says what
+/// it holds: `cICP` (BT.2020 primaries, SMPTE ST 2084, RGB, full range),
+/// the frame's light levels in `cLLi`, and `mDCv` (BT.2020 primaries and
+/// D65 white, 1000 nits peak).
+pub fn encode_png_pq(width: u32, height: u32, rgb16: &[u8], levels: Levels) -> Vec<u8> {
+    let tenth_millinits = |nits: f32| ((nits.max(0.0) * 10000.0).round().min(u32::MAX as f32) as u32).to_be_bytes();
+    let mut clli = Vec::with_capacity(8);
+    clli.extend(tenth_millinits(levels.max_cll));
+    clli.extend(tenth_millinits(levels.max_fall));
+    let mut mdcv = Vec::with_capacity(24);
+    for xy in [0.708, 0.292, 0.170, 0.797, 0.131, 0.046, 0.3127, 0.3290] {
+        mdcv.extend(((xy / 0.00002f64).round() as u16).to_be_bytes());
+    }
+    mdcv.extend(tenth_millinits(1000.0));
+    mdcv.extend(1u32.to_be_bytes());
+    encode_png_with(width, height, 16, rgb16, &[(b"cICP", vec![9, 16, 0, 1]), (b"mDCv", mdcv), (b"cLLi", clli)])
+}
+
+/// Swap chain rows of an HDR frame as scRGB: linear Rec.709 half floats
+/// (1.0 is 80 nits), RGBA with alpha 1; `None` for SDR or another format.
+pub fn to_scrgb_half(format: u32, color_space: i32, width: u32, height: u32, pitch: usize, rows: &[u8]) -> Option<Vec<u16>> {
+    let (w, h) = (width as usize, height as usize);
+    let bytes = match (format, color_space) {
+        (RGB10A2, SPACE_HDR10) => 4,
+        (RGBA16F, SPACE_SCRGB | SPACE_HDR10) => 8,
+        _ => return None,
+    };
+    if w == 0 || h == 0 || pitch < w * bytes || rows.len() < pitch * (h - 1) + w * bytes {
+        return None;
+    }
+    let one = f32_to_half(1.0);
+    let mut out = Vec::with_capacity(w * h * 4);
+    let row = |y: usize| &rows[y * pitch..y * pitch + w * bytes];
+    if format == RGB10A2 {
+        let nits: Vec<f32> = (0..1024u16).map(|code| pq_to_nits(f32::from(code) / 1023.0)).collect();
+        for y in 0..h {
+            for p in row(y).chunks_exact(4) {
+                let v = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
+                let c = |shift: u32| nits[((v >> shift) & 0x3ff) as usize];
+                let rgb = bt2020_to_bt709([c(0), c(10), c(20)]);
+                out.extend(rgb.map(|v| f32_to_half(v / 80.0)));
+                out.push(one);
+            }
+        }
+    } else {
+        for y in 0..h {
+            for p in row(y).chunks_exact(8) {
+                for i in [0, 2, 4] {
+                    out.push(u16::from_le_bytes([p[i], p[i + 1]]));
+                }
+                out.push(one);
+            }
+        }
+    }
+    Some(out)
+}
+
+/// RGBA half-float scRGB pixels as a JPEG XR file, by the Windows Imaging
+/// Component's encoder (Windows' own HDR screenshot format).
+pub fn encode_jxr(width: u32, height: u32, rgba_half: &[u16]) -> Result<Vec<u8>, String> {
+    use windows::Win32::Graphics::Imaging::*;
+    use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, STREAM_SEEK_END, STREAM_SEEK_SET};
+    let stride = width as usize * 8;
+    if rgba_half.len() * 2 < stride * height as usize {
+        return Err("short pixels".into());
+    }
+    // SAFETY: COM calls on this thread (initialised here, multithreaded;
+    // a thread already initialised otherwise still makes in-process objects
+    // that the calls below use only on this thread); the pixels outlive them.
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let e = |what: &str| move |err: windows::core::Error| format!("{what}: {err}");
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).map_err(e("imaging factory"))?;
+        let stream = CreateStreamOnHGlobal(Default::default(), true).map_err(e("stream"))?;
+        let encoder = factory.CreateEncoder(&GUID_ContainerFormatWmp, std::ptr::null()).map_err(e("JPEG XR encoder"))?;
+        encoder.Initialize(&stream, WICBitmapEncoderNoCache).map_err(e("encoder"))?;
+        let mut frame = None;
+        let mut options = None;
+        encoder.CreateNewFrame(&mut frame, &mut options).map_err(e("frame"))?;
+        let frame = frame.ok_or("no frame")?;
+        frame.Initialize(options.as_ref()).map_err(e("frame options"))?;
+        frame.SetSize(width, height).map_err(e("size"))?;
+        let mut pixel_format = GUID_WICPixelFormat64bppRGBAHalf;
+        frame.SetPixelFormat(&mut pixel_format).map_err(e("pixel format"))?;
+        if pixel_format != GUID_WICPixelFormat64bppRGBAHalf {
+            return Err(format!("the encoder takes {pixel_format:?}, not RGBA half floats"));
+        }
+        let bytes = std::slice::from_raw_parts(rgba_half.as_ptr().cast::<u8>(), stride * height as usize);
+        frame.WritePixels(height, stride as u32, bytes).map_err(e("pixels"))?;
+        frame.Commit().map_err(e("frame commit"))?;
+        encoder.Commit().map_err(e("commit"))?;
+        let mut len = 0u64;
+        stream.Seek(0, STREAM_SEEK_END, Some(&mut len)).map_err(e("seek"))?;
+        stream.Seek(0, STREAM_SEEK_SET, None).map_err(e("seek"))?;
+        let mut out = vec![0u8; len as usize];
+        let mut read = 0u32;
+        stream.Read(out.as_mut_ptr().cast(), len as u32, Some(&mut read)).ok().map_err(e("read"))?;
+        out.truncate(read as usize);
+        Ok(out)
+    }
 }
 
 fn paeth(a: u8, b: u8, c: u8) -> u8 {
@@ -531,6 +815,143 @@ mod tests {
         let png = encode_png(1, 1, &[1, 2, 3]);
         let kinds: Vec<[u8; 4]> = chunks(&png).into_iter().map(|(k, _)| k).collect();
         assert_eq!(kinds, vec![*b"IHDR", *b"sRGB", *b"IDAT", *b"IEND"]);
+    }
+
+    #[test]
+    fn halves_round_trip_and_round_to_nearest() {
+        for v in [0.0f32, 1.0, -2.5, 0.333_333_34, 65504.0, 6.1e-5, 3.0e-7, 12.5 / 80.0, 10000.0 / 80.0] {
+            let h = f32_to_half(v);
+            let back = half_to_f32(h);
+            assert!((back - v).abs() <= v.abs() * 1e-3 + 6e-8, "{v} -> {h:#06x} -> {back}");
+        }
+        assert_eq!(f32_to_half(1.0), 0x3c00);
+        assert_eq!(f32_to_half(-2.0), 0xc000);
+        assert_eq!(f32_to_half(1e6), 0x7c00);
+        assert_eq!(f32_to_half(f32::NAN) & 0x7c00, 0x7c00);
+        assert_ne!(f32_to_half(f32::NAN) & 0x3ff, 0);
+        // 1 + 2^-11 is halfway between 1 and the next half: to even (1).
+        assert_eq!(f32_to_half(1.0 + 2f32.powi(-11)), 0x3c00);
+        assert_eq!(f32_to_half(1.0 + 3.0 * 2f32.powi(-11)), 0x3c02);
+    }
+
+    #[test]
+    fn pq_encodes_what_it_decodes() {
+        for nits in [0.0f32, 0.01, 1.0, 80.0, 203.0, 1000.0, 4000.0, 10000.0] {
+            let back = pq_to_nits(nits_to_pq(nits));
+            assert!((back - nits).abs() <= nits * 1e-3 + 1e-3, "{nits} -> {back}");
+        }
+        assert!((nits_to_pq(10000.0) - 1.0).abs() < 1e-6);
+        assert!((nits_to_pq(100.0) - 0.508_078).abs() < 1e-4);
+    }
+
+    #[test]
+    fn primaries_convert_both_ways() {
+        let rgb = [0.3f32, 0.6, 0.9];
+        let back = bt2020_to_bt709(bt709_to_bt2020(rgb));
+        for (a, b) in rgb.iter().zip(back) {
+            assert!((a - b).abs() < 1e-4, "{rgb:?} -> {back:?}");
+        }
+    }
+
+    #[test]
+    fn hdr10_frames_keep_their_codes_in_the_pq_png() {
+        let code = |r: u32, g: u32, b: u32| (r | (g << 10) | (b << 20) | (3 << 30)).to_le_bytes();
+        let mut rows = Vec::new();
+        rows.extend(code(1023, 0, 512));
+        rows.extend(code(0, 0, 0));
+        let (rgb, levels) = to_pq16(RGB10A2, SPACE_HDR10, 2, 1, 8, &rows).unwrap();
+        assert_eq!(rgb, [0xff, 0xff, 0, 0, 0x80, 0x20, 0, 0, 0, 0, 0, 0]);
+        assert!((levels.max_cll - 10000.0).abs() < 1.0, "{levels:?}");
+        assert!((levels.max_fall - 5000.0).abs() < 1.0, "{levels:?}");
+        assert_eq!(to_pq16(RGB10A2, SPACE_SDR, 2, 1, 8, &rows), None);
+        assert_eq!(to_pq16(BGRA8, SPACE_HDR10, 2, 1, 8, &rows), None);
+        assert_eq!(to_pq16(RGB10A2, SPACE_HDR10, 2, 2, 8, &rows), None);
+    }
+
+    #[test]
+    fn scrgb_frames_go_to_pq_and_to_half_floats() {
+        // scRGB 2.5 = 200 nits of BT.709 white; white stays white in BT.2020.
+        let two_and_a_half = f32_to_half(2.5).to_le_bytes();
+        let mut rows = Vec::new();
+        for _ in 0..3 {
+            rows.extend(two_and_a_half);
+        }
+        rows.extend(f32_to_half(1.0).to_le_bytes());
+        let (rgb, levels) = to_pq16(RGBA16F, SPACE_SCRGB, 1, 1, 8, &rows).unwrap();
+        let channel = |i: usize| u16::from_be_bytes([rgb[i], rgb[i + 1]]);
+        let want = (nits_to_pq(200.0) * 65535.0 + 0.5) as u16;
+        for i in [0, 2, 4] {
+            assert!(channel(i).abs_diff(want) <= 40, "{} vs {want}", channel(i));
+        }
+        assert!((levels.max_cll - 200.0).abs() < 1.0, "{levels:?}");
+        let half = to_scrgb_half(RGBA16F, SPACE_SCRGB, 1, 1, 8, &rows).unwrap();
+        assert_eq!(half, [f32_to_half(2.5), f32_to_half(2.5), f32_to_half(2.5), f32_to_half(1.0)]);
+        // HDR10 PQ for 80 nits of BT.2020 white is scRGB 1.0.
+        let code = (nits_to_pq(80.0) * 1023.0).round() as u32;
+        let v = (code | (code << 10) | (code << 20)).to_le_bytes();
+        let half = to_scrgb_half(RGB10A2, SPACE_HDR10, 1, 1, 4, &v).unwrap();
+        for c in &half[..3] {
+            assert!((half_to_f32(*c) - 1.0).abs() < 0.02, "{}", half_to_f32(*c));
+        }
+        assert_eq!(to_scrgb_half(BGRA8, SPACE_SDR, 1, 1, 4, &v), None);
+    }
+
+    #[test]
+    fn pq_png_says_what_it_holds() {
+        let rgb16: Vec<u8> = (0..3 * 2 * 6).map(|i| (i * 37) as u8).collect();
+        let png = encode_png_pq(3, 2, &rgb16, Levels { max_cll: 1234.5, max_fall: 56.25 });
+        let chunks = chunks(&png);
+        let kinds: Vec<[u8; 4]> = chunks.iter().map(|(k, _)| *k).collect();
+        assert_eq!(kinds, vec![*b"IHDR", *b"cICP", *b"mDCv", *b"cLLi", *b"IDAT", *b"IEND"]);
+        assert_eq!(&chunks[0].1[8..], &[16, 2, 0, 0, 0]);
+        assert_eq!(chunks[1].1, [9, 16, 0, 1]);
+        let mdcv = &chunks[2].1;
+        assert_eq!(mdcv.len(), 24);
+        assert_eq!(u16::from_be_bytes([mdcv[0], mdcv[1]]), 35400); // red x 0.708
+        assert_eq!(u16::from_be_bytes([mdcv[12], mdcv[13]]), 15635); // white x 0.3127
+        assert_eq!(u32::from_be_bytes(mdcv[16..20].try_into().unwrap()), 10_000_000);
+        assert_eq!(chunks[3].1, [12_345_000u32.to_be_bytes(), 562_500u32.to_be_bytes()].concat());
+        // The pixels come back (16-bit, 6 bytes a pixel, filters undone).
+        let idat: Vec<u8> = chunks.iter().filter(|(k, _)| k == b"IDAT").flat_map(|(_, d)| d.clone()).collect();
+        let stride = 3 * 6;
+        let mut raw = vec![0u8; (stride + 1) * 2];
+        let (got, rc) = zlib_rs::decompress_slice(&mut raw, &idat, zlib_rs::InflateConfig::default());
+        assert_eq!(rc, zlib_rs::ReturnCode::Ok);
+        assert_eq!(got.len(), raw.len());
+        let mut out = vec![0u8; stride * 2];
+        for y in 0..2 {
+            let kind = raw[y * (stride + 1)];
+            for x in 0..stride {
+                let v = raw[y * (stride + 1) + 1 + x];
+                let a = if x >= 6 { out[y * stride + x - 6] } else { 0 };
+                let b = if y > 0 { out[(y - 1) * stride + x] } else { 0 };
+                let c = if x >= 6 && y > 0 { out[(y - 1) * stride + x - 6] } else { 0 };
+                let p = match kind {
+                    0 => 0,
+                    1 => a,
+                    2 => b,
+                    3 => ((u16::from(a) + u16::from(b)) / 2) as u8,
+                    4 => paeth(a, b, c),
+                    k => panic!("filter {k}"),
+                };
+                out[y * stride + x] = v.wrapping_add(p);
+            }
+        }
+        assert_eq!(out, rgb16);
+    }
+
+    #[test]
+    fn jxr_files_are_jpeg_xr() {
+        let half: Vec<u16> = (0..8 * 4 * 4).map(|i| f32_to_half((i % 13) as f32 / 4.0)).collect();
+        match encode_jxr(8, 4, &half) {
+            Ok(jxr) => assert_eq!(&jxr[..4], b"II\xbc\x01", "{} bytes", jxr.len()),
+            // Wine has no JPEG XR encoder; Windows has one.
+            Err(error) if error.starts_with("JPEG XR encoder") || error.starts_with("imaging factory") => {
+                eprintln!("no JPEG XR encoder here: {error}");
+            }
+            Err(error) => panic!("{error}"),
+        }
+        assert_eq!(encode_jxr(8, 4, &half[..8]), Err("short pixels".into()));
     }
 
     #[test]
@@ -644,7 +1065,7 @@ mod tests {
         drop(taking);
         assert!(claim().is_none(), "a finished claim is not given back");
         let rgb = to_srgb8(RGBA8, SPACE_SDR, 1, 1, 4, &rows, 0.0).unwrap();
-        finish(ticket, Ok(Shot { width: 1, height: 1, hdr: false, png: encode_png(1, 1, &rgb) }));
+        finish(ticket, Ok(Shot { width: 1, height: 1, hdr: false, png: encode_png(1, 1, &rgb), hdr_png: None, jxr: None }));
         let shot = wait(ticket, Duration::from_millis(10)).unwrap();
         assert_eq!(decode(&shot.png).2, [10, 20, 30]);
         // The next ask is a new ticket; unanswered, the wait times out.

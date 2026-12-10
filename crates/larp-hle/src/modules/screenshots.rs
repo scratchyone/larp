@@ -7,6 +7,11 @@
 //! `...CloseScreenshotStream` give the file's bytes back to the title (the
 //! title keeps a copy in its own gallery that way).
 //!
+//! The call answers at once and the shot is saved after it; an HDR frame
+//! is also saved as it was shown, as `<stem>.jxr` and `<stem>.hdr.png`
+//! beside the SDR `<stem>.png` (the title is told of the SDR file only).
+//! A note at the top of the picture says when a shot is saved.
+//!
 //! The folder is `LARP_SCREENSHOT_DIR`, else `Larp\<title>` in the user's
 //! Pictures folder.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -133,6 +138,29 @@ pub fn save(folder: &Path, id: &str, png: &[u8]) -> std::io::Result<PathBuf> {
     Ok(path)
 }
 
+/// Saves `shot` as `id` in `folder`, and an HDR shot's two HDR files beside
+/// it (`<stem>.jxr`, `<stem>.hdr.png`) before it, each whole or not at all;
+/// the path of the SDR file. An HDR file that cannot be written is logged
+/// and left out.
+pub fn save_shot(folder: &Path, id: &str, shot: &larp_gpu::screenshot::Shot) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(folder)?;
+    let stem = id.strip_suffix(".png").unwrap_or(id);
+    for (name, bytes) in [(format!("{stem}.jxr"), &shot.jxr), (format!("{stem}.hdr.png"), &shot.hdr_png)] {
+        if let Some(bytes) = bytes
+            && let Err(error) = save(folder, &name, bytes)
+        {
+            tracing::warn!(%error, path = %folder.join(&name).display(), "screenshot: HDR file not saved");
+        }
+    }
+    save(folder, id, &shot.png)
+}
+
+/// The note shown at the top once `shot` is saved as `id`.
+pub fn saved_note(id: &str, shot: &larp_gpu::screenshot::Shot) -> String {
+    let hdr = shot.jxr.is_some() || shot.hdr_png.is_some();
+    larp_core::i18n::format(if hdr { "screenshot.saved_hdr" } else { "screenshot.saved" }, &[&id])
+}
+
 /// Takes a shot with `take` (blocking), saves it in `folder` and fills
 /// `result`: the success the title expects, or the error it shows.
 pub fn take_into(
@@ -152,7 +180,7 @@ pub fn take_into(
         return E_FAIL;
     }
     let id = new_local_id(folder);
-    match save(folder, &id, &shot.png) {
+    match save_shot(folder, &id, &shot) {
         Ok(path) => {
             tracing::info!(
                 path = %path.display(),
@@ -160,6 +188,7 @@ pub fn take_into(
                 height = shot.height,
                 hdr = shot.hdr,
                 bytes = shot.png.len(),
+                hdr_files = shot.jxr.is_some() as u8 + shot.hdr_png.is_some() as u8,
                 "screenshot: saved"
             );
             write_result(result, &id);
@@ -179,10 +208,12 @@ fn write_result(result: &mut TakeScreenshotResult, id: &str) {
     result.available_formats = FORMAT_SDR;
 }
 
-/// `XAppCaptureTakeScreenshot(user, result)`. Blocks until the next frame
-/// is presented and saved. Called on the thread that presents (where that
-/// present cannot come while it waits), the shot is taken and saved after
-/// the call returns, under the id it gives.
+/// `XAppCaptureTakeScreenshot(user, result)`. Answers at once with the id
+/// the shot will have: the next frame presented is read back, encoded and
+/// saved after the call returns (on the thread that presents, a wait here
+/// would be for a present that cannot come; elsewhere it would only hold
+/// the title's "saving" for the encode), and a stream opened on the id
+/// waits for the file. A note at the top says when it is saved.
 extern "system" fn take_screenshot(_: *const Object, _user: *const c_void, result: *mut TakeScreenshotResult) -> HRESULT {
     // SAFETY: the title passes room for the result, or null.
     let Some(result) = (unsafe { result.as_mut() }) else {
@@ -190,13 +221,6 @@ extern "system" fn take_screenshot(_: *const Object, _user: *const c_void, resul
     };
     let folder = folder();
     let ticket = larp_gpu::screenshot::request();
-    if !larp_gpu::screenshot::on_presenting_thread() {
-        let hr = take_into(|| larp_gpu::screenshot::wait(ticket, TAKING), &folder, result);
-        if hr != S_OK {
-            larp_gpu::screenshot::cancel(ticket);
-        }
-        return hr;
-    }
     if let Err(error) = std::fs::create_dir_all(&folder) {
         tracing::warn!(%error, folder = %folder.display(), "screenshot: no folder for it");
         larp_gpu::screenshot::cancel(ticket);
@@ -212,18 +236,25 @@ extern "system" fn take_screenshot(_: *const Object, _user: *const c_void, resul
             if shot.is_err() {
                 larp_gpu::screenshot::cancel(ticket);
             }
-            let saved = shot.and_then(|shot| {
-                save(&folder, &id, &shot.png).map_err(|e| e.to_string())?;
-                Ok(shot)
-            });
+            let saved = shot.and_then(|shot| save_shot(&folder, &id, &shot).map(|path| (path, shot)).map_err(|e| e.to_string()));
             match saved {
-                Ok(_) => tracing::info!(path = %folder.join(&id).display(), "screenshot: saved (after the call)"),
-                Err(error) => tracing::warn!(%error, "screenshot: not taken (after the call)"),
+                Ok((path, shot)) => {
+                    tracing::info!(
+                        path = %path.display(),
+                        width = shot.width,
+                        height = shot.height,
+                        hdr = shot.hdr,
+                        bytes = shot.png.len(),
+                        hdr_files = shot.jxr.is_some() as u8 + shot.hdr_png.is_some() as u8,
+                        "screenshot: saved"
+                    );
+                    larp_gpu::screenshot::toast(&saved_note(&id, &shot));
+                }
+                Err(error) => tracing::warn!(%error, "screenshot: not taken"),
             }
             saving().retain(|saving| *saving != id);
         }
     };
-    tracing::debug!(%id, "screenshot: asked on the presenting thread; saved at its next present");
     match std::thread::Builder::new().name("screenshot save".into()).spawn(later) {
         Ok(_) => S_OK,
         Err(error) => {
@@ -417,7 +448,7 @@ mod tests {
 
     fn shot() -> Arc<Shot> {
         let rgb: Vec<u8> = (0..4 * 3 * 3).map(|i| i as u8 * 7).collect();
-        Arc::new(Shot { width: 4, height: 3, hdr: false, png: encode_png(4, 3, &rgb) })
+        Arc::new(Shot { width: 4, height: 3, hdr: false, png: encode_png(4, 3, &rgb), hdr_png: None, jxr: None })
     }
 
     fn empty() -> TakeScreenshotResult {
@@ -454,6 +485,26 @@ mod tests {
         assert_eq!(take_into(|| Ok(taken.clone()), &folder, &mut again), S_OK);
         assert_ne!(id_of(&again), id);
         assert!(folder.join(id_of(&again)).exists());
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn an_hdr_shot_saves_its_hdr_files_beside_the_png() {
+        let folder = temp("hdr");
+        let mut hdr = (*shot()).clone();
+        hdr.hdr = true;
+        hdr.jxr = Some(b"II\xbc\x01jxr".to_vec());
+        hdr.hdr_png = Some(b"pq png".to_vec());
+        let path = save_shot(&folder, "Screenshot 1.png", &hdr).unwrap();
+        assert_eq!(path, folder.join("Screenshot 1.png"));
+        assert_eq!(std::fs::read(&path).unwrap(), hdr.png);
+        assert_eq!(std::fs::read(folder.join("Screenshot 1.jxr")).unwrap(), b"II\xbc\x01jxr");
+        assert_eq!(std::fs::read(folder.join("Screenshot 1.hdr.png")).unwrap(), b"pq png");
+        assert!(saved_note("Screenshot 1.png", &hdr).contains("Screenshot 1.png"));
+        let sdr = shot();
+        save_shot(&folder, "Screenshot 2.png", &sdr).unwrap();
+        assert!(!folder.join("Screenshot 2.jxr").exists() && !folder.join("Screenshot 2.hdr.png").exists());
+        assert_ne!(saved_note("Screenshot 2.png", &sdr), saved_note("Screenshot 2.png", &hdr));
         let _ = std::fs::remove_dir_all(&folder);
     }
 

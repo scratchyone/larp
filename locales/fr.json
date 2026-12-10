@@ -264,6 +264,8 @@
         "pool.streamed": "textures streamées",
         "pool.textures": "objets texture",
         "pool.upload": "envoi / staging",
+        "screenshot.saved": "Photo enregistrée : {0}",
+        "screenshot.saved_hdr": "Photo enregistrée : {0} (+ HDR en JXR et PNG)",
         "setting.alpha_transmission.about": "Qualité de la lumière traversant les surfaces fines (feuilles, tissu).",
         "setting.alpha_transmission.label": "Lumière surfaces fines",
         "setting.async_compute_enabled.about": "Autorise le titre à utiliser sa file de calcul asynchrone.",

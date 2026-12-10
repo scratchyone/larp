@@ -261,6 +261,8 @@
         "pool.streamed": "akış dokuları",
         "pool.textures": "doku nesneleri",
         "pool.upload": "yükleme/geçici",
+        "screenshot.saved": "Fotoğraf kaydedildi: {0}",
+        "screenshot.saved_hdr": "Fotoğraf kaydedildi: {0} (+ JXR ve PNG olarak HDR)",
         "setting.alpha_transmission.about": "İnce yüzeylerden (yaprak, kumaş) geçen ışık kalitesi.",
         "setting.alpha_transmission.label": "İnce yüzey ışığı",
         "setting.async_compute_enabled.about": "Oyunun eşzamansız hesaplama kuyruğunu kullanmasına izin verir.",

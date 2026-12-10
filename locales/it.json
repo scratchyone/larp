@@ -250,6 +250,8 @@
         "pool.streamed": "texture in streaming",
         "pool.textures": "oggetti texture",
         "pool.upload": "upload, staging",
+        "screenshot.saved": "Foto salvata: {0}",
+        "screenshot.saved_hdr": "Foto salvata: {0} (+ HDR in JXR e PNG)",
         "setting.alpha_transmission.about": "Qualità della luce attraverso superfici sottili (foglie, tessuto).",
         "setting.alpha_transmission.label": "Luce attraverso superfici sottili",
         "setting.async_compute_enabled.about": "Permette al gioco di eseguire lavoro sulla sua coda di calcolo asincrona.",
