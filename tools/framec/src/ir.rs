@@ -9,7 +9,9 @@
 //! so reads of memory written last frame (history) get cross-frame edges.
 //!
 //! Dependences: RAW to the last writer of every read byte, WAW to the last
-//! writer of every written byte, WAR from every reader since that write.
+//! writer of every written byte, WAR from every reader since that write
+//! (readers from this frame and the previous one; older WAR edges are
+//! implied by frame order and dropped).
 //! A command whose accesses are not known exactly (`u`) may read and write
 //! anything: it depends on everything since the previous such command and
 //! everything after depends on it; it never counts as having overwritten
@@ -467,14 +469,28 @@ impl Ir {
     fn dataflow(&mut self) {
         let mut lastw: SpanMap<u32> = SpanMap::new();
         let mut readers: SpanMap<Vec<u32>> = SpanMap::new();
-        let mut since_unknown: Vec<u32> = Vec::new();
+        let mut since_unknown: std::collections::HashSet<u32> = std::collections::HashSet::new();
         let mut last_unknown: Option<usize> = None;
         let mut acc: HashMap<(u32, u32, Dep), u64> = HashMap::new();
         let n = self.nodes.len();
+        let mut cur_frame = usize::MAX;
         for id in 0..n {
+            let node = &self.nodes[id];
+            if node.frame != cur_frame {
+                // Readers older than the previous frame only give WAR edges
+                // across two or more frames, which no analysis uses: drop them.
+                cur_frame = node.frame;
+                let keep = cur_frame.saturating_sub(1);
+                let nodes = &self.nodes;
+                readers.retain(|v| {
+                    v.retain(|&r| nodes[r as usize].frame >= keep);
+                    !v.is_empty()
+                });
+            }
             let node = &self.nodes[id];
             let mut rd = Vec::new();
             let mut wd = Vec::new();
+            let mut mine: Vec<u32> = Vec::new();
             for (ri, &(s, e)) in node.r.iter().enumerate() {
                 lastw.query_gaps(s, e, |a, b, w| {
                     let ev = w.map_or(Ev::Pre, |&w| Ev::Node(w as usize));
@@ -482,6 +498,7 @@ impl Ir {
                     if let Some(&w) = w {
                         if w as usize != id {
                             *acc.entry((w, id as u32, Dep::Raw)).or_default() += b - a;
+                            mine.push(w);
                         }
                     }
                 });
@@ -493,6 +510,7 @@ impl Ir {
                     if let Some(&w) = w {
                         if w as usize != id {
                             *acc.entry((w, id as u32, Dep::Waw)).or_default() += b - a;
+                            mine.push(w);
                         }
                     }
                 });
@@ -500,6 +518,7 @@ impl Ir {
                     for &r in rs {
                         if r as usize != id {
                             *acc.entry((r, id as u32, Dep::War)).or_default() += b - a;
+                            mine.push(r);
                         }
                     }
                 });
@@ -520,14 +539,21 @@ impl Ir {
             if let Some(u) = last_unknown {
                 acc.entry((u as u32, id as u32, Dep::Unknown)).or_default();
             }
+            // The frontier since the last unknown access keeps only nodes with
+            // no successor yet: every other one reaches a frontier node, so an
+            // unknown access ordered after the frontier is after all of them.
             if unknown {
-                for &p in &since_unknown {
+                let mut f: Vec<u32> = since_unknown.drain().collect();
+                f.sort_unstable();
+                for p in f {
                     acc.entry((p, id as u32, Dep::Unknown)).or_default();
                 }
-                since_unknown.clear();
                 last_unknown = Some(id);
             } else {
-                since_unknown.push(id as u32);
+                for p in &mine {
+                    since_unknown.remove(p);
+                }
+                since_unknown.insert(id as u32);
             }
             for &(s, e) in &r {
                 readers.update(s, e, |v| {

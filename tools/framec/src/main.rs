@@ -89,6 +89,7 @@ fn run() -> Result<(), String> {
     let tape = tape::load_dir(&dir)?;
     let t_load = t0.elapsed();
     let ir = Ir::build(&tape);
+    drop(tape);
     let t_ir = t0.elapsed();
     let out = o.out.clone().unwrap_or_else(|| dir.join("framec-out"));
     let a = report::analyze(ir, &o)?;
