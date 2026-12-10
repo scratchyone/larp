@@ -8,6 +8,13 @@
 //! - every `If` whose condition became a constant replaced by the side it takes,
 //! - every effect-free instruction whose result is no longer used removed.
 //!
+//! **Invariance (DESIGN.md §4.1):** the backward slice of position, depth and clip/cull
+//! outputs ([`invariant_slice`]) is never folded, substituted or pruned: a branch with a
+//! known condition that holds any of it is kept whole, so the slice reaches the emitter
+//! exactly as lifted. (Its values may still be evaluated, so a branch *outside* the slice
+//! that tests one can be resolved; the slice's own instructions are not replaced.) [`cut_outputs`] only ever removes parameter channels and code with
+//! no remaining use, which never includes the slice (it feeds a kept export).
+//!
 //! It is generic: the key comes from the user's own run (HOME-2987's capture), the pass has
 //! no per-program rules. Folds are restricted to ops whose DIR meaning is bit-exact and
 //! mode-free (integer, bitwise, compares, selects, bit moves); no float op is folded, so
@@ -101,6 +108,9 @@ pub struct Specialised {
     pub reads: Vec<Read>,
     pub folds: Vec<Fold>,
     pub pruned: Vec<Pruned>,
+    /// `If`s with a known condition left whole because they hold part of the invariant
+    /// slice ([`invariant_slice`]).
+    pub kept_for_invariance: usize,
     /// Instructions before and after.
     pub insts_before: usize,
     pub insts_after: usize,
@@ -228,6 +238,98 @@ fn eval(op: &Op, ty: Ty, arg_tys: &[Ty], args: &[Vec<u64>]) -> Option<Vec<u64>> 
     }
 }
 
+/// Whether an export target is part of the cross-pipeline invariant (DESIGN.md §4.1):
+/// position and the clip/cull distances that ride on `pos1+` (12-15), and depth (MRTZ, 8).
+fn invariant_target(t: crate::ir::ExpTarget) -> bool {
+    t.0 == 8 || (12..=15).contains(&t.0)
+}
+
+/// The values in the backward slice of position, depth and clip/cull outputs (DESIGN.md
+/// §4.1, Rachel's hard constraint): data operands, the conditions of every `If` that
+/// encloses a slice instruction, and through variables every `VarSet` of a variable a
+/// slice instruction reads. These must reach the emitter exactly as the reference has
+/// them, so no T7 pass rewrites, folds or prunes around them.
+pub fn invariant_slice(f: &Function) -> std::collections::HashSet<V> {
+    use std::collections::HashSet;
+    let mut set: HashSet<V> = HashSet::new();
+    let mut vars: HashSet<crate::ir::Var> = HashSet::new();
+    fn walk(rs: &[Region], set: &mut HashSet<V>, vars: &mut HashSet<crate::ir::Var>, changed: &mut bool) -> bool {
+        let mut any = false;
+        for r in rs {
+            match r {
+                Region::Block(is) => {
+                    for i in is {
+                        let member = match &i.op {
+                            Op::Export { target, .. } => invariant_target(*target),
+                            Op::VarSet(v) => vars.contains(v),
+                            _ => i.dst.is_some_and(|d| set.contains(&d)),
+                        };
+                        if member {
+                            any = true;
+                            if let Op::VarGet(v) = &i.op {
+                                *changed |= vars.insert(*v);
+                            }
+                            for a in &i.args {
+                                *changed |= set.insert(*a);
+                            }
+                        }
+                    }
+                }
+                Region::If { cond, then, els } => {
+                    let t = walk(then, set, vars, changed);
+                    let e = walk(els, set, vars, changed);
+                    if t || e {
+                        any = true;
+                        *changed |= set.insert(*cond);
+                    }
+                }
+                Region::Loop(b) => {
+                    // A loop's exits are Ifs inside it; a slice instruction in it makes every
+                    // exit condition part of the slice (the trip count decides its values).
+                    if walk(b, set, vars, changed) {
+                        any = true;
+                        conds(b, set, changed);
+                    }
+                }
+                _ => {}
+            }
+        }
+        any
+    }
+    fn conds(rs: &[Region], set: &mut HashSet<V>, changed: &mut bool) {
+        for r in rs {
+            match r {
+                Region::If { cond, then, els } => {
+                    *changed |= set.insert(*cond);
+                    conds(then, set, changed);
+                    conds(els, set, changed);
+                }
+                Region::Loop(b) => conds(b, set, changed),
+                _ => {}
+            }
+        }
+    }
+    loop {
+        let mut changed = false;
+        walk(&f.body, &mut set, &mut vars, &mut changed);
+        if !changed {
+            return set;
+        }
+    }
+}
+
+fn touches(rs: &[Region], frozen: &std::collections::HashSet<V>) -> bool {
+    rs.iter().any(|r| match r {
+        Region::Block(is) => is.iter().any(|i| match &i.op {
+            Op::Export { target, .. } => invariant_target(*target),
+            _ => i.dst.is_some_and(|d| frozen.contains(&d)) || matches!(i.op, Op::VarSet(_)) && i.args.iter().any(|a| frozen.contains(a)),
+        }),
+        Region::If { then, els, .. } => touches(then, frozen) || touches(els, frozen),
+        Region::Loop(b) => touches(b, frozen),
+        _ => false,
+    })
+}
+
 struct Pass<'a> {
     f: &'a Function,
     key: &'a Key,
@@ -237,6 +339,9 @@ struct Pass<'a> {
     reads: Vec<Read>,
     folds: Vec<Fold>,
     pruned: Vec<Pruned>,
+    frozen: std::collections::HashSet<V>,
+    /// `If`s left whole because a side holds part of the invariant slice.
+    kept_for_invariance: usize,
 }
 
 fn count(rs: &[Region]) -> usize {
@@ -291,13 +396,16 @@ impl Pass<'_> {
                 out.push(i.clone());
                 continue;
             }
+            // Invariant slice: the instruction stays verbatim, but its value may still be
+            // known (and recorded as an obligation) for code outside the slice.
+            let frozen = self.frozen.contains(&dst);
             if let Some((refs, bits)) = self.seed(i) {
                 for (r, b) in refs.iter().zip(&bits) {
                     self.guard.insert(*r, *b as u32);
                 }
                 self.reads.push(Read { value: dst, from: refs, bits: bits.clone(), origin: i.origin });
                 self.known.insert(dst, bits.clone());
-                out.push(Inst { op: Op::Const(bits), ty: i.ty, dst: Some(dst), args: Vec::new(), origin: i.origin });
+                out.push(if frozen { i.clone() } else { Inst { op: Op::Const(bits), ty: i.ty, dst: Some(dst), args: Vec::new(), origin: i.origin } });
                 continue;
             }
             if !i.op.has_effect() && !i.args.is_empty() {
@@ -307,7 +415,7 @@ impl Pass<'_> {
                     if let Some(result) = eval(&i.op, i.ty, &arg_tys, &args) {
                         self.folds.push(Fold { value: dst, op: i.op.clone(), ty: i.ty, arg_tys, args, result: result.clone(), origin: i.origin });
                         self.known.insert(dst, result.clone());
-                        out.push(Inst { op: Op::Const(result), ty: i.ty, dst: Some(dst), args: Vec::new(), origin: i.origin });
+                        out.push(if frozen { i.clone() } else { Inst { op: Op::Const(result), ty: i.ty, dst: Some(dst), args: Vec::new(), origin: i.origin } });
                         continue;
                     }
                 }
@@ -323,6 +431,12 @@ impl Pass<'_> {
             match r {
                 Region::Block(is) => out.push(Region::Block(self.block(is))),
                 Region::If { cond, then, els } => match self.known.get(cond).map(|b| b[0] & 1 != 0) {
+                    Some(_) if touches(then, &self.frozen) || touches(els, &self.frozen) => {
+                        self.kept_for_invariance += 1;
+                        let then = self.regions(then);
+                        let els = self.regions(els);
+                        out.push(Region::If { cond: *cond, then, els });
+                    }
                     Some(taken) => {
                         let (keep, drop) = if taken { (then, els) } else { (els, then) };
                         self.pruned.push(Pruned { cond: *cond, taken, removed: count(drop) });
@@ -414,7 +528,8 @@ fn dce(rs: Vec<Region>) -> Vec<Region> {
 
 /// Specialises `f` on `key` (see the module docs for what the result guarantees).
 pub fn specialize(f: &Function, key: &Key, prov: &dyn Provenance) -> Specialised {
-    let mut p = Pass { f, key, prov, known: HashMap::new(), guard: HashMap::new(), reads: Vec::new(), folds: Vec::new(), pruned: Vec::new() };
+    let frozen = invariant_slice(f);
+    let mut p = Pass { f, key, prov, known: HashMap::new(), guard: HashMap::new(), reads: Vec::new(), folds: Vec::new(), pruned: Vec::new(), frozen, kept_for_invariance: 0 };
     let body = p.regions(&f.body);
     let body = dce(body);
     let mut function = f.clone();
@@ -422,7 +537,7 @@ pub fn specialize(f: &Function, key: &Key, prov: &dyn Provenance) -> Specialised
     let mut guard: Vec<(ConstRef, u32)> = p.guard.into_iter().collect();
     guard.sort();
     let insts_after = count(&function.body);
-    Specialised { function, guard, reads: p.reads, folds: p.folds, pruned: p.pruned, insts_before: count(&f.body), insts_after }
+    Specialised { function, guard, reads: p.reads, folds: p.folds, pruned: p.pruned, kept_for_invariance: p.kept_for_invariance, insts_before: count(&f.body), insts_after }
 }
 
 /// What [`cut_outputs`] removed.
@@ -687,6 +802,52 @@ mod tests {
         let c = cut_outputs(&f, &|t, ch| t.0 < 32 || (t.0 == 32 && ch == 0));
         assert_eq!(c.channels_dropped, 2);
         assert!(c.function.insts().iter().all(|i| !matches!(i.op, Op::FMul)), "{}", c.function);
+    }
+
+    #[test]
+    fn invariant_slice_is_never_folded_or_pruned() {
+        let mut b = B::new();
+        let (s0, i0) = b.input(0);
+        let (one, i1) = b.konst(Ty::I32, 1);
+        let (c, i2) = b.inst(Op::ICmp(Cc::Eq), Ty::I1, vec![s0, one]);
+        let (sum, i3) = b.inst(Op::IAdd, Ty::I32, vec![s0, one]);
+        let (pos, i4) = b.inst(Op::Bitcast, Ty::F32, vec![sum]);
+        let (a, i5) = b.inst(Op::SysVal(SysVal::Input { reg: Reg::V(0) }), Ty::F32, Vec::new());
+        let (sq, i6) = b.inst(Op::FMul, Ty::F32, vec![a, a]);
+        let exp = |target: u8, args: Vec<V>| Inst {
+            op: Op::Export { target: ExpTarget(target), en: 1, compr: false, done: false, vm: false },
+            ty: Ty::VOID,
+            dst: None,
+            args,
+            origin: Origin::NONE,
+        };
+        let mut f = b.f;
+        // Position = bitcast(s0 + 1) under `if (s0 == 1)`; a parameter export in another
+        // constant branch next to it.
+        f.body = vec![
+            Region::Block(vec![i0, i1, i2, i3, i4, i5, i6]),
+            Region::If { cond: c, then: vec![Region::Block(vec![exp(12, vec![pos])])], els: vec![] },
+            Region::If { cond: c, then: vec![Region::Block(vec![exp(32, vec![sq])])], els: vec![Region::Block(vec![exp(32, vec![a])])] },
+        ];
+        let slice = invariant_slice(&f);
+        assert!(slice.contains(&pos) && slice.contains(&sum) && slice.contains(&c) && slice.contains(&s0));
+        assert!(!slice.contains(&sq));
+        let s = specialize(&f, &Key(HashMap::from([(ConstRef::UserData { sgpr: 0 }, 1)])), &NoViews);
+        // The position branch stays, with its computation as it was; the parameter branch
+        // is resolved.
+        assert_eq!(s.kept_for_invariance, 1);
+        assert_eq!(s.pruned.len(), 1);
+        let kept: Vec<&Inst> = s.function.insts();
+        assert!(kept.iter().any(|i| i.dst == Some(sum) && i.op == Op::IAdd), "{}", s.function);
+        assert!(kept.iter().any(|i| i.dst == Some(pos) && i.op == Op::Bitcast));
+        assert!(kept.iter().any(|i| i.dst == Some(c) && matches!(i.op, Op::ICmp(_))));
+        // Slice values may be evaluated (obligations for the prune) but stay instructions.
+        assert!(s.function.insts().iter().all(|i| !(i.dst.is_some_and(|d| slice.contains(&d)) && matches!(i.op, Op::Const(_)) && f.insts().iter().any(|o| o.dst == i.dst && !matches!(o.op, Op::Const(_))))));
+        // cut_outputs leaves every slice instruction in place.
+        let cut = cut_outputs(&f, &|t, _| t.0 != 32);
+        for v in [s0, sum, pos, c] {
+            assert!(cut.function.insts().iter().any(|i| i.dst == Some(v)));
+        }
     }
 
     #[test]

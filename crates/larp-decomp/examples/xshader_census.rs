@@ -58,6 +58,7 @@ struct Row {
     cut_after: Option<usize>,
     cut_channels: usize,
     cut_exports: usize,
+    kept_inv: usize,
 }
 
 struct Lifted {
@@ -150,15 +151,15 @@ fn analyse(c: &[u8], union: Option<&HashMap<Sem, u8>>) -> Row {
         })
         .collect();
     row.user_sgprs = sgprs.len();
-    for (val, after, pruned, folds) in [(0u32, &mut row.zero_after, &mut row.zero_pruned, Some(&mut row.zero_folds)), (u32::MAX, &mut row.ones_after, &mut row.ones_pruned, None)] {
+    let run = |val: u32| {
         let key = Key(sgprs.iter().map(|&n| (ConstRef::UserData { sgpr: n }, val)).collect());
         let s = specialize(f, &key, &NoViews);
-        *after = s.insts_after;
-        *pruned = s.pruned.len();
-        if let Some(fo) = folds {
-            *fo = s.folds.len();
-        }
-    }
+        (s.insts_after, s.pruned.len(), s.folds.len(), s.kept_for_invariance)
+    };
+    let (za, zp, zf, zk) = run(0);
+    let (oa, op, _, ok) = run(u32::MAX);
+    (row.zero_after, row.zero_pruned, row.zero_folds, row.ones_after, row.ones_pruned) = (za, zp, zf, oa, op);
+    row.kept_inv = zk + ok;
     if let Some(union) = union {
         let read = |t: ExpTarget, ch: u8| -> bool {
             if !(32..64).contains(&t.0) {
@@ -288,12 +289,12 @@ fn main() {
     }
     {
         let mut f = std::fs::File::create(&rows_path).expect("csv");
-        writeln!(f, "i,stage,result,dir,fold_after,user_sgprs,zero_after,zero_pruned,zero_folds,ones_after,ones_pruned,cut_after,cut_channels,cut_exports").expect("w");
+        writeln!(f, "i,stage,result,dir,fold_after,user_sgprs,zero_after,zero_pruned,zero_folds,ones_after,ones_pruned,cut_after,cut_channels,cut_exports,kept_for_invariance").expect("w");
         for l in &lines {
             writeln!(f, "{l}").expect("w");
         }
         for i in &crashed {
-            writeln!(f, "{i},,lift crashed (stack overflow),0,0,0,0,0,0,0,0,,0,0").expect("w");
+            writeln!(f, "{i},,lift crashed (stack overflow),0,0,0,0,0,0,0,0,,0,0,0").expect("w");
             done.insert(*i);
         }
     }
@@ -319,9 +320,9 @@ fn main() {
                     let mut g = rows_f.lock().expect("rows");
                     writeln!(
                         g,
-                        "{i},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+                        "{i},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
                         r.stage, r.result, r.dir, r.fold_after, r.user_sgprs, r.zero_after, r.zero_pruned, r.zero_folds, r.ones_after, r.ones_pruned,
-                        r.cut_after.map_or(String::new(), |x| x.to_string()), r.cut_channels, r.cut_exports
+                        r.cut_after.map_or(String::new(), |x| x.to_string()), r.cut_channels, r.cut_exports, r.kept_inv
                     )
                     .expect("w");
                     g.flush().expect("flush");
@@ -357,6 +358,7 @@ fn main() {
             cut_after: v.get(11).and_then(|x| x.parse().ok()),
             cut_channels: n(12),
             cut_exports: n(13),
+            kept_inv: n(14),
         }));
     }
     let mut per: HashMap<&str, [usize; 11]> = HashMap::new();
