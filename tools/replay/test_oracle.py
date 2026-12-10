@@ -245,7 +245,7 @@ class Pictures(unittest.TestCase):
         r = oracle.verdict(Args(base=str(a), cand=str(b), tier="perceptual", out=str(self.root / "v"),
                                 probe_a=str(a), probe_b=str(b)))
         self.assertEqual(r["frames"][1]["verdict"], "REVIEW", r["frames"][1])
-        self.assertEqual(r["frames"][1]["propagated"], ["buffer:0x1000:0:0x0"])
+        self.assertEqual(r["frames"][1]["propagated_unproven"], ["buffer:0x1000:0:0x0"])
         up = ({(1, "s0000"): {RT: "r", BUF: "b"}}, {(1, "s0000"): {RT: "X", BUF: "Y"}})
         for f in ("checkpoints.tsv",):
             (a / f).unlink()
@@ -255,6 +255,21 @@ class Pictures(unittest.TestCase):
         r = oracle.verdict(Args(base=str(a), cand=str(b), tier="perceptual", out=str(self.root / "v2"),
                                 probe_a=str(a), probe_b=str(b)))
         self.assertEqual(r["frames"][1]["verdict"], "FAIL")
+
+    def test_growing_picture_error_over_frames_is_compounding_feedback(self):
+        fa, fb = {}, {}
+        for f in range(8):
+            fa[f] = {PIC: "p%d" % f}
+            fb[f] = {PIC: "q%d" % f}
+        a, b = make_run(self.root, "a", fa), make_run(self.root, "b", fb)
+        for f in range(8):
+            px = self.px.copy()
+            px[8:40, 8:40] *= 1 + 0.004 * 1.6 ** f
+            write_present(a, f, self.px)
+            write_present(b, f, px)
+        r = oracle.verdict(Args(base=str(a), cand=str(b), tier="perceptual", out=str(self.root / "v")))
+        self.assertTrue(r["temporal"]["drift"], r["temporal"])
+        self.assertEqual(r["verdict"], "FAIL")
 
 
 if __name__ == "__main__":

@@ -35,9 +35,14 @@ Exactness tiers (``--tier``; HOME-3054's classes, HOME-3061's thresholds):
   typeless targets, depth twins, anything whose format is unknown) must
   match. Float/unorm colour targets and the picture may differ; the picture
   must pass perc-verify (PASS; REVIEW goes to Rachel's eyes; FAIL never
-  ships). An exact piece that first differs after a colour target differed
-  is reported as propagated (REVIEW), one that differs first FAILs; depth
-  and depth twins FAIL always (geometry).
+  ships). Depth and depth twins FAIL always (geometry). HOME-3054's rulings
+  (2026-12-10): an exact piece may differ only as propagation, i.e. its
+  writer read something that already differed (REVIEW); otherwise it is a
+  translator bug (FAIL). Until the tape gives per-pass read sets, order
+  stands in (an exact piece first differing after a colour target did) and
+  is marked ``propagated-unproven``. Temporal feedback: over the frames,
+  the picture's error must plateau (perc-verify's drift test: sustained
+  growth FAILs; a plateau needs >= 60 frames to be judged).
 - ``fix``: a correctness fix is meant to change output. Nothing is gated on
   equality; the report says what changed, where it first changed (pass,
   draw) and how much. FAIL only on new NaN/Inf in the picture, or when the
@@ -436,6 +441,10 @@ def verdict(args) -> dict:
                      **{k: pic.get(k) for k in ("pixels_changed", "flip_mean", "flip_p99", "flip_max",
                                                 "pq_codes_max", "pq_codes_p999", "nits_abs_max", "new_nonfinite",
                                                 "geometry_shift_tiles", "verdict")}})
+    if tier == "perceptual":
+        rep["temporal"] = temporal(rep["frames"])
+        if rep["temporal"].get("drift"):
+            worst = "FAIL"
     rep["verdict"] = worst
     (out / "verdict.json").write_text(json.dumps(rep, indent=1, default=str))
     with (out / "frames.csv").open("w", newline="") as fh:
@@ -502,7 +511,7 @@ def frame_verdict(fr: int, f: dict, roots: tuple[list[Path], list[Path]], base: 
                 at = pos.get(first_seen.get(k), None)
                 if colour_first is None or at is None or at <= colour_first:
                     exact_first.append(k)
-            r["propagated"] = [key_str(k) for k in classes["exact"] if k not in exact_first]
+            r["propagated_unproven"] = [key_str(k) for k in classes["exact"] if k not in exact_first]
         elif classes["exact"]:
             exact_first = classes["exact"]
         if exact_first:
@@ -514,15 +523,38 @@ def frame_verdict(fr: int, f: dict, roots: tuple[list[Path], list[Path]], base: 
             r["verdict"] = "FAIL"
         elif pv == "FAIL":
             r["verdict"], why = "FAIL", list(pm.get("reasons", []))
-        elif pv == "REVIEW" or r.get("propagated"):
+        elif pv == "REVIEW" or r.get("propagated_unproven"):
             r["verdict"] = "REVIEW"
             why += list(pm.get("reasons", []))
-            if r.get("propagated"):
-                why.append(f"exact pieces differ downstream of colour: {len(r['propagated'])}")
+            if r.get("propagated_unproven"):
+                why.append(f"propagated-unproven: exact pieces differ after colour did (order only, no read sets): "
+                           f"{len(r['propagated_unproven'])}")
         else:
             r["verdict"] = "PASS"
     r["why"] = why
     return r
+
+
+PLATEAU_FRAMES = 60
+
+
+def temporal(frames: dict) -> dict:
+    """The picture's error over the frames (an EXACT frame is 0): sustained growth means compounding
+    temporal feedback (FAIL); a plateau is judged only over >= 60 frames."""
+    rows = [{"flip_mean": (f.get("picture_metrics") or {}).get("flip_mean", 0.0) or 0.0}
+            for _, f in sorted(frames.items(), key=lambda x: int(x[0]))]
+    if len(rows) < 4 or not any(r["flip_mean"] for r in rows):
+        return {"frames": len(rows), "judged": False, "note": "no picture error to follow"}
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "perc-verify"))
+    try:
+        import perc_verify as pv  # noqa: E402  (HOME-3061)
+    except ImportError as e:
+        return {"frames": len(rows), "judged": False, "note": f"no numpy: {e}"}
+    d = pv.drift(rows)
+    d["judged"] = bool(d["drift"]) or len(rows) >= PLATEAU_FRAMES
+    if not d["judged"]:
+        d["note"] = f"no growth seen, but a plateau needs >= {PLATEAU_FRAMES} frames"
+    return d
 
 
 def render_md(rep: dict) -> str:
@@ -555,6 +587,10 @@ def render_md(rep: dict) -> str:
             where = str(fd["checkpoint"])
         L.append(f"| {fr} | {f['verdict']} | {nd} | {f.get('picture') or '-'} | {flip} | "
                  f"{pm.get('pq_codes_max', '-') if pm else '-'} | {pm.get('nits_abs_max', '-') if pm else '-'} | {where} |")
+    t = rep.get("temporal")
+    if t:
+        L += ["", f"Temporal (picture error over frames): drift={t.get('drift')} judged={t.get('judged')} "
+                  f"rho={t.get('spearman_rho', '-')} growth={t.get('growth', '-')} {t.get('note', '')}"]
     bad = {fr: f["why"] for fr, f in rep["frames"].items() if f.get("why")}
     if bad:
         L += ["", "## Why"] + [f"- frame {fr}: " + "; ".join(map(str, w)) for fr, w in bad.items()]

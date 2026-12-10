@@ -33,8 +33,13 @@ and the probe (`crates/larp-gpu/src/replay/probe.rs`).
 | tier | for | passes when |
 |---|---|---|
 | `exact` | refactors, perf, translator rewrites meant to be bit-exact | every hash of every frame equal (EXACT) |
-| `perceptual` | `LARP_PERCEPTUAL` (HOME-3054) | depth/twins and buffers/int/typeless targets equal; float colour may differ; picture passes perc-verify (PASS), REVIEW → Rachel's eyes; an exact piece differing only after a colour target did is REVIEW (propagated), before it FAIL |
+| `perceptual` | `LARP_PERCEPTUAL` (HOME-3054) | depth/twins and buffers/int/typeless targets equal; float colour may differ; picture passes perc-verify (PASS), REVIEW → Rachel's eyes; an exact piece differing only after a colour target did is REVIEW `propagated-unproven` (order stands in for read sets), before it FAIL; the picture's error over frames must plateau (growth FAILs) |
 | `fix` | correctness fixes meant to change output | never gated on equality: CHANGED with where and how much; FAIL on new NaN/Inf |
+
+HOME-3054's rulings not yet implemented (they need facts the tape does not give yet): typeless pieces become
+`depth` with any DSV/depth view and `colour` when every view is a colour format; propagation proven by the
+writer's read set; a propagated buffer used as indirect args/counts, index/vertex buffer or predication/query
+source FAILs; temporal history found by read-before-write across frames, with the plateau test on those.
 
 Thresholds are perc-verify's (`THRESHOLDS` in `tools/perc-verify/perc_verify.py`; owner HOME-3054).
 `frames.csv` per capture is the dataset for tuning them.
