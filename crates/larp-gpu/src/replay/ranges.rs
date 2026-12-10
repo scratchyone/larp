@@ -721,12 +721,14 @@ mod tests {
     #[test]
     fn blocks_are_held_given_up_and_a_taken_one_is_named() {
         use windows_sys::Win32::System::Memory::{
-            MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_NOACCESS, VirtualAlloc, VirtualFree, VirtualQuery,
+            MEM_RELEASE, MEM_RESERVE, MEM_TOP_DOWN, MEMORY_BASIC_INFORMATION, PAGE_NOACCESS, VirtualAlloc, VirtualFree,
+            VirtualQuery,
         };
         // Three free 64 KiB-aligned blocks: reserve a span, then let it go.
         let span = 4 * GRANULE;
         // SAFETY: a reservation of ours, released at once.
-        let base = unsafe { VirtualAlloc(std::ptr::null(), span, MEM_RESERVE, PAGE_NOACCESS) } as usize;
+        // (Top down: away from where the heaps grow while the test runs.)
+        let base = unsafe { VirtualAlloc(std::ptr::null(), span, MEM_RESERVE | MEM_TOP_DOWN, PAGE_NOACCESS) } as usize;
         assert_ne!(base, 0);
         // SAFETY: ours.
         unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
@@ -735,7 +737,8 @@ mod tests {
         let file = dir.join("ranges.tsv");
         std::fs::write(&file, format!("{:#x}\t{:#x}\tw\n{:#x}\t{:#x}\t-\n", base, GRANULE, base + 2 * GRANULE, GRANULE)).unwrap();
         let path: Vec<u16> = file.as_os_str().encode_wide_nul();
-        assert_eq!(reserve_file(&path), Ok(2));
+        let first = reserve_file(&path);
+        assert_eq!(first, Ok(2), "{}", first.map_or_else(|f| failure_text(&f, &file), |_| String::new()));
         let state = |at: usize| {
             let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
             // SAFETY: a query into a local.
