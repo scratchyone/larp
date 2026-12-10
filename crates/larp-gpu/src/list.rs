@@ -3089,7 +3089,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
         let _orders = if fusion {
             // SAFETY: the title passes one of our lists.
             let state = unsafe { &(*this.cast::<List>()).state };
-            let mut owe = |o: crate::barriers::Owe<'_>| state.lock().unwrap_or_else(|e| e.into_inner()).owe(list, o);
+            let mut owe = |o: crate::barriers::Owe<'_>| state.lock().owe(list, o);
             crate::barriers::title_groups(list, count, groups, Some(&mut owe))
         } else {
             crate::barriers::title_groups(list, count, groups, None)
