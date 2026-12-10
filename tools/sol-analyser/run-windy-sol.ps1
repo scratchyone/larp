@@ -1,4 +1,5 @@
 <#
+# WITHDRAWN 2026-12-10: device-wide GPU-metrics sampling coincided with a GPU hang (0x887A0006) on a live larp.exe. Do not run it against larp; use gpuprof counters mode instead.
 .SYNOPSIS
   One speed-of-light sample: Nsight Systems GPU Metrics (gb20x-top) around one
   larp gpuprof capture. Rides on a boot that is already in the world: no
