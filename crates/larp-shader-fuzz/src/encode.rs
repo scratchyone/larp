@@ -19,6 +19,24 @@
 //! drift from it); register-file, implicit-register and modifier rules are
 //! from the RDNA ISA reference and are cross-checked against LLVM's
 //! disassembler by `encode-llvm-check`.
+//!
+//! Cross-check with LLVM (`encode-llvm-check 256 out` then
+//! `scripts/encode_llvm_check.py out - gfx1030 out/not_rdna2.tsv`, LLVM 18):
+//! every opcode with random legal operands, wave32 and wave64, must
+//! disassemble as exactly one instruction of the same length and name.
+//! Known differences, all documented in [`OpShape`]:
+//! - [`rdna2`] is false for 105 GFX10.1-only opcodes larp's Mesa table also
+//!   names (scalar stores/atomics, DS `_src2_`, `v_mac_f32`, `v_mad_f32`,
+//!   `v_madmk/madak_f32`, `v_mul_lo_i32`...; LLVM accepts them on gfx1010)
+//!   and 6 LLVM does not know on GFX10 (`ds_gws_init/barrier/sema_br`,
+//!   which LLVM encodes with data0 in the ADDR field where larp reads
+//!   DATA0; `buffer_{load,store}_format_d16_hi_x`; `s_mov_fed_b32`).
+//! - [`rdna2_name`]: gfx1030 calls `v_mac_legacy_f32`/`v_mad_legacy_f32`
+//!   `v_fmac_legacy_f32`/`v_fma_legacy_f32` (fused).
+//! - LLVM always reads a MIMG resource as 256-bit (it ignores `r128`), and
+//!   reads `image_gather4*` `d16` data as a 128-bit register class, so
+//!   `v253`+ data is out of range for it; `s_atc_probe_buffer` larp reads
+//!   with a 64-bit base where LLVM wants 128-bit.
 
 mod tables;
 
@@ -65,10 +83,14 @@ const VOP2_ONLY: &[&str] = &[
     "v_madak_f16",
     "v_fmamk_f16",
     "v_fmaak_f16",
+    // No VOP3 form in LLVM for GFX10 either.
+    "v_dot2c_f32_f16",
+    "v_dot4c_i32_i8",
+    "v_pk_fmac_f16",
 ];
 
 /// VOP1 opcodes with no VOP3 (e64) form.
-const VOP1_ONLY: &[&str] = &["v_swap_b32", "v_swaprel_b32"];
+const VOP1_ONLY: &[&str] = &["v_swap_b32", "v_swaprel_b32", "v_readfirstlane_b32"];
 
 fn table(encoding: Encoding) -> &'static [(u16, &'static str)] {
     use tables::*;
@@ -458,8 +480,7 @@ fn pack(encoding: Encoding, op: u16, name: &str, fields: &Fields) -> Result<Vec<
                 return Err("buffer soffset cannot be a literal".into());
             }
             let soff = src8(soffset, &mut lit)?;
-            let common0 = 0u32
-                | u32::from(cache.dlc) << 15
+            let common0 = u32::from(cache.dlc) << 15
                 | u32::from(cache.glc) << 14
                 | u32::from(*idxen) << 13
                 | u32::from(*offen) << 12
@@ -908,7 +929,14 @@ fn template_words(encoding: Encoding, op: u16, name: &str) -> Vec<u32> {
             vec![w0, w1]
         }
         Encoding::Vintrp => vec![0x32 << 26 | op << 16 | 8],
-        Encoding::Ds => vec![0x36 << 26 | op << 18, 24 << 16 | 16 << 8 | 8],
+        Encoding::Ds => {
+            // GWS and ordered-count instructions always address GDS.
+            let gds = name.starts_with("ds_gws") || name == "ds_ordered_count";
+            vec![
+                0x36 << 26 | op << 18 | u32::from(gds) << 17,
+                24 << 16 | 16 << 8 | 8,
+            ]
+        }
         Encoding::Mubuf => vec![
             0x38 << 26 | (op >> 7) << 25 | (op & 0x7F) << 18,
             u32::from(code::ZERO) << 24 | 8,
@@ -927,7 +955,12 @@ fn template_words(encoding: Encoding, op: u16, name: &str) -> Vec<u32> {
                 1
             };
             vec![
-                0x3C << 26 | (op & 0x7F) << 18 | u32::from(bvh) << 15 | dmask << 8 | op >> 7,
+                0x3C << 26
+                    | (op & 0x7F) << 18
+                    | u32::from(bvh) << 15
+                    | u32::from(bvh) << 12
+                    | dmask << 8
+                    | op >> 7,
                 2 << 21 | 8,
             ]
         }
@@ -1180,12 +1213,22 @@ pub struct OpShape {
     pub opsel: u8,
     pub neg_hi: u8,
     pub opsel_hi: u8,
+    /// SDWA: sources that may be sign-extended (`Sdwa::sext`).
+    pub sext: u8,
     pub clamp: bool,
     pub omod: bool,
     /// Scalar values (distinct SGPRs, literal) a VALU instruction may read.
     pub constant_bus: u8,
     pub imm: Imm,
     pub mem: Option<Mem>,
+    /// Exists on RDNA2 (gfx1030, LLVM 18). False for the GFX10.1-only
+    /// opcodes larp's Mesa-derived table also names (scalar stores and
+    /// atomics, DS `_src2_`, `v_mac_f32`/`v_mad_f32`...) and for the few
+    /// LLVM does not know on GFX10 at all; see [`rdna2`].
+    pub rdna2: bool,
+    /// The name LLVM gives this opcode on gfx1030 when it differs from
+    /// larp's (GFX10.3 made the legacy MAD/MAC fused).
+    pub rdna2_name: Option<&'static str>,
     /// A valid instance (wave32 lane masks; see [`template`] for wave64).
     pub template: Fields,
 }
@@ -1256,6 +1299,14 @@ fn types(name: &str) -> (Ty, Ty) {
             return (d, s);
         }
     }
+    if parts.len() >= 4 {
+        // v_frexp_exp_i32_f32, v_dot2_f32_f16, v_mad_u64_u32...
+        let d = Ty::from_token(parts[parts.len() - 2]);
+        let s = Ty::from_token(parts[parts.len() - 1]);
+        if d != Ty::None && s != Ty::None {
+            return (d, s);
+        }
+    }
     let t = Ty::from_token(parts.last().copied().unwrap_or(""));
     (t, t)
 }
@@ -1274,7 +1325,8 @@ fn sopp_imm(name: &str) -> Imm {
         | "s_wakeup"
         | "s_icache_inv"
         | "s_ttracedata"
-        | "s_dcache_inv" => Imm::None,
+        | "s_dcache_inv"
+        | "s_wait_idle" => Imm::None,
         _ => Imm::Simm16,
     }
 }
@@ -1306,11 +1358,14 @@ pub fn shape(encoding: Encoding, name: &str) -> OpShape {
         opsel: 0,
         neg_hi: 0,
         opsel_hi: 0,
+        sext: 0,
         clamp: false,
         omod: false,
         constant_bus: 0,
         imm: Imm::None,
         mem: None,
+        rdna2: rdna2(encoding, name),
+        rdna2_name: rdna2_name(name),
         template: template.clone(),
     };
     if SCC_READERS.contains(&name) {
@@ -1618,7 +1673,7 @@ fn valu_shape(s: &mut OpShape, v: &Valu) {
     }
     let n = v.src.len() as u8;
     let all = (1u8 << n) - 1;
-    let float = s.src_ty.is_float() || s.dst_ty.is_float();
+    let fsrc = float_srcs(name, &v.src);
     s.constant_bus = match enc {
         Encoding::Vop3 | Encoding::Vop3p => {
             if matches!(name, "v_lshlrev_b64" | "v_lshrrev_b64" | "v_ashrrev_i64") {
@@ -1648,41 +1703,149 @@ fn valu_shape(s: &mut OpShape, v: &Valu) {
                         | "v_fmac_f32"
                         | "v_fmac_f16"
                         | "v_fmac_legacy_f32"
+                        | "v_mac_legacy_f32"
                         | "v_pipeflush"
                 );
             s.dpp = plain && !compare;
             s.sdwa = plain;
-            if float {
-                // Input modifiers in the SDWA/DPP forms.
-                s.neg = all.min(3);
-                s.abs = all.min(3);
-            }
+            // Input modifiers of the SDWA/DPP forms: neg/abs on float
+            // sources, sext (SDWA) on integer ones.
+            s.neg = fsrc & 3;
+            s.abs = fsrc & 3;
+            s.sext = !fsrc & all & 3;
             s.clamp = enc != Encoding::Vopc;
-            s.omod = float && enc != Encoding::Vopc;
+            // The VOP3 form's output modifier (SDWA on GFX10 has none).
+            s.omod = s.dst_ty.is_float() && !s.dst_ty.is_16bit() && enc != Encoding::Vopc;
         }
         Encoding::Vop3 => {
             let vop3b = VOP3B.contains(&name);
-            if float {
-                s.neg = all;
-                if !vop3b {
-                    s.abs = all;
-                }
-                s.omod = !s.dst_ty.is_16bit() && !compare;
+            s.neg = fsrc;
+            if !vop3b {
+                s.abs = fsrc;
             }
-            s.clamp = true;
+            s.omod = s.dst_ty.is_float() && !s.dst_ty.is_16bit() && !compare;
+            s.clamp = (s.dst_ty.is_float() && !compare)
+                || (compare && s.src_ty.is_float() && !name.contains("class"))
+                || INT_CLAMP.contains(&name);
             if !vop3b && (s.src_ty.is_16bit() || s.dst_ty.is_16bit()) {
                 s.opsel = all | 8;
             }
         }
         Encoding::Vop3p => {
-            s.neg = all;
-            s.neg_hi = all;
+            s.neg = fsrc;
+            s.neg_hi = fsrc;
             s.opsel = all;
             s.opsel_hi = all;
             s.clamp = true;
         }
         _ => {}
     }
+}
+
+/// Whether `name` in `encoding` exists on RDNA2 (gfx1030), per LLVM 18's
+/// disassembler (scripts/encode_llvm_check.py, every opcode tried with
+/// random legal operands on gfx1030 and gfx1010).
+pub fn rdna2(encoding: Encoding, name: &str) -> bool {
+    let gfx10_1_only = match encoding {
+        Encoding::Ds => name.contains("_src2_"),
+        Encoding::Smem => {
+            [
+                "s_atomic_",
+                "s_buffer_atomic_",
+                "s_store_",
+                "s_buffer_store_",
+                "s_scratch_",
+                "s_dcache_discard",
+            ]
+            .iter()
+            .any(|p| name.starts_with(p))
+                || matches!(name, "s_dcache_wb" | "s_get_waveid_in_workgroup")
+        }
+        Encoding::Vop2 => matches!(name, "v_mac_f32" | "v_madak_f32" | "v_madmk_f32"),
+        Encoding::Vop3 => matches!(name, "v_mac_f32" | "v_mad_f32" | "v_mul_lo_i32"),
+        _ => false,
+    };
+    // Unknown to LLVM on GFX10. The GWS ones LLVM encodes with data0 in
+    // the ADDR field (bits 7:0), where larp reads it from DATA0 (15:8).
+    let llvm_unknown = matches!(
+        name,
+        "ds_gws_init"
+            | "ds_gws_barrier"
+            | "ds_gws_sema_br"
+            | "buffer_load_format_d16_hi_x"
+            | "buffer_store_format_d16_hi_x"
+            | "s_mov_fed_b32"
+    );
+    !gfx10_1_only && !llvm_unknown
+}
+
+/// LLVM's gfx1030 name for an opcode larp names differently.
+pub fn rdna2_name(name: &str) -> Option<&'static str> {
+    match name {
+        "v_mac_legacy_f32" => Some("v_fmac_legacy_f32"),
+        "v_mad_legacy_f32" => Some("v_fma_legacy_f32"),
+        _ => None,
+    }
+}
+
+/// Integer VOP3 opcodes that take `clamp` (saturate), per LLVM's GFX10
+/// definitions; float opcodes all do.
+const INT_CLAMP: &[&str] = &[
+    "v_add_co_ci_u32",
+    "v_add_co_u32",
+    "v_add_nc_i16",
+    "v_add_nc_i32",
+    "v_add_nc_u16",
+    "v_add_nc_u32",
+    "v_mad_i16",
+    "v_mad_i32_i16",
+    "v_mad_i32_i24",
+    "v_mad_i64_i32",
+    "v_mad_u16",
+    "v_mad_u32_u16",
+    "v_mad_u32_u24",
+    "v_mad_u64_u32",
+    "v_max3_i16",
+    "v_max3_u16",
+    "v_med3_i16",
+    "v_med3_u16",
+    "v_min3_i16",
+    "v_min3_u16",
+    "v_mqsad_pk_u16_u8",
+    "v_mqsad_u32_u8",
+    "v_msad_u8",
+    "v_mul_i32_i24",
+    "v_mul_u32_u24",
+    "v_qsad_pk_u16_u8",
+    "v_sad_hi_u8",
+    "v_sad_u16",
+    "v_sad_u32",
+    "v_sad_u8",
+    "v_sub_co_ci_u32",
+    "v_sub_co_u32",
+    "v_sub_nc_i16",
+    "v_sub_nc_i32",
+    "v_sub_nc_u16",
+    "v_sub_nc_u32",
+    "v_subrev_co_ci_u32",
+    "v_subrev_co_u32",
+    "v_subrev_nc_u32",
+];
+
+/// Mask of the sources that take float input modifiers (neg/abs).
+fn float_srcs(name: &str, src: &[Operand]) -> u8 {
+    let (_, src_ty) = types(name);
+    let float = src_ty.is_float() || name == "v_cndmask_b32" || name.starts_with("v_fma_mix");
+    let mut mask = 0;
+    for (i, o) in src.iter().enumerate() {
+        let int_arg = i >= 1
+            && (name.contains("class") || name.contains("ldexp") || name.contains("trig_preop"));
+        let carry = i == 2 && name == "v_cndmask_b32";
+        if float && !int_arg && !carry && !matches!(o, Operand::Literal(_) | Operand::Attr { .. }) {
+            mask |= 1 << i;
+        }
+    }
+    mask
 }
 
 /// Address dwords larp expects for `image_*` opcode `name` at `dim`/`a16`
@@ -1709,14 +1872,14 @@ impl Rng {
     pub fn new(seed: u64) -> Rng {
         Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
     }
-    pub fn next(&mut self) -> u64 {
+    pub fn next_u64(&mut self) -> u64 {
         self.0 ^= self.0 >> 12;
         self.0 ^= self.0 << 25;
         self.0 ^= self.0 >> 27;
         self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
     }
     pub fn below(&mut self, n: u32) -> u32 {
-        (self.next() >> 32) as u32 % n.max(1)
+        (self.next_u64() >> 32) as u32 % n.max(1)
     }
     pub fn chance(&mut self, num: u32, den: u32) -> bool {
         self.below(den) < num
@@ -1807,7 +1970,7 @@ fn rand_operand(rng: &mut Rng, slot: &Slot, lit: &mut Option<u32>, bus: &mut u8)
         2 => Operand::Const(rand_const(rng)),
         _ => {
             *bus = bus.saturating_sub(1);
-            let v = *lit.get_or_insert_with(|| rng.next() as u32);
+            let v = *lit.get_or_insert_with(|| rng.next_u64() as u32);
             Operand::Literal(v)
         }
     }
@@ -1845,7 +2008,7 @@ pub fn random_fields(shape: &OpShape, rng: &mut Rng, wave64: bool) -> Fields {
                 .zip(&shape.src)
                 .map(|(o, slot)| {
                     if let Operand::Literal(_) = o {
-                        Operand::Literal(rng.next() as u32)
+                        Operand::Literal(rng.next_u64() as u32)
                     } else {
                         rand_operand(rng, slot, &mut lit, &mut bus)
                     }
@@ -1854,21 +2017,21 @@ pub fn random_fields(shape: &OpShape, rng: &mut Rng, wave64: bool) -> Fields {
             Fields::Sop {
                 dst: dst.map(|d| reg(rng, &d)),
                 src,
-                imm: imm.map(|_| rng.next() as u16),
+                imm: imm.map(|_| rng.next_u64() as u16),
             }
         }
         Fields::Sopp { .. } => Fields::Sopp {
             imm: if shape.imm == Imm::None {
                 0
             } else {
-                rng.next() as u16
+                rng.next_u64() as u16
             },
         },
         Fields::Smem { data, base, .. } => {
             let b = match base {
                 Operand::Scalar { dwords, .. } => {
-                    let mut c = rand_sgpr(rng, 2);
-                    if c % 2 != 0 {
+                    let mut c = rand_sgpr(rng, dwords);
+                    if !c.is_multiple_of(dwords.min(4)) {
                         c = 0;
                     }
                     Operand::Scalar { code: c, dwords }
@@ -1878,7 +2041,7 @@ pub fn random_fields(shape: &OpShape, rng: &mut Rng, wave64: bool) -> Fields {
             Fields::Smem {
                 data: data.map(|d| reg(rng, &d)),
                 base: b,
-                offset: (rng.next() as i32) >> 11,
+                offset: (rng.next_u64() as i32) >> 11,
                 soffset: if rng.chance(1, 2) {
                     Operand::Scalar {
                         code: code::NULL,
@@ -1913,19 +2076,26 @@ pub fn random_fields(shape: &OpShape, rng: &mut Rng, wave64: bool) -> Fields {
                 o => o,
             },
         },
+        Fields::Ds { .. } if shape.name == "ds_nop" => base,
         Fields::Ds {
             dst, addr, data, ..
         } => Fields::Ds {
             dst: dst.map(|d| reg(rng, &d)),
             addr: addr.map(|a| reg(rng, &a)),
             data: data.iter().map(|d| reg(rng, d)).collect(),
-            offset0: rng.next() as u8,
-            offset1: rng.next() as u8,
-            gds: rng.chance(1, 4),
+            offset0: rng.next_u64() as u8,
+            offset1: rng.next_u64() as u8,
+            gds: match shape.name {
+                n if n.starts_with("ds_gws") || n == "ds_ordered_count" => true,
+                "ds_permute_b32" | "ds_bpermute_b32" => false,
+                _ => rng.chance(1, 4),
+            },
         },
+        Fields::Buffer { .. } if shape.name.ends_with("_inv") => base,
         Fields::Buffer {
             data, format, lds, ..
         } => {
+            let atomic = shape.mem.is_some_and(|m| m.atomic);
             let (offen, idxen) = (rng.chance(1, 2), rng.chance(1, 2));
             let tfe = data.is_some() && shape.mem.is_some_and(|m| m.load) && rng.chance(1, 4);
             let data = data.map(|d| {
@@ -1943,7 +2113,7 @@ pub fn random_fields(shape: &OpShape, rng: &mut Rng, wave64: bool) -> Fields {
                     dwords: aw,
                 },
                 rsrc: Operand::Scalar {
-                    code: rand_sgpr(rng, 4) & !3,
+                    code: rand_sgpr(rng, 4),
                     dwords: 4,
                 },
                 soffset: match rng.below(3) {
@@ -1963,7 +2133,10 @@ pub fn random_fields(shape: &OpShape, rng: &mut Rng, wave64: bool) -> Fields {
                 format: format.map(|_| rng.below(128) as u8),
                 lds: lds && false,
                 tfe,
-                cache: cache(rng),
+                cache: Cache {
+                    dlc: !atomic && rng.chance(1, 2),
+                    ..cache(rng)
+                },
             }
         }
         Fields::Image {
@@ -1976,7 +2149,13 @@ pub fn random_fields(shape: &OpShape, rng: &mut Rng, wave64: bool) -> Fields {
             let name = shape.name;
             let bvh = name.starts_with("image_bvh");
             let a16 = rng.chance(1, 3);
-            let dim = if bvh { 0 } else { rng.below(8) as u8 };
+            // Sampling (and LOD queries) take no MSAA dims (6, 7).
+            let sampled = sampler.is_some();
+            let dim = if bvh {
+                0
+            } else {
+                rng.below(if sampled { 6 } else { 8 }) as u8
+            };
             let count = image_addr_dwords(name, dim, a16).unwrap_or(1);
             let dmask = if bvh {
                 dmask
@@ -1990,7 +2169,9 @@ pub fn random_fields(shape: &OpShape, rng: &mut Rng, wave64: bool) -> Fields {
             let d16 = !bvh
                 && !shape.mem.is_some_and(|m| m.atomic)
                 && rng.chance(1, 4)
-                && !name.contains("get_resinfo");
+                && !name.contains("get_resinfo")
+                && !name.contains("_pck")
+                && name != "image_get_lod";
             let (tfe, lwe) = if bvh {
                 (false, false)
             } else {
@@ -2031,7 +2212,9 @@ pub fn random_fields(shape: &OpShape, rng: &mut Rng, wave64: bool) -> Fields {
                 },
                 addr,
                 rsrc: Operand::Scalar {
-                    code: rand_sgpr(rng, 4) & !3,
+                    // In range as 8 dwords even with r128: LLVM's GFX10
+                    // disassembler always reads a 256-bit resource.
+                    code: rand_sgpr(rng, 8),
                     dwords: if r128 { 4 } else { 8 },
                 },
                 sampler: sampler.map(|_| Operand::Scalar {
@@ -2040,13 +2223,13 @@ pub fn random_fields(shape: &OpShape, rng: &mut Rng, wave64: bool) -> Fields {
                 }),
                 dmask,
                 dim,
-                unorm: rng.chance(1, 2),
+                unorm: bvh || rng.chance(1, 2),
                 r128,
                 a16,
                 d16,
                 tfe,
                 lwe,
-                cache: cache(rng),
+                cache: if bvh { Cache::default() } else { cache(rng) },
             }
         }
         Fields::Flat {
@@ -2060,7 +2243,7 @@ pub fn random_fields(shape: &OpShape, rng: &mut Rng, wave64: bool) -> Fields {
                 if use_saddr {
                     let w = slot_width(&s);
                     let mut c = rand_sgpr(rng, w);
-                    if c == code::NULL || (w == 2 && c % 2 != 0) {
+                    if c == code::NULL || (w == 2 && !c.is_multiple_of(2)) {
                         c = 0;
                     }
                     Operand::Scalar { code: c, dwords: w }
@@ -2146,9 +2329,13 @@ pub fn random_fields(shape: &OpShape, rng: &mut Rng, wave64: bool) -> Fields {
                 }
             }
             Fields::Exp {
-                target: rng.pick(&[
-                    0u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 13, 14, 15, 20, 21, 22, 23, 24,
-                ]),
+                // mrt0-7, mrtz, null, pos0-3, prim, param0-31.
+                target: match rng.below(4) {
+                    0 => rng.below(10) as u8,
+                    1 => 12 + rng.below(4) as u8,
+                    2 => 20,
+                    _ => 32 + rng.below(32) as u8,
+                },
                 src,
                 compr,
                 done: rng.chance(1, 2),
@@ -2204,7 +2391,7 @@ fn random_valu(shape: &OpShape, base: Valu, rng: &mut Rng, wave64: bool) -> Valu
                 slot = Slot::vgpr(slot.dwords);
             }
             if matches!(o, Operand::Literal(_)) {
-                let x = *lit.get_or_insert_with(|| rng.next() as u32);
+                let x = *lit.get_or_insert_with(|| rng.next_u64() as u32);
                 return Operand::Literal(x);
             }
             if form == 1 {
@@ -2215,35 +2402,34 @@ fn random_valu(shape: &OpShape, base: Valu, rng: &mut Rng, wave64: bool) -> Valu
         })
         .collect();
     // A literal madmk/madak K and src0 literal must agree: already shared.
-    if let Some(d) = shape.dst {
-        if d.fixed.is_none() {
-            v.dst = Some(match v.dst.unwrap() {
-                Operand::Scalar { dwords, .. } => {
-                    let mut c = rand_sgpr(rng, dwords);
-                    if c == code::NULL && !rng.chance(1, 2) {
-                        c = 0;
-                    }
-                    Operand::Scalar { code: c, dwords }
+    if let Some(d) = shape.dst
+        && d.fixed.is_none()
+    {
+        v.dst = Some(match v.dst.unwrap() {
+            Operand::Scalar { dwords, .. } => {
+                let mut c = rand_sgpr(rng, dwords);
+                if c == code::NULL && !rng.chance(1, 2) {
+                    c = 0;
                 }
-                Operand::Vector { dwords, .. } => Operand::Vector {
-                    reg: rand_vgpr(rng, dwords),
-                    dwords,
-                },
-                o => o,
-            });
-        }
-    }
-    if let Some(c) = shape.carry {
-        if c.fixed.is_none() {
-            if let Some(Operand::Scalar { dwords, .. }) = v.carry {
-                v.carry = Some(Operand::Scalar {
-                    code: rand_sgpr(rng, dwords),
-                    dwords,
-                });
+                Operand::Scalar { code: c, dwords }
             }
-        }
+            Operand::Vector { dwords, .. } => Operand::Vector {
+                reg: rand_vgpr(rng, dwords),
+                dwords,
+            },
+            o => o,
+        });
     }
-    let m = |rng: &mut Rng, mask: u8| (rng.next() as u8) & mask;
+    if let Some(c) = shape.carry
+        && c.fixed.is_none()
+        && let Some(Operand::Scalar { dwords, .. }) = v.carry
+    {
+        v.carry = Some(Operand::Scalar {
+            code: rand_sgpr(rng, dwords),
+            dwords,
+        });
+    }
+    let m = |rng: &mut Rng, mask: u8| (rng.next_u64() as u8) & mask;
     v.neg = m(rng, shape.neg);
     v.abs = m(rng, shape.abs);
     v.clamp = shape.clamp && rng.chance(1, 4);
@@ -2264,11 +2450,11 @@ fn random_valu(shape: &OpShape, base: Valu, rng: &mut Rng, wave64: bool) -> Valu
                 dst_sel: if compare { 6 } else { rng.below(7) as u8 },
                 dst_unused: if compare { 0 } else { rng.below(3) as u8 },
                 src_sel: [rng.below(7) as u8, rng.below(7) as u8],
-                sext: m(rng, 3),
+                sext: m(rng, shape.sext),
             });
+            v.omod = 0;
             if compare {
                 v.clamp = false;
-                v.omod = 0;
                 if !shape.name.starts_with("v_cmpx") && rng.chance(1, 2) {
                     let lanes = if wave64 { 2 } else { 1 };
                     v.dst = Some(Operand::Scalar {
@@ -2387,6 +2573,16 @@ mod tests {
             failures.len(),
             failures.join("\n")
         );
+    }
+
+    #[test]
+    fn rdna2_opcode_counts() {
+        let not: Vec<_> = opcodes()
+            .iter()
+            .filter(|&&(e, _, n)| !rdna2(e, n))
+            .collect();
+        assert_eq!(not.len(), 111, "{not:?}");
+        assert_eq!(opcodes().len(), 1542);
     }
 
     #[test]

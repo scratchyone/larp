@@ -2,7 +2,7 @@
 //! Writes random legal instances of every opcode larp decodes, encoded with
 //! `encode`, for an independent cross-check with LLVM's disassembler
 //! (scripts/encode_llvm_check.py): `<out>/cases.tsv` (id, encoding, form,
-//! name, wave64, words, larp's text) and `<out>/llvm.s` (each case's dwords
+//! name, wave64, words, larp's text) and `<out>/llvm-w32.s`/`llvm-w64.s` (each case's dwords
 //! under a `case_<id>` label, for llvm-mc -filetype=obj and llvm-objdump).
 use std::fmt::Write as _;
 
@@ -14,10 +14,15 @@ fn main() {
     let per: u32 = a.get(1).and_then(|s| s.parse().ok()).unwrap_or(64);
     let out = std::path::PathBuf::from(a.get(2).map_or("encode-llvm", String::as_str));
     std::fs::create_dir_all(&out).expect("out dir");
-    let (mut tsv, mut mc) = (String::new(), String::from(".text\n"));
+    let mut tsv = String::new();
+    let mut not_rdna2 = String::new();
+    let mut mc = [String::from(".text\n"), String::from(".text\n")];
     let (mut id, mut failed) = (0u32, 0u32);
     for &(enc, op, name) in encode::opcodes() {
         let shape = encode::shape(enc, name);
+        if !shape.rdna2 {
+            writeln!(not_rdna2, "{enc:?}\t{name}").unwrap();
+        }
         let mut rng = Rng::new(0x5EED ^ u64::from(op) << 8 ^ enc as u64);
         for i in 0..per {
             let wave64 = i % 2 == 1;
@@ -57,12 +62,19 @@ fn main() {
             )
             .unwrap();
             let longs: Vec<String> = words.iter().map(|w| format!("0x{w:08x}")).collect();
-            writeln!(mc, "case_{id}:\n.long {}", longs.join(",")).unwrap();
+            writeln!(
+                mc[usize::from(wave64)],
+                "case_{id}:\n.long {}",
+                longs.join(",")
+            )
+            .unwrap();
             id += 1;
         }
     }
     std::fs::write(out.join("cases.tsv"), tsv).expect("write");
-    std::fs::write(out.join("llvm.s"), mc).expect("write");
+    std::fs::write(out.join("not_rdna2.tsv"), not_rdna2).expect("write");
+    std::fs::write(out.join("llvm-w32.s"), &mc[0]).expect("write");
+    std::fs::write(out.join("llvm-w64.s"), &mc[1]).expect("write");
     eprintln!(
         "{id} cases, {} opcodes, {failed} encode failures",
         encode::opcodes().len()
