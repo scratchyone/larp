@@ -38,6 +38,7 @@ fn part<'a>(container: &'a [u8], fourcc: &[u8; 4]) -> Option<&'a [u8]> {
 #[test]
 fn every_compute_program_has_a_node() {
     let out = std::env::var_os("LARP_NODE_OUT").map(std::path::PathBuf::from);
+    let mut sized = false;
     for (name, kind, threads, wave64) in cases() {
         // A console wave64 program on a host of 32-lane waves: the host
         // program requires waves of 32 (the node's ranged wave size).
@@ -54,11 +55,13 @@ fn every_compute_program_has_a_node() {
         assert_eq!(part(&shader.dxil, b"SFI0"), part(&node, b"SFI0"), "{name}: the same features");
         let psv = part(&shader.dxil, b"PSV0").unwrap();
         // PSV0 runtime info (after its size word): the minimum wave lane
-        // count at byte 16.
+        // count at byte 16, 0 for any. The node's RDAT function record
+        // carries it in its twelfth word (minimum and maximum lanes).
         let lanes = u32::from_le_bytes(psv[20..24].try_into().unwrap());
-        if wave64 {
-            assert_eq!(lanes, 32, "{name}: a host wave size of 32");
-        }
+        let function = rdat_part(rdat, 4).expect("function table");
+        let word = u32::from_le_bytes(function[8 + 44..8 + 48].try_into().unwrap());
+        assert_eq!(word & 0xFFFF, lanes | lanes << 8, "{name}: the wave size");
+        sized |= lanes != 0;
         if let Some(dir) = &out {
             std::fs::create_dir_all(dir).unwrap();
             std::fs::write(dir.join(format!("{name}.cs.dxil")), &shader.dxil).unwrap();
@@ -70,6 +73,15 @@ fn every_compute_program_has_a_node() {
             v.validate(&mut copy).unwrap_or_else(|e| panic!("{name}: node validation: {e}"));
         }
     }
+    assert!(sized, "a program that requires a wave size");
+}
+
+/// Part `kind` of an `RDAT`.
+fn rdat_part(rdat: &[u8], kind: u32) -> Option<&[u8]> {
+    let word = |at: usize| u32::from_le_bytes(rdat[at..at + 4].try_into().unwrap());
+    (0..word(4) as usize).map(|i| word(8 + 4 * i) as usize).find_map(|at| {
+        (word(at) == kind).then(|| &rdat[at + 8..at + 8 + word(at + 4) as usize])
+    })
 }
 
 #[test]
