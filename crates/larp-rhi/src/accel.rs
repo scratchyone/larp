@@ -191,3 +191,127 @@ pub const CS_RAYQUERY: ShaderCode<'static> = ShaderCode {
     dxil: include_bytes!("../shaders/cs_rayquery.dxil"),
     spirv: include_bytes!("../shaders/cs_rayquery.spv"),
 };
+
+/// What `rt.rs` already builds, read as Vulkan takes it: one
+/// `D3D12_RAYTRACING_GEOMETRY_DESC` (56 bytes, the `windows` crate's layout)
+/// as a [`Triangles`]. `None` for what DXR tier 1.0 has and Vulkan builds
+/// differently or `rt.rs` never makes: procedural (AABB) geometry, or a vertex
+/// or index format outside the tier-1.0 set.
+pub fn triangles_from_d3d12(desc: &[u8; 56]) -> Option<Triangles> {
+    let u32_at = |o: usize| u32::from_le_bytes(desc[o..o + 4].try_into().unwrap());
+    let u64_at = |o: usize| u64::from_le_bytes(desc[o..o + 8].try_into().unwrap());
+    // Type, Flags, then the triangles: Transform3x4, IndexFormat, VertexFormat,
+    // IndexCount, VertexCount, IndexBuffer, VertexBuffer { StartAddress, StrideInBytes }.
+    if u32_at(0) != 0 {
+        return None;
+    }
+    let format = match u32_at(20) {
+        6 => VertexFormat::R32G32B32Float,
+        16 => VertexFormat::R32G32Float,
+        10 => VertexFormat::R16G16B16A16Float,
+        34 => VertexFormat::R16G16Float,
+        13 => VertexFormat::R16G16B16A16Snorm,
+        37 => VertexFormat::R16G16Snorm,
+        _ => return None,
+    };
+    let index_format = match u32_at(16) {
+        0 => None,
+        57 => Some(IndexFormat::U16),
+        42 => Some(IndexFormat::U32),
+        _ => return None,
+    };
+    Some(Triangles {
+        vertices: u64_at(40),
+        stride: u64_at(48),
+        format,
+        vertex_count: u32_at(28),
+        indices: if index_format.is_some() {
+            u64_at(32)
+        } else {
+            0
+        },
+        index_format,
+        index_count: if index_format.is_some() {
+            u32_at(24)
+        } else {
+            0
+        },
+        transform: u64_at(8),
+        flags: u32_at(4),
+    })
+}
+
+/// D3D12 build flags as a Vulkan build takes them (`rt.rs`
+/// `normalize_update_flags`, larp#1690): `PERFORM_UPDATE` becomes an update
+/// only when an updatable source exists, and every other bit stays, so an
+/// update's flags equal its source build's (VUID-...-pInfos-03759).
+/// Returns (flags for the build, update?, fell back to a full build?).
+pub fn split_update(flags: u32, can_update: bool) -> (u32, bool, bool) {
+    let asked = flags & flags::PERFORM_UPDATE != 0;
+    (
+        flags & flags::ALL,
+        asked && can_update,
+        asked && !can_update,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn d3d12_geometry_desc_reads_as_triangles() {
+        let mut d = [0u8; 56];
+        let put32 =
+            |d: &mut [u8; 56], o: usize, v: u32| d[o..o + 4].copy_from_slice(&v.to_le_bytes());
+        let put64 =
+            |d: &mut [u8; 56], o: usize, v: u64| d[o..o + 8].copy_from_slice(&v.to_le_bytes());
+        put32(&mut d, 4, geometry_flags::OPAQUE);
+        put64(&mut d, 8, 0x1000);
+        put32(&mut d, 16, 57);
+        put32(&mut d, 20, 6);
+        put32(&mut d, 24, 384);
+        put32(&mut d, 28, 81);
+        put64(&mut d, 32, 0x2000);
+        put64(&mut d, 40, 0x3000);
+        put64(&mut d, 48, 12);
+        let t = triangles_from_d3d12(&d).unwrap();
+        assert_eq!(
+            t,
+            Triangles {
+                vertices: 0x3000,
+                stride: 12,
+                format: VertexFormat::R32G32B32Float,
+                vertex_count: 81,
+                indices: 0x2000,
+                index_format: Some(IndexFormat::U16),
+                index_count: 384,
+                transform: 0x1000,
+                flags: geometry_flags::OPAQUE,
+            }
+        );
+        assert_eq!(t.primitives(), 128);
+        put32(&mut d, 16, 0);
+        let n = triangles_from_d3d12(&d).unwrap();
+        assert_eq!(
+            (n.index_format, n.indices, n.index_count, n.primitives()),
+            (None, 0, 0, 27)
+        );
+        put32(&mut d, 0, 1);
+        assert!(triangles_from_d3d12(&d).is_none());
+    }
+
+    #[test]
+    fn updates_keep_allow_compaction() {
+        let source = flags::ALLOW_UPDATE | flags::ALLOW_COMPACTION;
+        assert_eq!(
+            split_update(source | flags::PERFORM_UPDATE, true),
+            (source, true, false)
+        );
+        assert_eq!(
+            split_update(source | flags::PERFORM_UPDATE, false),
+            (source, false, true)
+        );
+        assert_eq!(split_update(source, true), (source, false, false));
+    }
+}
