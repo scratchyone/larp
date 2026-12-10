@@ -95,6 +95,8 @@ mod guarded_facts;
 mod live_range;
 mod loop_pressure;
 mod mesh_counts;
+mod mesh_split;
+pub(crate) use mesh_split::INDEX_SPACE as SPLIT_INDEX_SPACE;
 mod mesh_pso;
 mod msps;
 mod pages;

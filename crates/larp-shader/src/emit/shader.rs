@@ -268,6 +268,7 @@ pub(crate) mod flags {
     pub const SAMPLER_HEAP: u64 = 1 << 31;
 }
 
+#[derive(Clone)]
 pub(crate) struct Types {
     pub void: Ty,
     pub i1: Ty,
@@ -329,12 +330,49 @@ pub fn view_title_limit() -> u32 {
     TITLE_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// A mesh program's vertex and index programs (`super::mesh_split`).
+pub(crate) struct SplitStages {
+    pub vs: Vec<u8>,
+    pub cs: Vec<u8>,
+    pub lanes: u32,
+    pub max_prims: u32,
+}
+
+thread_local! {
+    /// While set, every mesh program finished on this thread is also split.
+    static SPLIT_WANTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Each split mesh program's container, with its split.
+    static SPLIT_OUT: std::cell::RefCell<Vec<(Vec<u8>, Result<SplitStages, &'static str>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn split_wanted() -> bool {
+    SPLIT_WANTED.with(|w| w.get())
+}
+
+/// Runs `f` with every mesh program finished on this thread split too:
+/// `f`'s result, and each mesh container finished with its split.
+pub(crate) fn splitting<T>(f: impl FnOnce() -> T) -> (T, Vec<(Vec<u8>, Result<SplitStages, &'static str>)>) {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            SPLIT_WANTED.with(|w| w.set(self.0));
+        }
+    }
+    let _reset = Reset(SPLIT_WANTED.with(|w| w.replace(true)));
+    let before = SPLIT_OUT.with(|o| o.borrow().len());
+    let r = f();
+    let out = SPLIT_OUT.with(|o| o.borrow_mut().split_off(before));
+    (r, out)
+}
+
 #[cfg(test)]
 thread_local! {
     /// For tests on this thread: the module the last [`Shader::finish`] wrote.
     pub(crate) static LAST_MODULE: std::cell::RefCell<Option<Module>> = const { std::cell::RefCell::new(None) };
 }
 
+#[derive(Clone)]
 pub(crate) struct Shader {
     pub m: Module,
     pub t: Types,
@@ -376,6 +414,12 @@ pub(crate) struct Shader {
     /// Thread-group shared memory, in dwords.
     pub lds_dwords: u32,
     lds: Option<V>,
+    /// The index program of a split mesh program (`super::mesh_split`): it
+    /// declares the index buffer `u0` in [`super::bitcode::opt::SPLIT_INDEX_SPACE`].
+    pub index_ring: bool,
+    /// Keeps every float operation's own rounding, as for a mesh program
+    /// (the stages a mesh program splits into compute what it computes).
+    pub exact_fp: bool,
     main: V,
     pub entry: usize,
 }
@@ -468,6 +512,8 @@ impl Shader {
             coarse: 1,
             lds_dwords: 0,
             lds: None,
+            index_ring: false,
+            exact_fp: false,
             main,
             entry,
         }
@@ -950,12 +996,85 @@ impl Shader {
                 .outputs
                 .iter()
                 .any(|o| o.name == "SV_Position" || o.name.starts_with("SV_Depth"));
+        self.m.preserve_fp_contraction |= self.exact_fp;
         self.m.is_compute = self.threads.is_some();
         self.m.is_mesh_or_pixel = self.mesh.is_some() || self.pixel;
     }
 
     /// [`Self::finish`] with the clean-up passes given (module bits).
-    pub(crate) fn finish_with_passes(mut self, passes: u64) -> Vec<u8> {
+    pub(crate) fn finish_with_passes(self, passes: u64) -> Vec<u8> {
+        let split = (self.mesh.is_some() && split_wanted()).then(|| self.split_stages(passes));
+        let out = self.finish_stage(passes);
+        if let Some(split) = split {
+            SPLIT_OUT.with(|o| o.borrow_mut().push((out.clone(), split)));
+        }
+        out
+    }
+
+    /// The vertex and index programs of this mesh program (`super::mesh_split`),
+    /// or why it does not split.
+    fn split_stages(&self, passes: u64) -> Result<SplitStages, &'static str> {
+        let [lanes, y, z] = self.threads.ok_or("a mesh program without a group size")?;
+        if y != 1 || z != 1 || self.coarse != 1 {
+            return Err("a group of more than one row");
+        }
+        let mesh = self.mesh.ok_or("not a mesh program")?;
+        let inputs = super::pixel_inputs();
+        if let Some(inputs) = &inputs {
+            for i in inputs {
+                // render target and viewport array indices, the primitive's id
+                if matches!(i.kind, 4 | 5 | 10) {
+                    return Err("the pixel stage reads a primitive's system value");
+                }
+                if self.prims.iter().any(|p| p.index == i.index && p.name.eq_ignore_ascii_case(&i.name)) {
+                    return Err("the pixel stage reads a per-primitive output");
+                }
+            }
+        }
+        let mut base = self.clone();
+        base.mesh_counts = Default::default();
+        if let Some(inputs) = &inputs {
+            base.cut_outputs(inputs);
+        }
+        let mut vs = base.clone();
+        vs.m.mesh_vertex_program(lanes)?;
+        vs.mesh = None;
+        vs.threads = None;
+        vs.pixel = false;
+        vs.prims.clear();
+        vs.inputs = vec![SigElement {
+            name: "SV_VertexID".into(),
+            index: 0,
+            kind: 1,
+            comp: 5,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 1,
+            usage: 1,
+            half: false,
+        }];
+        vs.lds_dwords = 0;
+        vs.wave_size = None;
+        vs.exact_fp = true;
+        let mut cs = base;
+        cs.m.mesh_index_program(lanes, mesh.max_primitives)?;
+        cs.mesh = None;
+        cs.inputs.clear();
+        cs.outputs.clear();
+        cs.prims.clear();
+        cs.index_ring = true;
+        cs.flags |= flags::RAW_BUFFERS;
+        cs.exact_fp = true;
+        Ok(SplitStages {
+            vs: vs.finish_with_passes(passes),
+            cs: cs.finish_with_passes(passes),
+            lanes,
+            max_prims: mesh.max_primitives,
+        })
+    }
+
+    fn finish_stage(mut self, passes: u64) -> Vec<u8> {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
         if let Some(mesh) = self.mesh
@@ -1015,6 +1134,7 @@ impl Shader {
             || !self.root_cbvs.is_empty()
             || !self.root_srvs.is_empty()
             || !self.root_uavs.is_empty()
+            || self.index_ring
         {
             let empty = self.m.md_str("");
             let mut cbvs = None;
@@ -1110,7 +1230,7 @@ impl Shader {
                 srvs = Some(self.m.md_node(list));
             }
             let mut uavs = None;
-            if !self.root_uavs.is_empty() {
+            if !self.root_uavs.is_empty() || self.index_ring {
                 let ty = self
                     .m
                     .named_struct("struct.RWByteAddressBuffer", vec![self.t.i32]);
@@ -1143,6 +1263,24 @@ impl Shader {
                         register: u32::from(slot),
                         dxil_kind: 11,
                     });
+                }
+                if self.index_ring {
+                    let space = super::bitcode::opt::SPLIT_INDEX_SPACE;
+                    let ops = vec![
+                        Some(i32c(&mut self, list.len() as u32)),
+                        Some(self.m.md_value(u)),
+                        Some(empty),
+                        Some(i32c(&mut self, space)),
+                        Some(i32c(&mut self, 0)),
+                        Some(i32c(&mut self, 1)),
+                        Some(i32c(&mut self, 11)),
+                        Some(no),
+                        Some(no),
+                        Some(no),
+                        None,
+                    ];
+                    list.push(Some(self.m.md_node(ops)));
+                    bindings.push(Binding { kind: 7, space, register: 0, dxil_kind: 11 });
                 }
                 uavs = Some(self.m.md_node(list));
             }

@@ -186,6 +186,12 @@ pub(crate) struct Thread {
     pub threads: [u32; 3],
     /// User-data dwords by index: what a read of them gives.
     pub user: Vec<(u32, u32)>,
+    /// A vertex program's `SV_VertexID` (input element 0): what an
+    /// integer input read gives.
+    pub vertex: Option<u32>,
+    /// A first-lane read (`waveReadLaneFirst`) gives the thread's own value,
+    /// as it does of a value every lane of the wave holds alike.
+    pub own_first_lane: bool,
 }
 
 /// The handle of the user-data buffer while a [`Thread`] runs.
@@ -667,6 +673,8 @@ impl Machine<'_> {
         let arg = |s: &mut Self, k: usize| s.get(args[k]).s();
         let [x, y, _] = t.threads;
         match short {
+            _ if t.own_first_lane && short.starts_with("waveReadLaneFirst.") => return self.get(args[1]),
+            "loadInput.i32" if t.vertex.is_some() => return Val::S(u64::from(t.vertex.unwrap_or(0))),
             "groupId.i32" => return Val::S(u64::from(t.group[arg(self, 1) as usize])),
             "flattenedThreadIdInGroup.i32" => return Val::S(u64::from(t.flat)),
             "waveGetLaneIndex" => return Val::S(u64::from(t.flat & 31)),
@@ -994,6 +1002,11 @@ pub(crate) fn run_thread(m: &Module, seed: u64, limit: usize, thread: Thread) ->
     run_with(m, seed, limit, !0, Some(thread))
 }
 
+/// [`run_thread`] with made-up values cut to the bits of `narrow` ([`run_narrow`]).
+pub(crate) fn run_thread_narrow(m: &Module, seed: u64, limit: usize, narrow: u64, thread: Thread) -> Record {
+    run_with(m, seed, limit, narrow, Some(thread))
+}
+
 fn run_with(m: &Module, seed: u64, limit: usize, narrow: u64, thread: Option<Thread>) -> Record {
     let mut mach = Machine::new(m, seed, narrow, None);
     mach.coarse_thread = thread;
@@ -1040,6 +1053,38 @@ pub(crate) fn run_group(
         .into_iter()
         .map(|mach| finish(mach.rec, mem.clone()))
         .collect()
+}
+
+/// [`run_group`] with each thread as `threads[t]` says ([`run_thread`]), its
+/// index in the group `threads[t].flat`; made-up values cut to `narrow`.
+pub(crate) fn run_group_as(m: &Module, seed: u64, limit: usize, narrow: u64, threads: Vec<Thread>) -> Vec<Record> {
+    let mut machines: Vec<Machine> = threads
+        .into_iter()
+        .map(|t| {
+            let mut mach = Machine::new(m, seed, narrow, Some(u64::from(t.flat)));
+            mach.coarse_thread = Some(t);
+            mach
+        })
+        .collect();
+    let mut mem = HashMap::new();
+    let mut meetings = 0;
+    loop {
+        let mut stops = Vec::new();
+        for mach in &mut machines {
+            mach.mem = std::mem::take(&mut mem);
+            stops.push(mach.run(limit));
+            mem = std::mem::take(&mut mach.mem);
+        }
+        if stops.iter().all(|&s| s != Stop::Barrier) {
+            break;
+        }
+        assert!(
+            stops.iter().all(|&s| s == Stop::Barrier),
+            "seed {seed}: after {meetings} barriers, some threads meet another and some do not"
+        );
+        meetings += 1;
+    }
+    machines.into_iter().map(|mach| finish(mach.rec, mem.clone())).collect()
 }
 
 /// `rec` with the final memory, which is part of what the run did.

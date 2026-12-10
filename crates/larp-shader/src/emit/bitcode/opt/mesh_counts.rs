@@ -44,7 +44,7 @@ const MAX_DEPTH: u32 = 96;
 const GROUP_SHARED_BARRIER: u32 = 1 | 8;
 
 /// What the lowering of a mesh program leaves for [`Module::exact_mesh_counts`].
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(crate) struct MeshCounts {
     /// Each output allocation request lowered.
     pub requests: Vec<Request>,
@@ -1006,6 +1006,51 @@ struct Plan {
 }
 
 /// Whether every thread of the group computes a value the same.
+impl Module {
+    /// For each of `values`, whether every thread of the group computes it
+    /// the same (as the request [`Module::exact_mesh_counts`] makes again):
+    /// constants, constant buffers, the group id, reads of views nothing in
+    /// the program writes, and phis whose every branch on the way is such a value.
+    pub(super) fn group_uniform(&self, values: &[V]) -> Vec<bool> {
+        if self.blocks.is_empty() || self.has_aliasing_memory_write() {
+            return vec![false; values.len()];
+        }
+        let n = self.blocks.len();
+        let mut at: HashMap<u32, (usize, usize)> = HashMap::new();
+        for (b, blk) in self.blocks.iter().enumerate() {
+            for &p in &blk.phis {
+                at.insert(p, (b, 0));
+            }
+            for (k, &id) in blk.body.iter().enumerate() {
+                at.insert(id, (b, k));
+            }
+        }
+        let (idom, depth, _, order, preds) = self.natural_loops();
+        let mut reached = vec![false; n];
+        for &b in &order {
+            reached[b] = true;
+        }
+        let doms = |a: usize, mut b: usize| -> bool {
+            if !reached[a] || !reached[b] {
+                return false;
+            }
+            while depth[b] > depth[a] {
+                b = idom[b];
+            }
+            a == b
+        };
+        let mut uni = Uniform {
+            m: self,
+            at: &at,
+            idom: &idom,
+            preds: &preds,
+            doms: &doms,
+            memo: HashMap::new(),
+        };
+        values.iter().map(|&v| uni.value(v, 0)).collect()
+    }
+}
+
 struct Uniform<'a> {
     m: &'a Module,
     at: &'a HashMap<u32, (usize, usize)>,
