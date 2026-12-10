@@ -73,6 +73,35 @@ fn deliberate_motion(dx: i32, dy: i32) -> bool {
     dx.saturating_abs().saturating_add(dy.saturating_abs()) >= DELIBERATE_MOTION_COUNTS
 }
 
+/// Packets closer together than this add up toward [`deliberate_motion`]:
+/// a fast-polling mouse moves one or two counts per packet.
+#[cfg(any(windows, test))]
+const MOTION_JOIN_US: u64 = 20_000;
+
+/// The counts moved since the last deliberate movement, after a packet of
+/// `dx`, `dy` that came `gap_us` after the one before.
+#[cfg(any(windows, test))]
+fn pending_motion(pending: i32, gap_us: u64, dx: i32, dy: i32) -> i32 {
+    let kept = if gap_us <= MOTION_JOIN_US { pending } else { 0 };
+    kept.saturating_add(dx.saturating_abs()).saturating_add(dy.saturating_abs())
+}
+
+#[cfg(windows)]
+static MOTION_PENDING: AtomicI32 = AtomicI32::new(0);
+#[cfg(windows)]
+static MOTION_LAST_US: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the packet of `dx`, `dy` makes the movement under way a
+/// deliberate one (only `WM_INPUT`'s thread calls this).
+#[cfg(windows)]
+fn deliberate_packet(dx: i32, dy: i32, now_us: u64) -> bool {
+    let gap = now_us.saturating_sub(MOTION_LAST_US.swap(now_us, Ordering::Relaxed));
+    let moved = pending_motion(MOTION_PENDING.load(Ordering::Relaxed), gap, dx, dy);
+    let deliberate = deliberate_motion(moved, 0);
+    MOTION_PENDING.store(if deliberate { 0 } else { moved }, Ordering::Relaxed);
+    deliberate
+}
+
 static RAW_DX: AtomicI32 = AtomicI32::new(0);
 static RAW_DY: AtomicI32 = AtomicI32::new(0);
 static WHEEL_ACCUM: AtomicI32 = AtomicI32::new(0);
@@ -3298,7 +3327,7 @@ pub fn handle_window_message(
                 | wm::WM_MOUSEWHEEL
         )
     {
-        super::note_input(super::LastInput::KeyboardMouse);
+        super::device::note_kbm(super::device::Kbm::Press, super::now());
     }
 
     match message {
@@ -3566,8 +3595,8 @@ pub fn handle_window_message(
                     crate::vehicle::note_mouse_motion();
                 }
                 // Gyro/trackpad aim through a virtual mouse is the pad's input, not the mouse's.
-                if !is_virtual && deliberate_motion(dx, dy) {
-                    super::note_input(super::LastInput::KeyboardMouse);
+                if !is_virtual && (dx != 0 || dy != 0) && deliberate_packet(dx, dy, super::now()) {
+                    super::device::note_kbm(super::device::Kbm::Activity, super::now());
                 }
                 // The direct camera's share (LARP_MOUSE_CAMERA=direct; nothing otherwise).
                 if !RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed) {
@@ -4515,6 +4544,18 @@ mod tests {
         assert!(deliberate_motion(-4, 0));
         assert!(deliberate_motion(2, 2));
         assert!(deliberate_motion(i32::MIN, i32::MIN));
+    }
+
+    #[test]
+    fn a_fast_polling_mouse_adds_up_its_small_packets() {
+        let mut pending = 0;
+        for _ in 0..3 {
+            pending = pending_motion(pending, 125, 1, 0);
+            assert!(!deliberate_motion(pending, 0));
+        }
+        pending = pending_motion(pending, 125, 0, -1);
+        assert!(deliberate_motion(pending, 0));
+        assert_eq!(pending_motion(3, MOTION_JOIN_US + 1, 1, 0), 1, "a pause starts the sum again");
     }
 
     #[test]

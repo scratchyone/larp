@@ -24,6 +24,7 @@ use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
+mod device;
 pub mod mouse;
 pub mod steam_haptics;
 mod haptics;
@@ -266,44 +267,16 @@ pub enum LastInput {
     PlayStationPad,
 }
 
-/// [`LastInput`] as a number; 0 until anything is used.
-static LAST_INPUT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-
-impl LastInput {
-    const fn code(self) -> u8 {
-        match self {
-            Self::KeyboardMouse => 1,
-            Self::Pad => 2,
-            Self::PlayStationPad => 3,
-        }
-    }
-
-    const fn from_code(code: u8) -> Option<Self> {
-        match code {
-            1 => Some(Self::KeyboardMouse),
-            2 => Some(Self::Pad),
-            3 => Some(Self::PlayStationPad),
-            _ => None,
-        }
-    }
+/// A pad of `kind` was used: its prompts show at once ([`device`]).
+fn note_input(kind: LastInput) {
+    device::note_pad(kind);
 }
 
-fn note_input(input: LastInput) {
-    LAST_INPUT.store(input.code(), Ordering::Relaxed);
-}
-
-/// The kind of device the player used last; `None` until any is used.
+/// The device whose prompts show: a pad at once when it is used, the
+/// keyboard and mouse after sustained use ([`device`]); `None` until any is
+/// used.
 pub fn last_input() -> Option<LastInput> {
-    LastInput::from_code(LAST_INPUT.load(Ordering::Relaxed))
-}
-
-#[cfg(test)]
-#[test]
-fn each_last_device_kind_reads_back_and_nothing_used_reads_as_none() {
-    for input in [LastInput::Pad, LastInput::KeyboardMouse, LastInput::PlayStationPad] {
-        assert_eq!(LastInput::from_code(input.code()), Some(input));
-    }
-    assert_eq!(LastInput::from_code(0), None);
+    device::shown()
 }
 
 /// A pad of the host's (not the script, not the keyboard) has pressed
@@ -1058,6 +1031,8 @@ struct Slot {
 
 struct State {
     mapped: bool,
+    /// The virtual keys held at the last poll, to tell a press from a hold.
+    held_keys: Vec<u8>,
     taps: [taps::Taps; FALLBACK + 1],
     slots: [Slot; DEVICES],
     callbacks: Vec<Registration>,
@@ -1118,6 +1093,7 @@ impl Hub {
             source: Mutex::new(source),
             state: Mutex::new(State {
                 mapped: true,
+                held_keys: Vec::new(),
                 taps: Default::default(),
                 slots: Default::default(),
                 callbacks: Vec::new(),
@@ -1276,10 +1252,16 @@ impl State {
             pads = pads.map(|p| p.map(|_| PadState::default()));
             keys.clear();
         }
-        if !keys.is_empty() {
-            note_input(LastInput::KeyboardMouse);
-        }
         let any_pad = pads.iter().any(Option::is_some);
+        device::set_pad_present(any_pad);
+        let pressed_now = keys.iter().any(|k| !self.held_keys.contains(&k.virtual_key));
+        self.held_keys.clear();
+        self.held_keys.extend(keys.iter().map(|k| k.virtual_key));
+        if pressed_now {
+            device::note_kbm(device::Kbm::Press, now);
+        } else if !keys.is_empty() {
+            device::note_kbm(device::Kbm::Activity, now);
+        }
         let mapped = !blocked && maps_keys();
         let mixed = !blocked && any_pad && mouse::mixed_input_active_now();
         if std::mem::replace(&mut self.mapped, mapped) != mapped && !mixed {
