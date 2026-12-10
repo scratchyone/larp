@@ -22,6 +22,10 @@
 //! later ([`SETTLE`], or [`GIVE_UP`] with lists still out) the tables
 //! ([`report`]) go to the log and to `gpu-profile-latest.txt` beside it.
 //!
+//! The report opens with the retrospective of the seconds before the key
+//! ([`retro`]): a ring of each frame's CPU-side counters, which the
+//! present fills whether or not a capture runs.
+//!
 //! Off, a mark reads [`active`] once (behind `crate::cardzones`' own
 //! check) and a present reads one flag ([`frame`]).
 
