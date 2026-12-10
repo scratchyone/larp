@@ -1628,7 +1628,7 @@ impl CommandList<D3d12Device> for List {
                 D3D12_TEXTURE_BARRIER {
                     SyncBefore: self.sync_for(b.sync_before),
                     SyncAfter: self.sync_for(b.sync_after),
-                    AccessBefore: if b.layout_before == Layout::Undefined {
+                    AccessBefore: if b.discard || b.layout_before == Layout::Undefined {
                         D3D12_BARRIER_ACCESS_NO_ACCESS
                     } else {
                         access(b.access_before, allowed)

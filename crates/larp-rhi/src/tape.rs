@@ -714,7 +714,13 @@ impl<D: Device> Device for Recorder<D> {
         self.sink.push(Op::CreateBuffer { id, desc: *desc, at: pr });
         if let Some(p) = self.inner.mapped(&b) {
             let cpu_writes = matches!(mem, MemKind::Upload | MemKind::Shared | MemKind::GpuUpload);
-            self.sink.mapped.lock().unwrap().insert(id, Mapped { ptr: p as usize, len: desc.size as usize, cpu_writes, last: None });
+            // The bytes a mapped buffer starts with are part of the state:
+            // bytes nobody writes (row padding of a readback) must come out
+            // the same on replay.
+            let bytes = unsafe { std::slice::from_raw_parts(p as *const u8, desc.size as usize) };
+            let last = *blake3::hash(bytes).as_bytes();
+            self.sink.push(Op::Fill { buffer: id, bytes: bytes.to_vec() });
+            self.sink.mapped.lock().unwrap().insert(id, Mapped { ptr: p as usize, len: desc.size as usize, cpu_writes, last: Some(last) });
         }
         Ok(self.rec(id, b))
     }

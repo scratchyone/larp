@@ -57,6 +57,9 @@ pub(crate) struct Inner {
     /// VK_EXT_pageable_device_local_memory (with VK_EXT_memory_priority).
     pageable: Option<ash::ext::pageable_device_local_memory::Device>,
     queues: [Arc<QueueSlot>; 3],
+    /// The distinct queue families in use: every resource is shared across
+    /// them (CONCURRENT), so no ownership transfers are needed between kinds.
+    families: Vec<u32>,
     set_layouts: [vk::DescriptorSetLayout; 4],
     layout: vk::PipelineLayout,
     /// Bytes of a sampled image, storage image, storage buffer and sampler descriptor.
@@ -536,6 +539,22 @@ fn blend_op(b: BlendOp) -> vk::BlendOp {
 }
 
 impl Inner {
+    fn share_buffer<'a>(&'a self, info: vk::BufferCreateInfo<'a>) -> vk::BufferCreateInfo<'a> {
+        if self.families.len() > 1 {
+            info.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(&self.families)
+        } else {
+            info
+        }
+    }
+
+    fn share_image<'a>(&'a self, info: vk::ImageCreateInfo<'a>) -> vk::ImageCreateInfo<'a> {
+        if self.families.len() > 1 {
+            info.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(&self.families)
+        } else {
+            info
+        }
+    }
+
     /// VK_EXT_pageable_device_local_memory priority for D3D12's tiers
     /// (LOW 0x5000_0000, NORMAL 0x7800_0000, midpoint 0x9000_0000, HIGH
     /// 0xA001_0000 out of the u32 range), so the order and spacing match.
@@ -1015,7 +1034,8 @@ impl VkDevice {
 
         // The bindless sets: one binding each, so each heap region starts at
         // the binding's offset 0.
-        let rs = if options.resource_slots == 0 { 1 << 16 } else { options.resource_slots };
+        // The title's view heap is 606,783 slots on Build #13 (V1-abi).
+        let rs = if options.resource_slots == 0 { 606_784 } else { options.resource_slots };
         let ss = if options.sampler_slots == 0 { 2048 } else { options.sampler_slots };
         let l = &props.limits;
         for (have, want, what) in [
@@ -1156,6 +1176,12 @@ impl VkDevice {
             mem_props,
             budget,
             pageable: pageable_fns,
+            families: {
+                let mut f: Vec<u32> = picks.iter().map(|p| p.0).collect();
+                f.sort();
+                f.dedup();
+                f
+            },
             queues,
             set_layouts,
             layout,
@@ -1263,7 +1289,7 @@ impl Device for VkDevice {
     }
 
     fn buffer_footprint(&self, desc: &BufferDesc) -> (u64, u64) {
-        let b = unsafe { self.inner.device.create_buffer(&buffer_info(desc, false), None) }.expect("vkCreateBuffer");
+        let b = unsafe { self.inner.device.create_buffer(&self.inner.share_buffer(buffer_info(desc, false)), None) }.expect("vkCreateBuffer");
         let r = unsafe { self.inner.device.get_buffer_memory_requirements(b) };
         unsafe { self.inner.device.destroy_buffer(b, None) };
         (r.size, r.alignment)
@@ -1272,7 +1298,7 @@ impl Device for VkDevice {
     fn texture_footprint(&self, desc: &TextureDesc) -> (u64, u64) {
         let plan = self.inner.plan(desc).expect("texture plan");
         let mut list = vk::ImageFormatListCreateInfo::default();
-        let i = unsafe { self.inner.device.create_image(&plan.create_info(&mut list), None) }.expect("vkCreateImage");
+        let i = unsafe { self.inner.device.create_image(&self.inner.share_image(plan.create_info(&mut list)), None) }.expect("vkCreateImage");
         let r = unsafe { self.inner.device.get_image_memory_requirements(i) };
         unsafe { self.inner.device.destroy_image(i, None) };
         (r.size, r.alignment)
@@ -1281,7 +1307,7 @@ impl Device for VkDevice {
     fn create_buffer(&self, desc: &BufferDesc, at: Placement<'_, Heap>) -> Result<Buffer> {
         let reserved = matches!(at, Placement::Reserved);
         let d = &self.inner.device;
-        let raw = unsafe { d.create_buffer(&buffer_info(desc, reserved), None) }.context("vkCreateBuffer")?;
+        let raw = unsafe { d.create_buffer(&self.inner.share_buffer(buffer_info(desc, reserved)), None) }.context("vkCreateBuffer")?;
         let req = unsafe { d.get_buffer_memory_requirements(raw) };
         let (own, mem_kind, memory, offset) = match at {
             Placement::Committed => {
@@ -1324,11 +1350,11 @@ impl Device for VkDevice {
             }
         }
         let raw = if reserved {
-            unsafe { d.create_image(&sparse_image_info(desc), None) }
+            unsafe { d.create_image(&self.inner.share_image(sparse_image_info(desc)), None) }
         } else {
             let plan = self.inner.plan(desc)?;
             let mut list = vk::ImageFormatListCreateInfo::default();
-            unsafe { d.create_image(&plan.create_info(&mut list), None) }
+            unsafe { d.create_image(&self.inner.share_image(plan.create_info(&mut list)), None) }
         }
         .context("vkCreateImage")?;
         let req = unsafe { d.get_image_memory_requirements(raw) };
@@ -1380,7 +1406,7 @@ impl Device for VkDevice {
         let info = vk::BufferCreateInfo::default()
             .size(size.max(256))
             .usage(usage | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS);
-        let raw = unsafe { i.device.create_buffer(&info, None) }?;
+        let raw = unsafe { i.device.create_buffer(&i.share_buffer(info), None) }?;
         let req = unsafe { i.device.get_buffer_memory_requirements(raw) };
         let m = i.allocate(req, MemKind::Upload, true)?;
         unsafe { i.device.bind_buffer_memory(raw, m, 0) }?;
@@ -1751,7 +1777,7 @@ impl Device for VkDevice {
             return None;
         }
         let d = &self.inner.device;
-        let raw = unsafe { d.create_image(&sparse_image_info(desc), None) }.ok()?;
+        let raw = unsafe { d.create_image(&self.inner.share_image(sparse_image_info(desc)), None) }.ok()?;
         let reqs = unsafe { d.get_image_sparse_memory_requirements(raw) };
         let alignment = unsafe { d.get_image_memory_requirements(raw) }.alignment;
         unsafe { d.destroy_image(raw, None) };
