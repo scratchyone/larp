@@ -1373,6 +1373,31 @@ pub(crate) fn generating() -> Generating {
     if on && FG_PER.load(Relaxed) > 1 { Generating::On } else { Generating::Paused }
 }
 
+/// The GPU-profile name of the timestamp bracket around the swap chain's
+/// Present. With Streamline's DLSS-G on, its frame generation runs inside
+/// that Present on our queue, so the bracket is frame generation (native
+/// DLSS-G work and its queue waits), not larp's present or overlay; those
+/// are the separate "layer: the present's copy" list.
+pub(crate) const PRESENT_MARK: &str = "present: swap chain Present";
+pub(crate) const PRESENT_MARK_DLSSG: &str = "frame generation: DLSS-G inside Streamline's swap chain Present";
+
+pub(crate) fn present_mark_for(dlssg_on: bool) -> &'static str {
+    if dlssg_on { PRESENT_MARK_DLSSG } else { PRESENT_MARK }
+}
+
+/// The bracket's name for the present about to be made.
+pub(crate) fn present_mark() -> &'static str {
+    let on = live()
+        && crate::dlssfg::asked_count() != 0
+        && STATE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.on);
+    present_mark_for(on)
+}
+
+/// DLSS-G's status after the last present, as `after_present` read it.
+pub(crate) fn last_status() -> u32 {
+    FG_STATUS.load(Relaxed)
+}
+
 /// The frames DLSS-G showed so far, the title's own among them.
 pub(crate) fn shown() -> u64 {
     SHOWN.load(Relaxed)
@@ -1443,6 +1468,14 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn present_mark_names_dlssg_as_frame_generation_not_present() {
+        use crate::gpuprof::report::Category;
+        assert_eq!(Category::of(None, present_mark_for(true)), Category::FrameGeneration);
+        assert_eq!(Category::of(None, present_mark_for(false)), Category::Present);
+        assert_eq!(Category::of(None, "layer: the present's copy"), Category::Present);
+    }
 
     #[test]
     fn plugin_search_paths_includes_distinct_dlss_folder_second() {
