@@ -358,6 +358,7 @@ dependencies = [
  "ash",
  "blake3",
  "larp-vkfmt",
+ "larp-vkpipe",
  "windows",
 ]
 
@@ -436,6 +437,16 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "ash",
+]
+
+[[package]]
+name = "larp-vkpipe"
+version = "0.1.0"
+dependencies = [
+ "ash",
+ "blake3",
+ "larp-vkfmt",
+ "libloading",
 ]
 
 [[package]]

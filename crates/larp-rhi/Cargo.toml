@@ -12,6 +12,7 @@ anyhow.workspace = true
 blake3.workspace = true
 ash = { version = "0.38.0", default-features = false, features = ["loaded", "std", "debug"] }
 larp-vkfmt = { path = "../larp-vkfmt" }
+larp-vkpipe = { path = "../larp-vkpipe" }
 
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = [

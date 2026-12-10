@@ -1,12 +1,14 @@
-//! The title layout (V1-abi v2 §3a/§6): what translated programs bind.
+//! The title layout (V1-abi v3 §3c): what translated programs bind.
 //!
-//! Set 0, one descriptor buffer: an array of images per class (larp-spirv's
-//! `image::Class`, bindings 0-9) and numeric type (+16 unsigned, +32 signed),
-//! and samplers at binding 10, every array indexed by title slot. Set 1: a
-//! pipeline's static samplers, embedded in its own set layout (binding 0, in
-//! the order the program lists them), so they take no buffer space and need
-//! no per-pipeline writes. Push data: one range of [`PUSH_BYTES`] over every
-//! stage; V1-abi §4b's per-stage blocks are offsets inside it.
+//! Set 0, one descriptor buffer: binding 0 an array of sampled images,
+//! binding 1 of storage images, binding 2 of samplers, all indexed by title
+//! slot. Every image type a program reads aliases binding 0 (or 1): one
+//! sampled descriptor per slot, viewed as the T#'s own type (a cube as its
+//! 6n-layer 2D array), plus a storage descriptor at the same index for UAVs.
+//! Set 1: a pipeline's static samplers, embedded in its own set layout
+//! (binding 0, in the order the program lists them). Push data: one range of
+//! [`PUSH_BYTES`] over every stage; V1-abi §4b's per-stage blocks are offsets
+//! inside it.
 
 use anyhow::{Context, anyhow, bail};
 use ash::vk;
@@ -14,28 +16,17 @@ use ash::vk;
 use super::{Buffer, DescriptorHeap, List, Pipeline, Role, VkDevice};
 use crate::*;
 
-/// larp-spirv's image classes: (binding, view type, storage).
-const CLASSES: [(u32, vk::ImageViewType, bool); 10] = [
-    (0, vk::ImageViewType::TYPE_2D, false),
-    (1, vk::ImageViewType::TYPE_2D_ARRAY, false),
-    (2, vk::ImageViewType::TYPE_3D, false),
-    (3, vk::ImageViewType::TYPE_2D, true),
-    (4, vk::ImageViewType::TYPE_2D_ARRAY, true),
-    (5, vk::ImageViewType::TYPE_3D, true),
-    (6, vk::ImageViewType::TYPE_1D, false),
-    (7, vk::ImageViewType::TYPE_1D_ARRAY, false),
-    (8, vk::ImageViewType::TYPE_1D, true),
-    (9, vk::ImageViewType::TYPE_1D_ARRAY, true),
-];
-pub(crate) const SAMPLER_BINDING: u32 = 10;
+pub(crate) const SAMPLED_BINDING: u32 = 0;
+pub(crate) const STORAGE_BINDING: u32 = 1;
+pub(crate) const SAMPLER_BINDING: u32 = 2;
 pub(crate) const STATIC_SAMPLER_SET: u32 = 1;
 
 pub(crate) struct Title {
     pub(crate) set: vk::DescriptorSetLayout,
     /// Set 0 only: the layout heaps are bound through.
     pub(crate) layout: vk::PipelineLayout,
-    /// Offset of each binding in the set (by binding number, 0..42).
-    offsets: Vec<u64>,
+    /// Offset of each binding in the set (sampled, storage, sampler).
+    offsets: [u64; 3],
     size: u64,
     slots: (u32, u32),
 }
@@ -44,40 +35,28 @@ impl Title {
     pub(crate) fn new(i: &super::Inner, slots: (u32, u32), limits: &vk::PhysicalDeviceLimits) -> Result<Self> {
         let (views, samplers) = slots;
         let samplers = samplers.max(1);
-        // 15 sampled and 15 storage arrays of `views` each, in one stage's reach.
-        let need_sampled = views as u64 * 15;
-        let need_storage = views as u64 * 15;
-        if need_sampled > limits.max_per_stage_descriptor_sampled_images as u64
-            || need_storage > limits.max_per_stage_descriptor_storage_images as u64
-            || need_sampled + need_storage + samplers as u64 > limits.max_per_stage_resources as u64
+        let total = views as u64 * 2 + samplers as u64;
+        if views > limits.max_per_stage_descriptor_sampled_images
+            || views > limits.max_per_stage_descriptor_storage_images
+            || samplers > limits.max_per_stage_descriptor_samplers
+            || total > limits.max_per_stage_resources as u64
         {
             bail!(
-                "title layout of {views} view slots needs {need_sampled} sampled + {need_storage} storage images per stage; \
-                 the device allows {} + {} ({} resources)",
+                "title layout of {views} view and {samplers} sampler slots; the device allows {} sampled, {} storage, {} samplers, {} resources per stage",
                 limits.max_per_stage_descriptor_sampled_images,
                 limits.max_per_stage_descriptor_storage_images,
+                limits.max_per_stage_descriptor_samplers,
                 limits.max_per_stage_resources
             );
         }
-        let mut bindings = Vec::new();
-        for num in 0..3u32 {
-            for (b, _, storage) in CLASSES {
-                bindings.push(
-                    vk::DescriptorSetLayoutBinding::default()
-                        .binding(b + 16 * num)
-                        .descriptor_type(if storage { vk::DescriptorType::STORAGE_IMAGE } else { vk::DescriptorType::SAMPLED_IMAGE })
-                        .descriptor_count(views)
-                        .stage_flags(i.shader_stages),
-                );
-            }
-        }
-        bindings.push(
-            vk::DescriptorSetLayoutBinding::default()
-                .binding(SAMPLER_BINDING)
-                .descriptor_type(vk::DescriptorType::SAMPLER)
-                .descriptor_count(samplers)
-                .stage_flags(i.shader_stages),
-        );
+        let binding = |b: u32, ty: vk::DescriptorType, n: u32| {
+            vk::DescriptorSetLayoutBinding::default().binding(b).descriptor_type(ty).descriptor_count(n).stage_flags(i.shader_stages)
+        };
+        let bindings = [
+            binding(SAMPLED_BINDING, vk::DescriptorType::SAMPLED_IMAGE, views),
+            binding(STORAGE_BINDING, vk::DescriptorType::STORAGE_IMAGE, views),
+            binding(SAMPLER_BINDING, vk::DescriptorType::SAMPLER, samplers),
+        ];
         let info = vk::DescriptorSetLayoutCreateInfo::default()
             .flags(vk::DescriptorSetLayoutCreateFlags::DESCRIPTOR_BUFFER_EXT)
             .bindings(&bindings);
@@ -88,10 +67,7 @@ impl Title {
             i.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&sets).push_constant_ranges(&push), None)
         }
         .context("title pipeline layout")?;
-        let mut offsets = vec![0u64; 48];
-        for b in &bindings {
-            offsets[b.binding as usize] = unsafe { i.db.get_descriptor_set_layout_binding_offset(set, b.binding) };
-        }
+        let offsets = [0, 1, 2].map(|b| unsafe { i.db.get_descriptor_set_layout_binding_offset(set, b) });
         let size = unsafe { i.db.get_descriptor_set_layout_size(set) };
         Ok(Title { set, layout, offsets, size, slots: (views, samplers) })
     }
@@ -130,104 +106,67 @@ pub(crate) fn create_heap(dev: &VkDevice, slots: u32) -> Result<DescriptorHeap> 
         regions: [0; 3],
     };
     // Every slot of every array starts as a null descriptor (samplers: point/clamp).
-    for b in 0..48u32 {
-        let (set_kind, count) = match b {
-            SAMPLER_BINDING => (3, t.slots.1),
-            b if CLASSES.iter().any(|c| c.0 == b % 16) && b % 16 < 10 => (if CLASSES[(b % 16) as usize].2 { 1 } else { 0 }, t.slots.0),
-            _ => continue,
-        };
-        let template = &i.null_descriptors[set_kind];
+    for (b, kind, count) in [(0usize, 0usize, t.slots.0), (1, 1, t.slots.0), (2, 3, t.slots.1)] {
+        let template = &i.null_descriptors[kind];
         let n = template.len() as u64;
         for s in 0..count as u64 {
-            let off = t.offsets[b as usize] + s * n;
+            let off = t.offsets[b] + s * n;
             unsafe { std::ptr::copy_nonoverlapping(template.as_ptr(), mapped.add(off as usize), n as usize) };
         }
     }
     Ok(heap)
 }
 
-/// The numeric type a view's format reads as: 0 float, 1 unsigned, 2 signed.
-fn num(f: Format) -> u32 {
-    use larp_vkfmt::table::Kind;
-    let d = f.dxgi();
-    match larp_vkfmt::table::info(d).map(|i| i.kind) {
-        Some(Kind::Uint) | Some(Kind::StencilPlane) => 1,
-        Some(Kind::Sint) => 2,
-        _ => match f {
-            Format::R32Uint | Format::R8Uint => 1,
-            _ => 0,
-        },
-    }
-}
-
 pub(crate) fn write(dev: &VkDevice, heap: &DescriptorHeap, slot: u32, view: View<'_, VkDevice>) {
     let i = &dev.inner;
     let t = title(dev);
-    let put = |binding: u32, set_kind: usize, get: vk::DescriptorGetInfoEXT<'_>| {
-        let size = i.desc_sizes[set_kind];
-        let off = t.offsets[binding as usize] + slot as u64 * size as u64;
+    let put = |binding: usize, kind: usize, get: vk::DescriptorGetInfoEXT<'_>| {
+        let size = i.desc_sizes[kind];
+        let off = t.offsets[binding] + slot as u64 * size as u64;
         let dst = unsafe { std::slice::from_raw_parts_mut(heap.buffer.mapped.add(off as usize), size) };
         unsafe { i.db.get_descriptor(&get, dst) };
     };
-    let image = |v: &TextureView<'_, VkDevice>, storage_only: bool| {
-        let tex = v.texture;
-        let n = num(v.format.unwrap_or(tex.desc.format));
-        let dims: &[vk::ImageViewType] = match (tex.desc.dim, v.shape) {
-            (TextureDim::D3, _) => &[vk::ImageViewType::TYPE_3D],
-            (TextureDim::D1, _) => &[vk::ImageViewType::TYPE_1D, vk::ImageViewType::TYPE_1D_ARRAY],
-            // A cube is read as its six-layer 2D array (larp-spirv).
-            (TextureDim::D2, ViewShape::Cube | ViewShape::CubeArray | ViewShape::D2Array) => &[vk::ImageViewType::TYPE_2D_ARRAY],
-            (TextureDim::D2, _) => &[vk::ImageViewType::TYPE_2D, vk::ImageViewType::TYPE_2D_ARRAY],
-        };
-        let uav = tex.desc.usage.contains(TextureUsage::STORAGE);
-        for (b, ty, storage) in CLASSES {
-            if !dims.contains(&ty) || (storage && !uav) || (!storage && storage_only) {
-                continue;
-            }
-            let shape = match ty {
-                vk::ImageViewType::TYPE_2D => ViewShape::D2,
-                vk::ImageViewType::TYPE_2D_ARRAY => ViewShape::D2Array,
-                vk::ImageViewType::TYPE_3D => ViewShape::D3,
-                vk::ImageViewType::TYPE_1D => ViewShape::D1,
-                _ => ViewShape::D1Array,
-            };
-            let mut tv = TextureView { shape, ..*v };
-            if matches!(v.shape, ViewShape::Cube | ViewShape::CubeArray) {
-                tv.layers = v.layers.saturating_mul(6);
-            }
-            let (role, layout, kind, ty) = if storage {
-                (Role::Storage, vk::ImageLayout::GENERAL, 1usize, vk::DescriptorType::STORAGE_IMAGE)
-            } else {
-                (Role::Sampled, vk::ImageLayout::READ_ONLY_OPTIMAL, 0usize, vk::DescriptorType::SAMPLED_IMAGE)
-            };
-            let info = vk::DescriptorImageInfo::default().image_view(tex.view(tex.key(&tv, role))).image_layout(layout);
-            let data = if storage {
-                vk::DescriptorDataEXT { p_storage_image: &info }
-            } else {
-                vk::DescriptorDataEXT { p_sampled_image: &info }
-            };
-            put(b + 16 * n, kind, vk::DescriptorGetInfoEXT::default().ty(ty).data(data));
+    // The view as the T#'s own type; a cube as its 6n-layer 2D array (larp-spirv).
+    fn as_title<'a>(v: &TextureView<'a, VkDevice>) -> TextureView<'a, VkDevice> {
+        let mut tv = *v;
+        if matches!(v.shape, ViewShape::Cube | ViewShape::CubeArray) {
+            tv.shape = ViewShape::D2Array;
+            tv.layers = v.layers.saturating_mul(6);
         }
+        tv
+    }
+    let image = |v: &TextureView<'_, VkDevice>, storage: bool| {
+        let tex = v.texture;
+        let tv = as_title(v);
+        let (role, layout, kind, ty, binding) = if storage {
+            (Role::Storage, vk::ImageLayout::GENERAL, 1usize, vk::DescriptorType::STORAGE_IMAGE, STORAGE_BINDING)
+        } else {
+            (Role::Sampled, vk::ImageLayout::READ_ONLY_OPTIMAL, 0usize, vk::DescriptorType::SAMPLED_IMAGE, SAMPLED_BINDING)
+        };
+        let info = vk::DescriptorImageInfo::default().image_view(tex.view(tex.key(&tv, role))).image_layout(layout);
+        let data = if storage { vk::DescriptorDataEXT { p_storage_image: &info } } else { vk::DescriptorDataEXT { p_sampled_image: &info } };
+        put(binding as usize, kind, vk::DescriptorGetInfoEXT::default().ty(ty).data(data));
     };
     match view {
-        View::SampledTexture(v) => image(&v, false),
+        // A texture's slot: its sampled descriptor, and its storage one when it is a UAV.
+        View::SampledTexture(v) => {
+            image(&v, false);
+            if v.texture.desc.usage.contains(TextureUsage::STORAGE) {
+                image(&v, true);
+            }
+        }
         View::StorageTexture(v) => image(&v, true),
         View::StorageBuffer { .. } => panic!("buffers are not in the title heap: V#s are read by pointer (V1-abi §2)"),
         View::Sampler(s) => {
             assert!(slot < t.slots.1, "sampler slot {slot} of {}", t.slots.1);
             let smp = i.sampler(s);
-            put(SAMPLER_BINDING, 3, vk::DescriptorGetInfoEXT::default().ty(vk::DescriptorType::SAMPLER).data(vk::DescriptorDataEXT { p_sampler: &smp }));
+            put(SAMPLER_BINDING as usize, 3, vk::DescriptorGetInfoEXT::default().ty(vk::DescriptorType::SAMPLER).data(vk::DescriptorDataEXT { p_sampler: &smp }));
         }
         View::Null => {
-            for num in 0..3u32 {
-                for (b, _, storage) in CLASSES {
-                    let k = if storage { 1 } else { 0 };
-                    let size = i.desc_sizes[k];
-                    let off = t.offsets[(b + 16 * num) as usize] + slot as u64 * size as u64;
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(i.null_descriptors[k].as_ptr(), heap.buffer.mapped.add(off as usize), size)
-                    };
-                }
+            for (b, k) in [(0usize, 0usize), (1, 1)] {
+                let size = i.desc_sizes[k];
+                let off = t.offsets[b] + slot as u64 * size as u64;
+                unsafe { std::ptr::copy_nonoverlapping(i.null_descriptors[k].as_ptr(), heap.buffer.mapped.add(off as usize), size) };
             }
         }
     }

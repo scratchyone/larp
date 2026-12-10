@@ -915,7 +915,8 @@ impl VkDevice {
         need(f12.buffer_device_address, "bufferDeviceAddress")?;
         // Asked for and missing (lavapipe): buffers land where they land, and
         // a tape replay says so (`tape::Report::relocated`).
-        let capture_replay = options.capture_replay && f12.buffer_device_address_capture_replay == vk::TRUE;
+        let capture_replay_supported = f12.buffer_device_address_capture_replay == vk::TRUE;
+        let capture_replay = options.capture_replay && capture_replay_supported;
         need(f12.timeline_semaphore, "timelineSemaphore")?;
         need(f12.runtime_descriptor_array, "runtimeDescriptorArray")?;
         need(f13.dynamic_rendering, "dynamicRendering")?;
@@ -1042,6 +1043,18 @@ impl VkDevice {
             .pipeline_fragment_shading_rate(true)
             .primitive_fragment_shading_rate(fsr.primitive_fragment_shading_rate == vk::TRUE)
             .attachment_fragment_shading_rate(vrs_image);
+        // Graphics pipeline libraries, for title pipelines made as parts and linked (vk/pipe.rs).
+        let gpl = has(ash::khr::pipeline_library::NAME) && has(ash::ext::graphics_pipeline_library::NAME) && {
+            let mut fg = vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT::default();
+            let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut fg);
+            unsafe { instance.get_physical_device_features2(pdev, &mut f2) };
+            fg.graphics_pipeline_library == vk::TRUE
+        };
+        if gpl {
+            want_exts.push(ash::khr::pipeline_library::NAME.to_owned());
+            want_exts.push(ash::ext::graphics_pipeline_library::NAME.to_owned());
+        }
+        let mut egpl = vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT::default().graphics_pipeline_library(true);
         let budget = has(ash::ext::memory_budget::NAME);
         if budget {
             want_exts.push(ash::ext::memory_budget::NAME.to_owned());
@@ -1071,6 +1084,7 @@ impl VkDevice {
             .push_next(&mut er2);
         let dinfo = if mesh { dinfo.push_next(&mut ems) } else { dinfo };
         let dinfo = if ray_query { dinfo.push_next(&mut eas).push_next(&mut erq) } else { dinfo };
+        let dinfo = if gpl { dinfo.push_next(&mut egpl) } else { dinfo };
         let dinfo = if vrs { dinfo.push_next(&mut efsr) } else { dinfo };
         let dinfo = if pageable { dinfo.push_next(&mut emp).push_next(&mut epg) } else { dinfo };
         let device = unsafe { instance.create_device(pdev, &dinfo, None) }.context("vkCreateDevice")?;
@@ -1292,6 +1306,27 @@ impl VkDevice {
             ),
             timestamp_bits: [0, 1, 2].map(|k| families[picks[k].0 as usize].timestamp_valid_bits),
             vrs: vrs_caps,
+            limits: {
+                let l = &props.limits;
+                vec![
+                    ("maxPerStageDescriptorSampledImages", l.max_per_stage_descriptor_sampled_images as u64),
+                    ("maxPerStageDescriptorStorageImages", l.max_per_stage_descriptor_storage_images as u64),
+                    ("maxPerStageDescriptorSamplers", l.max_per_stage_descriptor_samplers as u64),
+                    ("maxPerStageDescriptorStorageBuffers", l.max_per_stage_descriptor_storage_buffers as u64),
+                    ("maxPerStageResources", l.max_per_stage_resources as u64),
+                    ("maxDescriptorSetSampledImages", l.max_descriptor_set_sampled_images as u64),
+                    ("maxDescriptorSetStorageImages", l.max_descriptor_set_storage_images as u64),
+                    ("maxDescriptorSetSamplers", l.max_descriptor_set_samplers as u64),
+                    ("maxPushConstantsSize", l.max_push_constants_size as u64),
+                    ("descriptorBufferOffsetAlignment", db_props.descriptor_buffer_offset_alignment),
+                    ("maxResourceDescriptorBufferRange", db_props.max_resource_descriptor_buffer_range),
+                    ("resourceDescriptorBufferAddressSpaceSize", db_props.resource_descriptor_buffer_address_space_size),
+                    ("sampledImageDescriptorSize", db_props.sampled_image_descriptor_size as u64),
+                    ("storageImageDescriptorSize", db_props.storage_image_descriptor_size as u64),
+                    ("samplerDescriptorSize", db_props.sampler_descriptor_size as u64),
+                    ("bufferDeviceAddressCaptureReplay", capture_replay_supported as u64),
+                ]
+            },
             occlusion_precise: core.occlusion_query_precise == vk::TRUE,
         };
         let inner = Arc::new(Inner {
@@ -2854,3 +2889,6 @@ fn gpu_upload_type(p: &vk::PhysicalDeviceMemoryProperties) -> Option<(u32, u64)>
 fn sparse_image_info(desc: &TextureDesc) -> vk::ImageCreateInfo<'static> {
     image_info(desc).flags(vk::ImageCreateFlags::SPARSE_BINDING | vk::ImageCreateFlags::SPARSE_RESIDENCY)
 }
+
+/// Title pipelines from D3D12 stream subobjects (P2/V2).
+pub mod pipe;
