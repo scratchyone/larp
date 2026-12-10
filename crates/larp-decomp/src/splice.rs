@@ -264,6 +264,18 @@ impl SpliceEnv {
 }
 
 impl Env for SpliceEnv {
+    fn type_ok(&self, s: Scalar) -> bool {
+        let want = match s {
+            Scalar::F16 => TyDef::Half,
+            Scalar::I16 => TyDef::Int(16),
+            Scalar::I64 => TyDef::Int(64),
+            Scalar::F64 => TyDef::Double,
+            _ => return true,
+        };
+        let Some(t) = self.snap.types.iter().position(|x| *x == want) else { return false };
+        self.snap.insts.iter().any(|i| i.ty as usize == t)
+    }
+
     fn reset(&mut self) {
         self.copied.clear();
         self.copied_insts = 0;

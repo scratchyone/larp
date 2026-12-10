@@ -157,6 +157,11 @@ pub trait Env {
     fn emit(&mut self, e: &mut Emitter<'_, '_>, inst: &Inst, args: &[Vec<Val>]) -> Result<Vec<Val>>;
     /// Forgets what an abandoned emission attempt copied.
     fn reset(&mut self) {}
+    /// Whether the emitter may make values of scalar `s` (a 16- or 64-bit type the
+    /// reference's code has none of would add a feature flag): yes by default.
+    fn type_ok(&self, _s: Scalar) -> bool {
+        true
+    }
     /// Code the body starts with (the reference's prologue effects); none by default.
     fn prologue(&mut self, _: &mut Emitter<'_, '_>) -> Result<()> {
         Ok(())
@@ -723,7 +728,11 @@ impl<'b, 'm> Emitter<'b, 'm> {
             // A value the environment cannot give stays unresolved until something other
             // than the environment reads it (the environment's splices read the reference's
             // operands, not these): a descriptor dword the reference turned into a handle.
-            Err(why) if (to_env || reference_first(&i.op)) && !i.op.has_effect() && i.dst.is_some() => {
+            Err(why)
+                if !i.op.has_effect()
+                    && i.dst.is_some()
+                    && (to_env || reference_first(&i.op) || matches!(why, EmitError::Unsupported(_))) =>
+            {
                 let d = i.dst.unwrap();
                 self.poisoned.insert(d.0, why);
                 let t = self.scalar_ty(i.ty.scalar);
@@ -791,6 +800,11 @@ impl<'b, 'm> Emitter<'b, 'm> {
             *self.stats.native_isa_ops.entry(crate::splice::op_name(&i.op)).or_default() += 1;
         }
         let s = i.ty.scalar;
+        if i.dst.is_some() && !env.type_ok(s) {
+            // The reference keeps this in 32-bit dwords: left unresolved, so the dword the
+            // lift tied a machine value to comes whole from the reference.
+            return Err(EmitError::Unsupported(format!("a {s:?} value the reference keeps in dwords")));
+        }
         let n = usize::from(i.ty.lanes.max(1));
         let need = |k: usize| -> Result<()> {
             if a.len() < k {
