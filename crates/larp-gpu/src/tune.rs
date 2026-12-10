@@ -276,7 +276,6 @@ struct Job {
     readback: ID3D12Resource,
     stamps: ID3D12Resource,
     frequency: u64,
-    _keep: Vec<windows::core::IUnknown>,
 }
 
 /// What reading a save back needs: its place and, for a texture, its rows.
@@ -355,7 +354,7 @@ pub(crate) fn dispatch(list: &HostList, d: Dispatch<'_>) {
     let mut pipes = vec![d.p.pso.clone()];
     pipes.extend(variants.iter().map(|(_, p)| p.clone()));
     match record(list, &d, &saves, slot, &runs, &pipes) {
-        Ok((readback, stamps, keep)) => {
+        Ok((readback, stamps)) => {
             let frequency = crate::host::host()
                 .and_then(|h| h.queue_clock(if list.is_compute() { crate::queues::COMPUTE } else { crate::queues::GRAPHICS }))
                 .map_or(0, |(_, f)| f);
@@ -389,7 +388,6 @@ pub(crate) fn dispatch(list: &HostList, d: Dispatch<'_>) {
                 readback,
                 stamps,
                 frequency,
-                _keep: keep,
             });
         }
         Err(why) => {
@@ -407,7 +405,8 @@ fn make(
     live: &[u8],
     root: &ID3D12RootSignature,
 ) -> Result<Vec<Option<ID3D12PipelineState>>, String> {
-    let dxil = |id: &str| std::fs::read(lane.config.pack.join("dxil").join(format!("{id}.dxil")));
+    let pack = lane.config.pack.clone();
+    let dxil = |id: &str| std::fs::read(pack.join("dxil").join(format!("{id}.dxil")));
     match dxil(&entry.reference) {
         Ok(reference) if reference == live => {}
         Ok(_) => return Err("the live DXIL is not the pack's reference".into()),
@@ -617,7 +616,7 @@ fn copies(list: &HostList, saves: &[Saved], other: &ID3D12Resource, base: u64, w
 /// around the dispatch with that run's pipeline and the copy of what it
 /// wrote to its read-back slot; then the restore, the live pipeline set
 /// again, and the timestamps resolved. Answers the read-back buffer, the
-/// timestamps' buffer and what the list must keep.
+/// timestamps' buffer (the list keeps everything it uses).
 fn record(
     list: &HostList,
     d: &Dispatch<'_>,
@@ -625,7 +624,7 @@ fn record(
     slot: u64,
     runs: &[Run],
     pipes: &[ID3D12PipelineState],
-) -> Result<(ID3D12Resource, ID3D12Resource, Vec<windows::core::IUnknown>), String> {
+) -> Result<(ID3D12Resource, ID3D12Resource), String> {
     let host = crate::host::host().ok_or("no host device")?;
     let saved = buffer(D3D12_HEAP_TYPE_DEFAULT, slot, D3D12_RESOURCE_STATE_COMMON)?;
     let readback = buffer(D3D12_HEAP_TYPE_READBACK, slot * runs.len() as u64, D3D12_RESOURCE_STATE_COPY_DEST)?;
@@ -664,14 +663,12 @@ fn record(
             },
         }
     }
-    let mut keep: Vec<windows::core::IUnknown> = Vec::new();
-    for object in [saved.cast::<windows::core::IUnknown>(), heap.cast(), readback.cast(), stamps.cast()]
-        .into_iter()
-        .chain(pipes.iter().map(|p| p.cast()))
-        .flatten()
-    {
-        list.keep(&object);
-        keep.push(object);
+    list.keep(&saved);
+    list.keep(&heap);
+    list.keep(&readback);
+    list.keep(&stamps);
+    for p in pipes {
+        list.keep(p);
     }
     for s in saves {
         match &s.what {
@@ -679,7 +676,7 @@ fn record(
             Source::Texture { texture, .. } => list.keep(&texture.texture),
         }
     }
-    Ok((readback, stamps, keep))
+    Ok((readback, stamps))
 }
 
 // ----------------------------------------------------------------------------
