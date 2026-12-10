@@ -297,6 +297,10 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 pub(crate) const CARD_COPY: &str =
     "layer: frame generation's copy of the colour without the interface";
 
+/// What the card's time in the copy of the linear HDR scene in front of the
+/// title's HDR interface composite goes under ([`capture_hdr_scene`]).
+pub(crate) const CARD_HDR_SCENE: &str = "layer: frame generation's copy of the linear HDR scene";
+
 /// Before a draw of `pipeline` into `target` alone (no depth), with frame
 /// generation: if `target` is a texture the title presents ([`SHOWN`]) and
 /// the draw is the title's hero composite ([`HERO_COMPOSITE`]), its
@@ -853,6 +857,7 @@ fn capture_hdr_scene(list: &HostList, target: This, texture: &ID3D12Resource) {
     // out of that, as the title's frame starts, is recorded but not
     // submitted yet), it is in the render target layout here.
     let layout = copy_layout(list.layout_now_first(&host_texture));
+    crate::cardzones::own(list, CARD_HDR_SCENE);
     let [to, back] = crate::barriers::around(texture, [0; 6], layout, crate::barriers::ACCESS_COPY_SOURCE);
     crate::barriers::record_textures(&list.list, std::slice::from_ref(&to));
     let at = |resource: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {

@@ -196,6 +196,10 @@ struct Mark {
     /// it, and what a draw's or dispatch's pipeline and targets are.
     calls: u32,
     info: Option<Box<crate::gpuprof::Info>>,
+    /// Of `calls`: those through fallback (old-gen) pipelines, by programs.
+    fallback: Vec<(String, u32)>,
+    /// For the capture: the work recorded under it.
+    work: crate::gpuprof::export::Work,
 }
 
 #[derive(Default)]
@@ -344,10 +348,50 @@ pub(crate) fn draw(
         mark_info(list, key, || pipeline(p), || {
             Some(crate::gpuprof::Info::of(p, (!compute).then(|| targets().into_owned())))
         });
+        if !p.provenance.is_new_gen() {
+            fallback_call(list, p);
+        }
     } else if compute || draws_by_pipeline() {
         mark(list, p.pso.as_raw() as u64, || pipeline(p));
     } else {
         mark(list, targets_key | 2, targets);
+    }
+}
+
+/// A captured draw or dispatch through the fallback (old-gen) pipeline `p`:
+/// counted under the mark its call goes under, the last one taken.
+#[cold]
+fn fallback_call(list: &HostList, p: &crate::pipeline::host::HostPipeline) {
+    let programs = crate::gpuprof::provenance::programs_of(p);
+    let mut m = list.zones.marks();
+    if m.capture.is_none() {
+        return;
+    }
+    if let Some(last) = m.marks.last_mut() {
+        match last.fallback.iter_mut().find(|(named, _)| *named == programs) {
+            Some((_, n)) => *n += 1,
+            None => last.fallback.push((programs, 1)),
+        }
+    }
+}
+
+/// After a draw or dispatch was recorded into `list` (its mark taken): the
+/// work it asks for, added to the mark's in a captured recording only.
+#[inline(always)]
+pub(crate) fn work(list: &HostList, work: impl FnOnce() -> crate::gpuprof::export::Work) {
+    if list.zones.capturing.load(Ordering::Relaxed) {
+        add_work(list, work());
+    }
+}
+
+#[cold]
+fn add_work(list: &HostList, work: crate::gpuprof::export::Work) {
+    let mut m = list.zones.marks();
+    if m.capture.is_none() {
+        return;
+    }
+    if let Some(last) = m.marks.last_mut() {
+        last.work.add(&work);
     }
 }
 
@@ -412,7 +456,14 @@ fn marked(
         if let Some(last) = m.marks.last_mut() {
             last.calls += calls;
         }
-        m.marks.push(Mark { scope, name, calls: 0, info: info().map(Box::new) });
+        m.marks.push(Mark {
+            scope,
+            name,
+            calls: 0,
+            info: info().map(Box::new),
+            fallback: Vec::new(),
+            work: Default::default(),
+        });
         return;
     }
     if m.marks.len() == limit() {
@@ -423,7 +474,7 @@ fn marked(
         // SAFETY: an open list and its own heap.
         unsafe { list.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
     }
-    m.marks.push(Mark { scope, name, calls: 0, info: None });
+    m.marks.push(Mark { scope, name, calls: 0, info: None, fallback: Vec::new(), work: Default::default() });
 }
 
 /// At the close of `list`, behind everything recorded into it: the last
@@ -547,6 +598,24 @@ pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'stati
     layer.name = name;
     marked(list, &layer.zones, key(name), None, Cow::Borrowed(name), || None);
     LAYERS.with(|l| l.borrow_mut().push(layer));
+}
+
+/// A further mark in `list`, a list of the layer's own that [`layer`] began
+/// and that is not closed yet: the work recorded from here on goes under
+/// `name`. Only while a capture records the list: the sums' lists keep a
+/// timestamp for one mark alone.
+pub(crate) fn layer_mark(list: &ID3D12GraphicsCommandList, name: &'static str) {
+    if !on() || !crate::gpuprof::recording() {
+        return;
+    }
+    let at = list.as_raw() as usize;
+    LAYERS.with(|layers| {
+        if let Some(layer) = layers.borrow().iter().rev().find(|x| x.list == at && x.zones.marks().closed == 0)
+            && layer.zones.marks().capture.is_some()
+        {
+            marked(list, &layer.zones, key(name), None, Cow::Borrowed(name), || None);
+        }
+    });
 }
 
 /// Before `list`, a list of the layer's own that [`layer`] began, is
@@ -879,10 +948,13 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending, what: &'static str) {
                     name: mark.name.clone().into_owned(),
                     kind: info.as_ref().map(|i| i.kind),
                     pass: info.as_ref().and_then(|i| i.pass.clone()),
+                    generation: info.as_ref().map(|i| i.generation),
                     programs: info.map(|i| i.programs).unwrap_or_default(),
                     calls: mark.calls,
                     start: captured[k],
                     end: captured[k + 1],
+                    fallback: std::mem::take(&mut mark.fallback),
+                    work: mark.work,
                 }
             })
             .collect();
