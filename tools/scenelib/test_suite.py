@@ -93,7 +93,7 @@ class Suite(unittest.TestCase):
         self.boot = os.path.join(self.t, "boot.json")
         json.dump({"exe": exe, "env": {"LARP_GAME_DIR": "/nowhere"}, "root": self.root}, open(self.boot, "w"))
         m = json.load(open(os.path.join(HERE, "scenes.json")))
-        m["limits"].update({"boot_to_world_s": 20, "scene_s": 20, "replay_s": 20,
+        m["limits"].update({"boot_to_world_s": 20, "scene_s": 20, "replay_s": 20, "shared_root": "",
                             "capture_bytes": 100000, "library_bytes": 10 ** 9, "drive_free_floor_bytes": 1})
         self.manifest = os.path.join(HERE, "scenes.test-tmp.json")
         json.dump(m, open(self.manifest, "w"))
@@ -127,6 +127,13 @@ class Suite(unittest.TestCase):
         code, lines, out = self.suite("-Mode", "integration", "-Baseline", "last", "-Scenes", "city_day")
         self.assertEqual(code, 0, out)
         self.assertIn("PASS pass=1", lines[-1])
+        third_code, third, out = self.suite("-Mode", "integration", "-Baseline", "last", "-Scenes", "city_day")
+        self.assertEqual(third_code, 0, out)
+        second = lines[-1].split()[1]
+        # Older runs keep their summaries only; the baseline keeps its pictures.
+        self.assertEqual(os.listdir(os.path.join(second, "shots")), [])
+        self.assertTrue(os.path.exists(os.path.join(second, "summary.json")))
+        self.assertNotEqual(os.listdir(os.path.join(run, "shots")), [])
 
     def test_a_stopped_route_stops_the_boot_and_fails(self):
         code, lines, out = self.suite("-Mode", "integration", "-Scenes", "city_day,marina_water",
