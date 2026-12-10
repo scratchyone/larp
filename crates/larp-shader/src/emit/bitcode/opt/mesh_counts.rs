@@ -1052,7 +1052,45 @@ impl Module {
             memo: HashMap::new(),
             limit: SPLIT_DEPTH,
         };
-        values.iter().map(|&v| uni.value(v, 0)).collect()
+        let out: Vec<bool> = values.iter().map(|&v| uni.value(v, 0)).collect();
+        if std::env::var_os("LARP_SPLIT_DEBUG").is_some() {
+            // Each value not shown alike: the first value on its way whose
+            // operands all are (what the proof stops at).
+            for (&v, _) in values.iter().zip(&out).filter(|x| !*x.1) {
+                let mut stack = vec![v];
+                let mut seen = std::collections::HashSet::new();
+                while let Some(x) = stack.pop() {
+                    let V::Inst(i) = x else { continue };
+                    if !seen.insert(i) {
+                        continue;
+                    }
+                    let mut bad = Vec::new();
+                    super::super::for_each_operand(&self.insts[i as usize].op, |o| {
+                        if let V::Inst(j) = o
+                            && uni.memo.get(&j) == Some(&false)
+                        {
+                            bad.push(o);
+                        }
+                    });
+                    if bad.is_empty() || matches!(self.insts[i as usize].op, Op::Phi(_)) {
+                        let name = match &self.insts[i as usize].op {
+                            Op::Call(f, _) => self.funcs[*f as usize].name.clone(),
+                            _ => String::new(),
+                        };
+                        eprintln!("split: {v:?} not alike at {i} {name} {:?} in block {:?}", self.insts[i as usize].op, at.get(&i));
+                        if !bad.is_empty() {
+                            stack.extend(bad);
+                        }
+                        if seen.len() > 64 {
+                            break;
+                        }
+                        continue;
+                    }
+                    stack.extend(bad);
+                }
+            }
+        }
+        out
     }
 }
 
