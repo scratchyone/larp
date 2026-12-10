@@ -39,6 +39,16 @@ enum Root {
     View(u64, u64),
 }
 
+/// `LARP_DEPTH_REUSE`: what a title draw drew (`State::depth_note`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Shape {
+    Draw { vertices: u32, instances: u32, first: u32, first_instance: u32 },
+    Indexed { indices: u32, instances: u32, first: u32, base: i32, first_instance: u32 },
+    /// Mesh groups.
+    Mesh(u32),
+    Indirect,
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct VertexView {
@@ -541,6 +551,8 @@ pub(crate) struct State {
     /// The compute host pipelines this recording's dispatches found
     /// ([`crate::pipeline::ReadyCache`]).
     ready: crate::pipeline::ReadyCache,
+    /// `LARP_DEPTH_REUSE`: the open depth pass (`crate::depthreuse`).
+    depth_reuse: crate::depthreuse::Track,
 }
 
 #[derive(Default)]
@@ -3272,8 +3284,18 @@ impl State {
     /// stores with no unordered-access view to make them through, views it
     /// indexes in the heap through the stride table (`SLOT_STRIDES`).
     fn dispatch_access(&self, p: &HostPipeline) -> crate::render_graph::Access {
+        self.access_of(p, &self.compute, &mut |_| {})
+    }
+
+    /// [`State::dispatch_access`] of a pipeline with `roots` (the compute or
+    /// the graphics ones), each view it resolves shown to `seen`.
+    fn access_of(
+        &self,
+        p: &HostPipeline,
+        roots: &[Root],
+        seen: &mut dyn FnMut(&crate::descriptor::View),
+    ) -> crate::render_graph::Access {
         use crate::render_graph::Access;
-        let roots = &self.compute;
         let mut a = Access::default();
         for stage in &p.stages {
             let t = stage.translated();
@@ -3330,6 +3352,7 @@ impl State {
                         };
                         let uav = kind == ResourceType::Uav;
                         unordered += usize::from(uav);
+                        seen(&view);
                         if !view_spans(&view, uav && writes, &mut a) {
                             return Access::unknown();
                         }
@@ -3352,7 +3375,10 @@ impl State {
                     reach,
                     table,
                     crate::descriptor::view,
-                    view_spans,
+                    |v, w, a| {
+                        seen(v);
+                        view_spans(v, w, a)
+                    },
                     writes,
                     &mut a,
                 ) {
@@ -3484,6 +3510,7 @@ impl State {
             kept_unk,
             tex_reads,
             ready,
+            depth_reuse,
         } = self;
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
@@ -3565,6 +3592,7 @@ impl State {
         kept_unk.reuse();
         tex_reads.clear();
         ready.clear();
+        depth_reuse.end();
     }
 
     /// The list handed `[at, at + len)` out to the title (`list.rs`,
@@ -3928,6 +3956,9 @@ impl State {
             }
         }
         self.depth_view = depth_view;
+        if crate::depthreuse::on() {
+            self.depth_reuse.targets(depth_view.map_or(0, |r| r.view_key()));
+        }
         if self.depth_view.is_some_and(|record| crate::resource::depth_and_unordered(record.resource)) {
             crate::resource::DEPTH_UNORDERED[1].fetch_add(1, Ordering::Relaxed);
         }
@@ -6630,6 +6661,7 @@ impl State {
                 &p.root,
                 [x, 1, 1],
             );
+            self.depth_note(list, true, Shape::Mesh(x));
             DRAWN.fetch_add(1, Ordering::Relaxed);
             return;
         }
@@ -6663,6 +6695,7 @@ impl State {
         } else {
             false
         };
+        self.depth_note(list, ran, Shape::Mesh(x));
         self.queried(list, ran);
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -8641,12 +8674,161 @@ impl State {
             self.note_views(list, false, None);
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
+        self.depth_note(list, ran, Shape::Draw { vertices, instances, first, first_instance });
         self.queried(list, ran);
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
+    }
+
+    /// `LARP_DEPTH_REUSE`: the list closes; its open depth pass ends.
+    pub(crate) fn depth_reuse_end(&mut self) {
+        self.depth_reuse.end();
+    }
+
+    /// `LARP_DEPTH_REUSE`: the title cleared depth view `record` (flags: 1
+    /// depth, 2 stencil), the whole of it unless `rects`.
+    pub(crate) fn depth_cleared(
+        &mut self,
+        record: &crate::descriptor::RtvRecord,
+        flags: u32,
+        depth: f32,
+        stencil: u8,
+        rects: bool,
+    ) {
+        use crate::depthreuse::Start;
+        let start = if rects || flags & 1 == 0 {
+            Start::Prior
+        } else {
+            Start::Clear { depth_bits: depth.to_bits(), stencil: (flags & 2 != 0).then_some(stencil) }
+        };
+        self.depth_reuse.cleared(record.view_key(), start);
+    }
+
+    /// `LARP_DEPTH_REUSE`: a title draw of `shape` was recorded on `list`
+    /// if `ran`: into the open depth pass with its class and keys.
+    pub(crate) fn depth_note(&mut self, list: &HostList, ran: bool, shape: Shape) {
+        if !ran || !crate::depthreuse::on() {
+            return;
+        }
+        let Some(view) = self.depth_view else {
+            self.depth_reuse.targets(0);
+            return;
+        };
+        let d = self.depth_reuse_draw(&view, shape);
+        self.depth_reuse.draw(view.view_key(), d);
+        if list.queries().open() {
+            self.depth_reuse.disqualify(crate::depthreuse::Reason::Query);
+        }
+    }
+
+    /// The class and keys of a draw of `shape` into depth view `view` with
+    /// the state set now (`crate::depthreuse::Key`).
+    fn depth_reuse_draw(&self, view: &crate::descriptor::RtvRecord, shape: Shape) -> crate::depthreuse::Draw {
+        use crate::depthreuse::{Class, Draw, Key, Programs, Reason, classify, primitives};
+        /// Constant views up to this size are hashed whole from title memory.
+        const CONSTANTS_HASHED: u32 = 64 << 10;
+        /// Larger read spans count as unknown rather than ask the write
+        /// watch over them.
+        const SPAN_ASKED: u64 = 256 << 20;
+        let p = crate::pipeline::peek_host_pipeline(self.pipeline as This);
+        let fixed = crate::pipeline::depth_reuse_fixed(self.pipeline as This);
+        let (Some(p), Some(mut fixed)) = (p, fixed) else {
+            return Draw { key: 0, loose: 0, structure: 0, prims: None, unknown: true, class: Class::No(Reason::Other) };
+        };
+        fixed.colour_writes &= !self.target_views.is_empty();
+        if self.depth_state == DEPTH_READ {
+            fixed.depth_write = false;
+        }
+        let stores = p.stages.iter().any(|s| {
+            let t = s.translated();
+            t.stores || t.stores_images || t.stores_by_address
+        });
+        let class = classify(&fixed, &Programs { stores });
+        let mut k = Key::default();
+        k.structure(&(p.pso.as_raw() as usize, self.quad_bits, self.topology, view.view_key(), self.depth_state));
+        for v in &self.viewports {
+            k.structure(&[v.TopLeftX, v.TopLeftY, v.Width, v.Height, v.MinDepth, v.MaxDepth].map(f32::to_bits));
+        }
+        for r in &self.scissors {
+            k.structure(&[r.left, r.top, r.right, r.bottom]);
+        }
+        k.structure(&(self.stencil, self.depth_bounds.map(|b| b.map(f32::to_bits))));
+        let mut spans: Vec<(u64, u64)> = Vec::new();
+        for (i, v) in self.vertex.iter().enumerate() {
+            if p.slots & 1 << i != 0 {
+                k.structure(&(v.address, v.size, v.stride));
+                spans.push((v.address, v.address.saturating_add(u64::from(v.size))));
+            }
+        }
+        let (prims, indirect) = match shape {
+            Shape::Draw { vertices, instances, first, first_instance } => {
+                k.structure(&(0u8, vertices, instances, first, first_instance));
+                (Some(primitives(self.topology, vertices, instances)), false)
+            }
+            Shape::Indexed { indices, instances, first, base, first_instance } => {
+                k.structure(&(1u8, indices, instances, first, base, first_instance));
+                k.structure(&(self.index.address, self.index.size, self.index.format));
+                spans.push((self.index.address, self.index.address.saturating_add(u64::from(self.index.size))));
+                (Some(primitives(self.topology, indices, instances)), false)
+            }
+            Shape::Mesh(groups) => {
+                k.structure(&(2u8, groups));
+                (None, false)
+            }
+            // The arguments are in memory the card may write.
+            Shape::Indirect => (None, true),
+        };
+        for (slot, r) in self.graphics.iter().enumerate() {
+            match r {
+                Root::None => {}
+                Root::Table(at) => k.structure(&(slot, 0u8, at)),
+                Root::View(at, size) => k.structure(&(slot, 1u8, at, size)),
+                Root::Constants(values) => {
+                    k.structure(&(slot, 2u8, values.len()));
+                    k.content(values.as_slice());
+                }
+            }
+        }
+        let mut views = Vec::new();
+        let access = self.access_of(&p, &self.graphics, &mut |v| views.push(v.clone()));
+        k.unknown = access.unknown || indirect;
+        let mut bytes = Vec::new();
+        for v in &views {
+            k.content(v);
+            if let crate::descriptor::View::Constant(at, size) = *v {
+                if size > CONSTANTS_HASHED {
+                    k.unknown = true;
+                    continue;
+                }
+                bytes.resize(size as usize, 0);
+                if crate::host::read_title(at as *const u8, &mut bytes) {
+                    k.content(bytes.as_slice());
+                } else {
+                    k.unknown = true;
+                }
+            }
+        }
+        // Versions of the rest: the write watch's journal of CPU writes.
+        spans.extend(access.reads.iter().copied());
+        for (start, end) in spans {
+            if end <= start {
+                continue;
+            }
+            if end - start > SPAN_ASKED {
+                k.unknown = true;
+                continue;
+            }
+            let (s, e) = (start as usize, end as usize);
+            match crate::watch::asked(s, e).or_else(|| crate::watch::writes(s, e)) {
+                Some((_, pages)) => k.version(pages.as_slice()),
+                None => k.unknown = true,
+            }
+        }
+        let (key, loose, structure) = k.finish();
+        Draw { key, loose, structure, prims, unknown: k.unknown, class }
     }
 
     /// A title draw on `list`, recorded on the host if `ran`: the title's
@@ -8941,6 +9123,7 @@ impl State {
             self.note_views(list, false, None);
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
+        self.depth_note(list, ran, Shape::Indexed { indices, instances, first, base, first_instance });
         self.queried(list, ran);
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);

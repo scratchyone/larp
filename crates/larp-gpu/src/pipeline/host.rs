@@ -165,6 +165,34 @@ fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D1
 }
 
 impl GraphicsState {
+    /// `LARP_DEPTH_REUSE`: the state that bears on what a draw writes
+    /// (`crate::depthreuse::classify`). Colour writes as the pipeline
+    /// declares them; the caller knows whether targets are bound.
+    pub(crate) fn depth_reuse_fixed(&self) -> crate::depthreuse::Fixed {
+        let d = &self.depth;
+        let keeps = |f: &D3D12_DEPTH_STENCILOP_DESC| {
+            f.StencilFailOp == D3D12_STENCIL_OP_KEEP
+                && f.StencilDepthFailOp == D3D12_STENCIL_OP_KEEP
+                && f.StencilPassOp == D3D12_STENCIL_OP_KEEP
+        };
+        let count = (self.targets.NumRenderTargets as usize).min(8);
+        let per_target = self.blend.IndependentBlendEnable.as_bool();
+        let colour_writes = (0..count).any(|i| {
+            self.targets.RTFormats[i] != DXGI_FORMAT_UNKNOWN
+                && self.blend.RenderTarget[if per_target { i } else { 0 }].RenderTargetWriteMask != 0
+        });
+        crate::depthreuse::Fixed {
+            depth_enable: d.DepthEnable.as_bool(),
+            depth_write: d.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ALL,
+            depth_func: d.DepthFunc.0 as u32,
+            stencil_enable: d.StencilEnable.as_bool(),
+            stencil_write_mask: d.StencilWriteMask,
+            stencil_keeps: keeps(&d.FrontFace) && keeps(&d.BackFace),
+            depth_bounds: self.depth_bounds,
+            colour_writes,
+        }
+    }
+
     /// Whether a draw can set the quad sample mask with this pipeline (the
     /// title's dithered fade-in, `super::quad_pipeline`): depth-tested,
     /// depth format 20, triangles, one sample. Every quad mask variant seen
