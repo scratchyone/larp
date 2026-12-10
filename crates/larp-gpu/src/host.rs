@@ -17283,6 +17283,9 @@ impl Meter {
             if let Some(line) = card_idle_line(line_frames) {
                 tracing::info!("{line}");
             }
+            if let Some(line) = crate::submitzones::stages_line(line_frames) {
+                tracing::info!("{line}");
+            }
             crate::reflex::line();
             crate::cardzones::report();
             crate::shadow::memory_line();
