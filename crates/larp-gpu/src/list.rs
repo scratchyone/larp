@@ -885,10 +885,7 @@ fn end_at_vulkan(this: This, cut: crate::vk_compute::Cut) {
         crate::vk_compute::stays_here(current, &cut);
         return;
     };
-    list.state
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .flush_kept(current);
+    list.state.lock().flush_kept(current);
     let open = crate::query::hand_over(current);
     current.end_at_vulkan(cut.run.clone());
     current.close();
@@ -898,10 +895,7 @@ fn end_at_vulkan(this: This, cut: crate::vk_compute::Cut) {
     }
     if let Some(host) = list.host.as_ref() {
         cut.record_back(host);
-        list.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .replay(host);
+        list.state.lock().replay(host);
         crate::query::take_over(host, open);
         replay_open_pix_if(list, host, crate::pix::forward_enabled());
     }

@@ -6071,7 +6071,7 @@ impl State {
                 return None;
             }
         };
-        self.flush_batch(list);
+        self.flush_batch(list, Why::Kind);
         if !self.bind(list, p, true) {
             // Dropped, as on D3D12; nothing was recorded for it.
             DROPPED.fetch_add(1, Ordering::Relaxed);
