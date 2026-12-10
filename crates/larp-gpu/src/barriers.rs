@@ -106,7 +106,8 @@ pub(crate) const ACCESS_COPY_DEST: u32 = 0x400;
 pub(crate) const ACCESS_COPY_SOURCE: u32 = 0x800;
 const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
 // D3D12_BARRIER_LAYOUT values; 31 is the console's for a back buffer handed
-// to the display.
+// to the display, and on the host (Agility SDK 1.618 on)
+// DIRECT_QUEUE_GENERIC_READ_COMPUTE_QUEUE_ACCESSIBLE ([`LAYOUT_SHARED_READ`]).
 pub(crate) const LAYOUT_UNDEFINED: u32 = u32::MAX;
 pub(crate) const LAYOUT_COMMON: u32 = 0;
 const LAYOUT_GENERIC_READ: u32 = 1;
@@ -124,6 +125,12 @@ const LAYOUT_DIRECT_GENERIC_READ: u32 = 19;
 const LAYOUT_COMPUTE_QUEUE_COMMON: u32 = 24;
 const LAYOUT_COMPUTE_QUEUE_COPY_DEST: u32 = 29;
 const LAYOUT_DISPLAYED: u32 = 31;
+/// The host's `D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_GENERIC_READ_COMPUTE_QUEUE_ACCESSIBLE`:
+/// the accesses of `DIRECT_QUEUE_GENERIC_READ` (depth read included), and a
+/// compute queue may read a texture in it; only a direct list may take a
+/// texture into or out of it. A host layout only, never the title's (whose
+/// 31 is [`LAYOUT_DISPLAYED`]).
+pub(crate) const LAYOUT_SHARED_READ: u32 = 31;
 
 /// `D3D12_BARRIER_SYNC` bits legal on `D3D12_COMMAND_LIST_TYPE_COMPUTE`
 /// (DirectX-Specs `D3D12EnhancedBarriers.md`: Command Queue Sync Compatibility).
@@ -453,7 +460,14 @@ fn written_layout(layout: u32) -> bool {
 /// each). `depth_unordered`: the texture is a depth texture the title also
 /// asks unordered access for.
 fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32, u32) {
-    let layout = if crate::asyncsplit::agnostic_layouts() { queue_agnostic(layout) } else { layout };
+    side_for(layout, access, sync, depth_unordered, crate::asyncsplit::agnostic_layouts())
+}
+
+/// [`side`], with the async splitter's queue-agnostic layouts or without.
+/// The title's direct-queue read layout is made agnostic after the title's
+/// own layouts are read: its twin's value is the title's [`LAYOUT_DISPLAYED`].
+fn side_for(layout: u32, access: u32, sync: u32, depth_unordered: bool, agnostic: bool) -> (u32, u32, u32) {
+    let layout = if agnostic && layout != LAYOUT_DIRECT_GENERIC_READ { queue_agnostic(layout) } else { layout };
     // (ALL names every stage: no other bit goes with it. NONE goes with no
     // access.)
     let with_copy = |sync: u32| if sync & SYNC_ALL != 0 || sync == SYNC_NONE { sync } else { sync | SYNC_COPY };
@@ -476,6 +490,7 @@ fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32
         }
         _ => (layout, access, sync),
     };
+    let layout = if agnostic && layout == LAYOUT_DIRECT_GENERIC_READ { queue_agnostic(layout) } else { layout };
     // The enhanced-barrier spec requires NONE to pair with NO_ACCESS and
     // ALL to stand alone. Widen malformed title scopes conservatively.
     let sync = if sync & SYNC_ALL != 0 {
@@ -488,17 +503,21 @@ fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32
     (layout, access, sync)
 }
 
-/// The layout both queue types may use for a `DIRECT_QUEUE_*` layout (18
-/// to 23: common, generic read, unordered access, shader resource, copy
-/// source and destination), and any other unchanged. With
-/// `LARP_OPT_ASYNC_SPLIT` a span of a graphics list runs on the compute
-/// queue and may read, through a view picked from a heap, any texture the
-/// title left in a read layout (`crate::asyncsplit`); a direct queue's
-/// layout may not be used there.
+/// The layout a compute queue may also use for a `DIRECT_QUEUE_*` layout,
+/// with every access the direct layout allows (the specification's "Layout
+/// Access Compatibility"): generic read (depth, shading-rate and resolve
+/// reads included) to [`LAYOUT_SHARED_READ`]; unordered access, shader
+/// resource, copy source and destination to their common twins. Any other
+/// is unchanged, the direct queue's common one too: `COMMON` does not allow
+/// unordered access. With `LARP_OPT_ASYNC_SPLIT` a span of a graphics list
+/// runs on the compute queue and may read, through a view picked from a
+/// heap, any texture the title left in a read layout (`crate::asyncsplit`);
+/// a direct queue's layout may not be used there. The map is of layouts
+/// only, never of the accesses an entry names: the layout a barrier says a
+/// texture is in must be the one an earlier barrier left it in.
 pub(crate) const fn queue_agnostic(layout: u32) -> u32 {
     match layout {
-        18 => LAYOUT_COMMON,
-        LAYOUT_DIRECT_GENERIC_READ => LAYOUT_GENERIC_READ,
+        LAYOUT_DIRECT_GENERIC_READ => LAYOUT_SHARED_READ,
         20 => LAYOUT_UNORDERED_ACCESS,
         21 => LAYOUT_SHADER_RESOURCE,
         22 => LAYOUT_COPY_SOURCE,
@@ -596,8 +615,9 @@ pub(crate) fn state_layout_for(state: u32, compute: bool) -> u32 {
         0x2000 => LAYOUT_RESOLVE_SOURCE,
         0x100_0000 => LAYOUT_SHADING_RATE_SOURCE,
         // Several read states together: with the depth read, the direct
-        // queue's on graphics lists; generic read on compute lists.
-        state if state & 0x20 != 0 && !compute && !crate::asyncsplit::agnostic_layouts() => LAYOUT_DIRECT_GENERIC_READ,
+        // queue's on graphics lists (its queue-agnostic twin with the async
+        // splitter, [`side`]); generic read on compute lists.
+        state if state & 0x20 != 0 && !compute => LAYOUT_DIRECT_GENERIC_READ,
         _ => LAYOUT_GENERIC_READ,
     }
 }
@@ -608,8 +628,8 @@ pub(crate) fn state_layout_for(state: u32, compute: bool) -> u32 {
 /// compatible with.
 fn holds(layout: u32, access: u32) -> bool {
     match access {
-        ACCESS_SHADER_RESOURCE => matches!(layout, 0 | 1 | 6 | 18 | 19 | 21),
-        ACCESS_COPY_SOURCE => matches!(layout, 0 | 1 | 7 | 18 | 19 | 22),
+        ACCESS_SHADER_RESOURCE => matches!(layout, 0 | 1 | 6 | 18 | 19 | 21 | LAYOUT_SHARED_READ),
+        ACCESS_COPY_SOURCE => matches!(layout, 0 | 1 | 7 | 18 | 19 | 22 | LAYOUT_SHARED_READ),
         ACCESS_COPY_DEST => matches!(layout, 0 | 8 | 18 | 23),
         _ => false,
     }
@@ -650,8 +670,10 @@ pub(crate) fn uniform_d3d12_state(texture: &crate::resource::HostTexture) -> Opt
         return None;
     }
     Some(match first {
-        LAYOUT_COMMON | LAYOUT_DISPLAYED => D3D12_RESOURCE_STATE_COMMON.0 as u32,
-        LAYOUT_GENERIC_READ | LAYOUT_DIRECT_GENERIC_READ => D3D12_RESOURCE_STATE_GENERIC_READ.0 as u32,
+        LAYOUT_COMMON => D3D12_RESOURCE_STATE_COMMON.0 as u32,
+        LAYOUT_GENERIC_READ | LAYOUT_DIRECT_GENERIC_READ | LAYOUT_SHARED_READ => {
+            D3D12_RESOURCE_STATE_GENERIC_READ.0 as u32
+        }
         LAYOUT_RENDER_TARGET => D3D12_RESOURCE_STATE_RENDER_TARGET.0 as u32,
         LAYOUT_UNORDERED_ACCESS => D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0 as u32,
         LAYOUT_SHADER_RESOURCE => {
@@ -2596,14 +2618,70 @@ mod tests {
         assert_eq!(split_class(1, std::ptr::from_ref(&empty).cast()), BarrierClass::UNKNOWN);
     }
 
+    /// The accesses each host layout allows: the specification's "Layout
+    /// Access Compatibility" (D3D12EnhancedBarriers.md).
+    fn spec_accesses(layout: u32) -> u32 {
+        const SR: u32 = 0x80;
+        const UAV: u32 = 0x10;
+        const CD: u32 = 0x400;
+        const CS: u32 = 0x800;
+        const DSR: u32 = 0x40;
+        const DSW: u32 = 0x20;
+        const RS: u32 = 0x2000;
+        const SRS: u32 = 0x10000;
+        match layout {
+            0 => SR | CD | CS,
+            18 | 24 => SR | CD | CS | UAV,
+            1 | 25 => SR | CS,
+            19 | LAYOUT_SHARED_READ => SR | CS | DSR | SRS | RS,
+            2 => 0x8,
+            3 | 20 | 26 => UAV,
+            4 => DSR | DSW,
+            5 => DSR,
+            6 | 21 | 27 => SR,
+            7 | 22 | 28 => CS,
+            8 | 23 | 29 => CD,
+            9 => RS,
+            10 => 0x1000,
+            11 => SRS,
+            _ => 0,
+        }
+    }
+
+    /// An entry's `(layout, access)` the runtime takes.
+    fn spec_ok(layout: u32, access: u32) -> bool {
+        layout == LAYOUT_UNDEFINED
+            || access == ACCESS_COMMON
+            || access == ACCESS_NO_ACCESS
+            || access & !spec_accesses(layout) == 0
+    }
+
+    /// A compute queue may access a texture in the host layout.
+    fn compute_reads(layout: u32) -> bool {
+        is_compute_legal_layout(layout) || layout == LAYOUT_SHARED_READ
+    }
+
     #[test]
-    fn queue_agnostic_layouts_are_compute_legal() {
-        for direct in 18..=23 {
+    fn queue_agnostic_layouts_keep_every_access_and_a_compute_queue_may_use_them() {
+        for direct in 19..=23 {
             let agnostic = queue_agnostic(direct);
             assert_ne!(agnostic, direct);
-            assert!(is_compute_legal_layout(agnostic), "{direct} -> {agnostic}");
+            assert!(compute_reads(agnostic), "{direct} -> {agnostic}");
+            assert_eq!(
+                spec_accesses(direct) & !spec_accesses(agnostic),
+                0,
+                "{direct} -> {agnostic} loses accesses the title's entries name"
+            );
         }
-        assert_eq!(queue_agnostic(LAYOUT_DIRECT_GENERIC_READ), LAYOUT_GENERIC_READ);
+        // Depth reads stay legal: not GENERIC_READ.
+        assert_eq!(queue_agnostic(LAYOUT_DIRECT_GENERIC_READ), LAYOUT_SHARED_READ);
+        // COMMON has no unordered access: the direct queue's common one has
+        // no twin and stays.
+        assert_ne!(spec_accesses(18) & !spec_accesses(LAYOUT_COMMON), 0);
+        assert_eq!(queue_agnostic(18), 18);
+        // Only a direct list takes a texture into or out of the shared read
+        // layout: never a compute list's barrier.
+        assert!(!is_compute_legal_layout(LAYOUT_SHARED_READ));
         for other in [
             LAYOUT_COMMON,
             LAYOUT_RENDER_TARGET,
@@ -2616,6 +2694,62 @@ mod tests {
         ] {
             assert_eq!(queue_agnostic(other), other);
         }
+    }
+
+    /// With the async splitter's layouts every title entry still records as
+    /// a valid barrier wherever it did without them (the overnight run's
+    /// `ERROR a host command list did not close (0x80070057)`: the title's
+    /// depth read with shader read went to GENERIC_READ, which has no depth
+    /// read, and the direct queue's common layout with unordered access to
+    /// COMMON, which has none).
+    #[test]
+    fn split_layouts_keep_every_title_entry_valid() {
+        let layouts = (0..=11).chain(18..=23).chain([LAYOUT_DISPLAYED, LAYOUT_UNDEFINED]);
+        let accesses = [
+            ACCESS_COMMON,
+            ACCESS_NO_ACCESS,
+            0x80,
+            0x80 | 0x40,
+            0x40,
+            0x10,
+            0x10 | 0x80,
+            0x400,
+            0x800,
+            0x80 | 0x800,
+            0x2000,
+            0x10000,
+            0x80 | 0x40 | 0x2000 | 0x10000,
+            0x8,
+            0x20 | 0x40,
+            0x1000,
+        ];
+        for layout in layouts {
+            for access in accesses {
+                for depth_unordered in [false, true] {
+                    let plain = side_for(layout, access, SYNC_ALL, depth_unordered, false);
+                    let split = side_for(layout, access, SYNC_ALL, depth_unordered, true);
+                    if spec_ok(plain.0, plain.1) {
+                        assert!(
+                            spec_ok(split.0, split.1),
+                            "title ({layout}, {access:#x}): host {:?} without the split, {:?} with it",
+                            (plain.0, plain.1),
+                            (split.0, split.1)
+                        );
+                    }
+                }
+            }
+        }
+        let depth_read = side_for(LAYOUT_DIRECT_GENERIC_READ, 0x80 | 0x40, 0x10 | 0x20, false, true);
+        assert_eq!((depth_read.0, depth_read.1), (LAYOUT_SHARED_READ, 0x80 | 0x40 | ACCESS_COPY_SOURCE));
+        // The title's own 31 (displayed) is not the host's.
+        assert_eq!(side_for(LAYOUT_DISPLAYED, ACCESS_COMMON, SYNC_ALL, false, true).0, LAYOUT_COMMON);
+        assert_eq!(side_for(18, 0x10, SYNC_COMPUTE_SHADING, false, true).0, 18);
+        // A legacy depth read with shader read takes the same layout as an
+        // enhanced one, so the two kinds of barrier agree on where it is.
+        let legacy = state_layout_for(0x20 | 0x40 | 0x80, false);
+        assert_eq!(side_for(legacy, ACCESS_COMMON, SYNC_ALL, false, true).0, LAYOUT_SHARED_READ);
+        assert!(holds(LAYOUT_SHARED_READ, ACCESS_SHADER_RESOURCE) && holds(LAYOUT_SHARED_READ, ACCESS_COPY_SOURCE));
+        assert!(!holds(LAYOUT_SHARED_READ, ACCESS_COPY_DEST));
     }
 
     fn dummy_texture_barrier(sync: [u32; 2], access: [u32; 2], layout: [u32; 2]) -> Texture {

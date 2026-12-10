@@ -58,8 +58,15 @@
 //! title takes depth read with shader read to `DIRECT_QUEUE_GENERIC_READ`.
 //! With splitting on, every queue-specific direct layout is given its
 //! queue-agnostic twin (`crate::barriers` `queue_agnostic`), which both
-//! queues may use. That costs a decompression at the transition on hardware
-//! that keeps compressed data a compute queue cannot read.
+//! queues may use and which allows every access the direct one does: depth
+//! read with shader read goes to
+//! `DIRECT_QUEUE_GENERIC_READ_COMPUTE_QUEUE_ACCESSIBLE` (Agility SDK 1.618
+//! on, [`SHARED_READ_SDK`]), not `GENERIC_READ`, which has no depth read
+//! (that made every such barrier invalid and the list's `Close` fail with
+//! `E_INVALIDARG`). The direct queue's `COMMON` has none: `COMMON` lacks
+//! unordered access, so it stays, and a barrier naming it is not a span's.
+//! That costs a decompression at the transition on hardware that keeps
+//! compressed data a compute queue cannot read.
 //!
 //! # Which spans
 //!
@@ -111,9 +118,16 @@ pub(crate) fn requested<'a>(
     split.or(compute)
 }
 
+/// The first Agility SDK whose runtime has the layout
+/// `DIRECT_QUEUE_GENERIC_READ_COMPUTE_QUEUE_ACCESSIBLE`
+/// (`crate::barriers::LAYOUT_SHARED_READ`), which a split run takes the
+/// title's direct-queue read layout to.
+pub(crate) const SHARED_READ_SDK: u32 = 618;
+
 /// The mode of this run: [`Mode::Split`] needs host queue `COMPUTE` to be a
-/// true compute queue (`crate::queues::async_compute`); without one a split
-/// request measures only.
+/// true compute queue (`crate::queues::async_compute`) and an Agility SDK
+/// runtime of [`SHARED_READ_SDK`] or later; without them a split request
+/// measures only.
 pub(crate) fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
     *MODE.get_or_init(|| {
@@ -121,10 +135,18 @@ pub(crate) fn mode() -> Mode {
             std::env::var_os("LARP_OPT_ASYNC_SPLIT").as_deref(),
             std::env::var_os("LARP_OPT_ASYNC_COMPUTE").as_deref(),
         ));
+        let sdk = crate::pipeline::library::agility_sdk_version();
         let mode = if asked == Mode::Split && !crate::queues::async_compute() {
             tracing::warn!(
                 "async split: LARP_OPT_ASYNC_SPLIT=1 needs the async compute queue (LARP_ASYNC_COMPUTE on, \
                  LARP_ONE_QUEUE off, late submission); measuring only"
+            );
+            Mode::Census
+        } else if asked == Mode::Split && !sdk.is_some_and(|v| v >= SHARED_READ_SDK) {
+            tracing::warn!(
+                sdk = ?sdk,
+                "async split: LARP_OPT_ASYNC_SPLIT=1 needs the Agility SDK runtime {SHARED_READ_SDK} or later \
+                 (the depth-read layout a compute queue may also read); measuring only"
             );
             Mode::Census
         } else {
@@ -263,6 +285,40 @@ impl BarrierClass {
     }
 }
 
+/// What an [`Op::Other`] is, for the census of why spans were joined.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Other {
+    /// Copies, resolves, uploads by address.
+    Copy = 0,
+    /// Render-target and depth clears.
+    Clear = 1,
+    /// Query begin, end and resolve.
+    Query = 2,
+    /// Value writes and waits, pipeline syncs.
+    Sync = 3,
+    /// Indirect execution of dispatches (and of a signature not read).
+    Indirect = 4,
+    /// Legacy (`ResourceBarrier`) barriers.
+    LegacyBarrier = 5,
+    /// The layer's own work in the list (upscalers, ray-tracing hooks).
+    Foreign = 6,
+}
+const OTHERS: usize = 7;
+
+/// The op an `ExecuteIndirect` of the title's signature argument `kind` is:
+/// indirect draws (`D3D12_INDIRECT_ARGUMENT_TYPE` draw 0, indexed draw 1,
+/// mesh dispatch 10) are draws.
+/// Their arguments, and the count, are read at `SYNC_EXECUTE_INDIRECT`: a
+/// span that wrote them is waited for by a barrier entry naming its work
+/// ([`waits_span`]) before them, as for any other draw. Dispatches, and
+/// whatever is not read, join.
+pub(crate) const fn indirect_op(kind: Option<u32>) -> Op {
+    match kind {
+        Some(0 | 1 | 10) => Op::Draw,
+        _ => Op::Other(Other::Indirect),
+    }
+}
+
 /// A title list command, as the splitter sees it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Op {
@@ -280,9 +336,9 @@ pub(crate) enum Op {
     /// A title barrier call (`BarrierX` groups).
     Barrier(BarrierClass),
     /// Anything else: copies, clears, resolves, queries, value writes and
-    /// waits, pipeline syncs, indirect execution, legacy barriers, the
+    /// waits, pipeline syncs, indirect dispatches, legacy barriers, the
     /// layer's foreign work (upscalers, ray-tracing hooks).
-    Other,
+    Other(Other),
     /// The title closes the list.
     End,
 }
@@ -327,17 +383,30 @@ impl Steps {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Ended {
     /// Its own barriers order later graphics work behind it.
-    OwnBarrier = 0,
+    OwnBarrier,
     /// A barrier entry waits for work it ran.
-    Barrier = 1,
+    Barrier,
     /// A command that is not a draw, state or barrier.
-    Other = 2,
+    Other(Other),
     /// The next dispatch (a span opens behind it).
-    Dispatch = 3,
+    Dispatch,
     /// The list's end.
-    End = 4,
+    End,
 }
-const ENDED: usize = 5;
+
+impl Ended {
+    /// Its slot in the census.
+    const fn index(self) -> usize {
+        match self {
+            Self::OwnBarrier => 0,
+            Self::Barrier => 1,
+            Self::Dispatch => 2,
+            Self::End => 3,
+            Self::Other(o) => 4 + o as usize,
+        }
+    }
+}
+const ENDED: usize = 4 + OTHERS;
 
 /// A finished span, as measured.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -430,7 +499,8 @@ impl Splitter {
                             match op {
                                 Op::Barrier(_) => Ended::Barrier,
                                 Op::End => Ended::End,
-                                _ => Ended::Other,
+                                Op::Other(o) => Ended::Other(o),
+                                _ => unreachable!("only barriers and other commands join a span at once"),
                             }
                         };
                         ended(span, why);
@@ -458,7 +528,7 @@ impl Splitter {
                     Op::Barrier(_) => Ended::Barrier,
                     Op::Dispatch(_) => Ended::Dispatch,
                     Op::End => Ended::End,
-                    Op::Other => Ended::Other,
+                    Op::Other(o) => Ended::Other(o),
                 };
                 let span = *span;
                 ended(span, why);
@@ -498,8 +568,9 @@ pub(crate) const fn qualifies(dispatches: u32, draws: u32, min_dispatches: u32, 
 }
 
 /// Totals since the last census line: spans, moved, dispatches in spans,
-/// draws beside them, then spans by [`Ended`].
-static CENSUS: [AtomicU64; 4 + ENDED] = [const { AtomicU64::new(0) }; 4 + ENDED];
+/// draws beside them, spans of at least [`min_dispatches`], the most draws
+/// beside one of those, then spans by [`Ended`].
+static CENSUS: [AtomicU64; 6 + ENDED] = [const { AtomicU64::new(0) }; 6 + ENDED];
 /// The spans between census lines.
 const CENSUS_EVERY: u64 = 4096;
 
@@ -514,12 +585,17 @@ pub(crate) fn finished(span: Span, why: Ended) {
     CENSUS[1].fetch_add(u64::from(span.apply), Relaxed);
     CENSUS[2].fetch_add(u64::from(span.dispatches), Relaxed);
     CENSUS[3].fetch_add(u64::from(span.draws), Relaxed);
-    CENSUS[4 + why as usize].fetch_add(1, Relaxed);
+    if span.dispatches >= min_dispatches() {
+        CENSUS[4].fetch_add(1, Relaxed);
+        CENSUS[5].fetch_max(u64::from(span.draws), Relaxed);
+    }
+    CENSUS[6 + why.index()].fetch_add(1, Relaxed);
     if CENSUS[0].fetch_add(1, Relaxed) + 1 >= CENSUS_EVERY {
         let take = |i: usize| CENSUS[i].swap(0, Relaxed);
         let spans = take(0);
-        let [moved, dispatches, draws] = [1, 2, 3].map(take);
-        let ended: [u64; ENDED] = std::array::from_fn(|i| take(4 + i));
+        let [moved, dispatches, draws, long, most_draws] = [1, 2, 3, 4, 5].map(take);
+        let ended: [u64; ENDED] = std::array::from_fn(|i| take(6 + i));
+        let other = |o: Other| ended[Ended::Other(o).index()];
         let qualified = LEARNED
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -531,12 +607,22 @@ pub(crate) fn finished(span: Span, why: Ended) {
             moved,
             dispatches,
             draws_beside = draws,
-            joined_by_own_barrier = ended[0],
-            joined_by_barrier = ended[1],
-            joined_by_other = ended[2],
-            joined_by_next_dispatch = ended[3],
-            joined_at_list_end = ended[4],
+            spans_of_min_dispatches = long,
+            most_draws_beside_one = most_draws,
+            joined_by_own_barrier = ended[Ended::OwnBarrier.index()],
+            joined_by_barrier = ended[Ended::Barrier.index()],
+            joined_by_next_dispatch = ended[Ended::Dispatch.index()],
+            joined_at_list_end = ended[Ended::End.index()],
+            joined_by_copy = other(Other::Copy),
+            joined_by_clear = other(Other::Clear),
+            joined_by_query = other(Other::Query),
+            joined_by_sync = other(Other::Sync),
+            joined_by_indirect_dispatch = other(Other::Indirect),
+            joined_by_legacy_barrier = other(Other::LegacyBarrier),
+            joined_by_layer_work = other(Other::Foreign),
             keys_qualified = qualified,
+            min_dispatches = min_dispatches(),
+            min_draws = min_draws(),
             submissions_split = crate::host::ASYNC_SPLIT_STATS[0].swap(0, Relaxed),
             segments_sent = crate::host::ASYNC_SPLIT_STATS[1].swap(0, Relaxed),
             "async split: census"
@@ -708,14 +794,67 @@ mod tests {
         assert_eq!(ended[0].0.draws, 0);
     }
 
+    const EVERY_OTHER: [Other; OTHERS] = [
+        Other::Copy,
+        Other::Clear,
+        Other::Query,
+        Other::Sync,
+        Other::Indirect,
+        Other::LegacyBarrier,
+        Other::Foreign,
+    ];
+
     #[test]
     fn every_other_command_joins() {
-        let (steps, ended) = run(&[Op::Dispatch(1), Op::Other, Op::Draw, Op::End], true);
-        assert_eq!(cuts(&steps), [Cut::OpenSpan, Cut::CloseAndJoin]);
-        assert_eq!(ended[0].1, Ended::Other);
-        let (steps, ended) = run(&[Op::Dispatch(1), Op::Draw, Op::Other, Op::Draw, Op::End], true);
+        for o in EVERY_OTHER {
+            let (steps, ended) = run(&[Op::Dispatch(1), Op::Other(o), Op::Draw, Op::End], true);
+            assert_eq!(cuts(&steps), [Cut::OpenSpan, Cut::CloseAndJoin]);
+            assert_eq!(ended[0].1, Ended::Other(o));
+            let (steps, ended) = run(&[Op::Dispatch(1), Op::Draw, Op::Other(o), Op::Draw, Op::End], true);
+            assert_eq!(cuts(&steps), [Cut::OpenSpan, Cut::CloseSpan, Cut::Join]);
+            assert_eq!(ended[0].1, Ended::Other(o));
+        }
+    }
+
+    #[test]
+    fn the_census_counts_each_join_in_its_own_slot() {
+        let all: Vec<Ended> = [Ended::OwnBarrier, Ended::Barrier, Ended::Dispatch, Ended::End]
+            .into_iter()
+            .chain(EVERY_OTHER.map(Ended::Other))
+            .collect();
+        let mut slots: Vec<usize> = all.iter().map(|e| e.index()).collect();
+        slots.sort_unstable();
+        assert_eq!(slots, (0..ENDED).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn indirect_draws_are_draws_and_indirect_dispatches_join() {
+        assert_eq!(indirect_op(Some(0)), Op::Draw);
+        assert_eq!(indirect_op(Some(1)), Op::Draw);
+        assert_eq!(indirect_op(Some(10)), Op::Draw);
+        for kind in [Some(2), Some(105), Some(3), Some(5), Some(9), None] {
+            assert_eq!(indirect_op(kind), Op::Other(Other::Indirect), "{kind:?}");
+        }
+    }
+
+    /// The title's draws after a run of dispatches are indirect: they run
+    /// beside the span, and its key qualifies to be moved next time.
+    #[test]
+    fn a_span_beside_indirect_draws_qualifies() {
+        let mut ops = vec![Op::Dispatch(5), Op::Dispatch(5), Op::Neutral];
+        ops.extend(std::iter::repeat_n(indirect_op(Some(10)), 16));
+        ops.push(Op::End);
+        let (steps, ended) = run(&ops, true);
         assert_eq!(cuts(&steps), [Cut::OpenSpan, Cut::CloseSpan, Cut::Join]);
-        assert_eq!(ended[0].1, Ended::Other);
+        let (span, why) = ended[0];
+        assert_eq!((span.key, span.dispatches, span.draws, why), (5, 2, 16, Ended::End));
+        assert!(qualifies(span.dispatches, span.draws, 2, 16));
+        // Before: each indirect draw joined the span, which never qualified.
+        let mut ops = vec![Op::Dispatch(5), Op::Dispatch(5)];
+        ops.extend(std::iter::repeat_n(Op::Other(Other::Indirect), 16));
+        ops.push(Op::End);
+        let (_, ended) = run(&ops, true);
+        assert_eq!((ended[0].0.draws, ended[0].1), (0, Ended::Other(Other::Indirect)));
     }
 
     #[test]
@@ -771,7 +910,7 @@ mod tests {
             Op::Barrier(waits),
             Op::Barrier(quiet),
             Op::Barrier(own),
-            Op::Other,
+            Op::Other(Other::Copy),
         ];
         let n = alphabet.len();
         let len = 6;

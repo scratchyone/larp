@@ -639,21 +639,35 @@ impl<T> LiveSlot<T> {
 /// Returns the loaded `D3D12Core.dll` path and `VS_FIXEDFILEINFO` version (if available),
 /// so logs immediately distinguish Agility SDK 1.620.x from Windows System32 inbox D3D12Core.
 pub(crate) fn d3d12core_info() -> String {
-    // SAFETY: queries the already-loaded D3D12Core.dll module handle and path.
-    let Ok(module) = (unsafe { GetModuleHandleW(w!("D3D12Core.dll")) }) else {
-        return "D3D12Core.dll not loaded".to_owned();
+    let Some(path) = d3d12core_path() else {
+        return "D3D12Core.dll not loaded or its path unavailable".to_owned();
     };
+    let ver = d3d12core_version_at(&path).map_or_else(|| "unknown".to_owned(), |(a, b, c, d)| format!("{a}.{b}.{c}.{d}"));
+    format!("{path} ({ver})")
+}
+
+/// The path of the loaded `D3D12Core.dll`.
+fn d3d12core_path() -> Option<String> {
+    // SAFETY: queries the already-loaded D3D12Core.dll module handle and path.
+    let module = unsafe { GetModuleHandleW(w!("D3D12Core.dll")) }.ok()?;
     let mut buf = [0u16; 520];
     let len = unsafe { GetModuleFileNameW(Some(module), &mut buf) } as usize;
-    if len == 0 || len >= buf.len() {
-        return "D3D12Core.dll (path unavailable)".to_owned();
-    }
-    let path = String::from_utf16_lossy(&buf[..len]);
-    let ver = std::fs::read(&path)
-        .ok()
-        .and_then(|bytes| pe_fixed_file_version(&bytes))
-        .map_or_else(|| "unknown".to_owned(), |(a, b, c, d)| format!("{a}.{b}.{c}.{d}"));
-    format!("{path} ({ver})")
+    (len != 0 && len < buf.len()).then(|| String::from_utf16_lossy(&buf[..len]))
+}
+
+fn d3d12core_version_at(path: &str) -> Option<(u16, u16, u16, u16)> {
+    std::fs::read(path).ok().and_then(|bytes| pe_fixed_file_version(&bytes))
+}
+
+/// The Agility SDK version of the loaded `D3D12Core.dll` (its file version
+/// is `1.<sdk>.<patch>.0`), `None` for Windows' own runtime or none loaded.
+pub(crate) fn agility_sdk_version() -> Option<u32> {
+    agility_sdk_of(d3d12core_version_at(&d3d12core_path()?)?)
+}
+
+/// The Agility SDK version a `D3D12Core.dll` file version names.
+pub(crate) fn agility_sdk_of((major, minor, _, _): (u16, u16, u16, u16)) -> Option<u32> {
+    (major == 1 && minor >= 600).then_some(u32::from(minor))
 }
 
 fn pe_fixed_file_version(dll: &[u8]) -> Option<(u16, u16, u16, u16)> {

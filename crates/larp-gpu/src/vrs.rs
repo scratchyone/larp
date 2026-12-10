@@ -772,8 +772,8 @@ fn build_downsample_barriers(
     let mut after = Vec::with_capacity(2);
     // Layouts a direct list may read as `SHADER_RESOURCE` without a change
     // (COMMON, GENERIC_READ, SHADER_RESOURCE, DIRECT_QUEUE_COMMON /
-    // GENERIC_READ / SHADER_RESOURCE).
-    let src_already_srv = matches!(src_layout, 0 | 1 | 6 | 18 | 19 | 21);
+    // GENERIC_READ / SHADER_RESOURCE, DIRECT_QUEUE_GENERIC_READ_COMPUTE_QUEUE_ACCESSIBLE).
+    let src_already_srv = matches!(src_layout, 0 | 1 | 6 | 18 | 19 | 21 | crate::barriers::LAYOUT_SHARED_READ);
     if !src_already_srv {
         let is_undef = src_layout == crate::barriers::LAYOUT_UNDEFINED;
         let (orig_sync, orig_access) = if is_undef {
