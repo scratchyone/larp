@@ -69,7 +69,8 @@ translation that declares `WaveSize(32)` is refused. With `LP_NATIVE_VECTOR_WIDT
 - raises `LP_MAX_VECTOR_WIDTH` to 1024 (32 lanes);
 - fixes a stack overflow at 32 lanes: `lp_build_pack` (`lp_bld_nir_soa.c`) writes `2 * length`
   shuffle entries into an array of `LP_MAX_VECTOR_WIDTH / 32` (found with a debug build's stack
-  protector; it crashed about 40% of generated programs and silently corrupted others).
+  protector; it crashed about 40% of generated programs, and may have corrupted results of others
+  without crashing; that part is unverified).
 
 Measured dead ends (2026-12-10): `LP_MAX_VECTOR_WIDTH` 2048 still crashes some generated programs
 (cause not found), and raising `LP_MIN_VECTOR_ALIGN` breaks texel fetches. Waves of 64 do not
