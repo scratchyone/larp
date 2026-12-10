@@ -18,7 +18,12 @@ use rdna2_sem::ops::{self, LaneIn};
 use rustc_apfloat::ieee::{Double, Half, Single};
 use rustc_apfloat::{Float, FloatConvert, Round};
 
-const RMS: [Round; 4] = [Round::NearestTiesToEven, Round::TowardPositive, Round::TowardNegative, Round::TowardZero];
+const RMS: [Round; 4] = [
+    Round::NearestTiesToEven,
+    Round::TowardPositive,
+    Round::TowardNegative,
+    Round::TowardZero,
+];
 
 // ---------------------------------------------------------------------------
 // MODE.
@@ -51,7 +56,13 @@ impl Mode {
             for den in 0..4 {
                 for ieee in [false, true] {
                     for ovfl in [false, true] {
-                        v.push(Mode { rm, den_in: den & 1 != 0, den_out: den & 2 != 0, ieee, ovfl });
+                        v.push(Mode {
+                            rm,
+                            den_in: den & 1 != 0,
+                            den_out: den & 2 != 0,
+                            ieee,
+                            ovfl,
+                        });
                     }
                 }
             }
@@ -61,10 +72,22 @@ impl Mode {
 }
 
 fn run(op: &str, mode: u32, src: &[u128]) -> u128 {
-    static OPS: std::sync::OnceLock<std::collections::HashMap<&'static str, ops::Op>> = std::sync::OnceLock::new();
-    let o = OPS.get_or_init(|| ops::all().into_iter().map(|o| (o.name, o)).collect()).get(op).unwrap_or_else(|| panic!("no op {op}"));
-    let s: Vec<C> = o.src.iter().zip(src).map(|(t, &x)| C::new(t.width(), x)).collect();
-    let r = (o.c)(&LaneIn { mode: C::u32(mode), src: s });
+    static OPS: std::sync::OnceLock<std::collections::HashMap<&'static str, ops::Op>> =
+        std::sync::OnceLock::new();
+    let o = OPS
+        .get_or_init(|| ops::all().into_iter().map(|o| (o.name, o)).collect())
+        .get(op)
+        .unwrap_or_else(|| panic!("no op {op}"));
+    let s: Vec<C> = o
+        .src
+        .iter()
+        .zip(src)
+        .map(|(t, &x)| C::new(t.width(), x))
+        .collect();
+    let r = (o.c)(&LaneIn {
+        mode: C::u32(mode),
+        src: s,
+    });
     r.d.or(r.sd).unwrap().v
 }
 
@@ -103,7 +126,11 @@ impl F {
         x & (self.sign() - 1) == 0
     }
     fn flush(self, x: u128, keep: bool) -> u128 {
-        if !keep && self.denorm(x) { x & self.sign() } else { x }
+        if !keep && self.denorm(x) {
+            x & self.sign()
+        } else {
+            x
+        }
     }
     fn quiet(self, x: u128, ieee: bool) -> u128 {
         if ieee { x | 1 << (self.m - 1) } else { x }
@@ -180,7 +207,11 @@ fn to_f64(f: F, x: u128) -> f64 {
 }
 
 fn ovfl16(m: Mode, r: u128, srcs: &[u128]) -> u128 {
-    if m.ovfl && H.inf(r) && srcs.iter().all(|&s| !H.inf(s) && !H.nan(s)) { (r & 0x8000) | 0x7bff } else { r }
+    if m.ovfl && H.inf(r) && srcs.iter().all(|&s| !H.inf(s) && !H.nan(s)) {
+        (r & 0x8000) | 0x7bff
+    } else {
+        r
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -210,7 +241,13 @@ fn ref_bin(f: F, op: &str, a: u128, b: u128, m: Mode) -> u128 {
         let r = ap(f, k, x, y, 0, rm);
         if f.nan(r) {
             f.default_nan()
-        } else if !m.den_out && k == '*' && !f.zero(r) && !f.inf(r) && f.w <= 32 && tiny_unbounded(f, to_f64(f, x) * to_f64(f, y), rm) {
+        } else if !m.den_out
+            && k == '*'
+            && !f.zero(r)
+            && !f.inf(r)
+            && f.w <= 32
+            && tiny_unbounded(f, to_f64(f, x) * to_f64(f, y), rm)
+        {
             // f16 and f32 products are exact in f64.
             r & f.sign()
         } else {
@@ -222,7 +259,11 @@ fn ref_bin(f: F, op: &str, a: u128, b: u128, m: Mode) -> u128 {
 
 fn ref_fma(f: F, a: u128, b: u128, c: u128, m: Mode) -> u128 {
     let rm = RMS[m.rm];
-    let (x, y, z) = (f.flush(a, m.den_in), f.flush(b, m.den_in), f.flush(c, m.den_in));
+    let (x, y, z) = (
+        f.flush(a, m.den_in),
+        f.flush(b, m.den_in),
+        f.flush(c, m.den_in),
+    );
     let invalid_product = (f.inf(x) && f.zero(y)) || (f.zero(x) && f.inf(y));
     let r = if invalid_product {
         f.default_nan()
@@ -236,17 +277,29 @@ fn ref_fma(f: F, a: u128, b: u128, c: u128, m: Mode) -> u128 {
             r
         } else if f.zero(z) {
             // A zero addend: the product's rule.
-            if tiny_unbounded(f, to_f64(f, x) * to_f64(f, y), rm) { r & f.sign() } else { r }
+            if tiny_unbounded(f, to_f64(f, x) * to_f64(f, y), rm) {
+                r & f.sign()
+            } else {
+                r
+            }
         } else if f.w == 16 {
             // f16: unbounded tininess of the exact result (exact in f64: 22-bit
             // product and an addend within 2^-24..2^16).
             let e = to_f64(f, x) * to_f64(f, y) + to_f64(f, z);
-            if tiny_unbounded(f, e, rm) { r & f.sign() } else { r }
+            if tiny_unbounded(f, e, rm) {
+                r & f.sign()
+            } else {
+                r
+            }
         } else {
             f.flush(r, false)
         }
     };
-    if f.w == 16 { ovfl16(m, r, &[a, b, c]) } else { r }
+    if f.w == 16 {
+        ovfl16(m, r, &[a, b, c])
+    } else {
+        r
+    }
 }
 
 /// Native-float compare of input-flushed operands.
@@ -297,7 +350,11 @@ fn ref_minmax(f: F, max: bool, a: u128, b: u128, m: Mode) -> u128 {
 fn ref_med3(f: F, a: u128, b: u128, c: u128, m: Mode) -> u128 {
     let mn = |x, y| ref_minmax(f, false, x, y, m);
     let mx = |x, y| ref_minmax(f, true, x, y, m);
-    let (a, b, c) = (f.flush(a, m.den_in), f.flush(b, m.den_in), f.flush(c, m.den_in));
+    let (a, b, c) = (
+        f.flush(a, m.den_in),
+        f.flush(b, m.den_in),
+        f.flush(c, m.den_in),
+    );
     if f.nan(a) || f.nan(b) || f.nan(c) {
         return mn(mn(a, b), c);
     }
@@ -313,9 +370,17 @@ fn ref_med3(f: F, a: u128, b: u128, c: u128, m: Mode) -> u128 {
 
 /// gfx10.1 v_mad_f32 (split, always flushing) and v_mad_legacy_f32 (split).
 fn ref_mad(a: u128, b: u128, c: u128, m: Mode, legacy: bool) -> u128 {
-    let m = Mode { den_in: false, den_out: false, ..m };
+    let m = Mode {
+        den_in: false,
+        den_out: false,
+        ..m
+    };
     let (x, y) = (S.flush(a, false), S.flush(b, false));
-    let p = if legacy && (S.zero(x) || S.zero(y)) { 0 } else { ref_bin(S, "mul", x, y, m) };
+    let p = if legacy && (S.zero(x) || S.zero(y)) {
+        0
+    } else {
+        ref_bin(S, "mul", x, y, m)
+    };
     ref_bin(S, "add", p, c, m)
 }
 
@@ -385,7 +450,9 @@ fn shard() -> (u64, u64) {
 /// number of checks and the failures (at most a few per thread).
 fn par(count: u64, each: impl Fn(u64, &mut Vec<String>) -> u64 + Sync) -> (u64, Vec<String>) {
     let (si, sn) = shard();
-    let threads = std::thread::available_parallelism().map(|n| n.get() as u64).unwrap_or(1);
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get() as u64)
+        .unwrap_or(1);
     let out = std::sync::Mutex::new((0u64, Vec::new()));
     std::thread::scope(|s| {
         for t in 0..threads {
@@ -407,8 +474,16 @@ fn par(count: u64, each: impl Fn(u64, &mut Vec<String>) -> u64 + Sync) -> (u64, 
 }
 
 fn report(name: &str, (n, bad): (u64, Vec<String>)) {
-    eprintln!("{name}: {n} checks, {} failures (shard {:?})", bad.len(), shard());
-    assert!(bad.is_empty(), "{name}: {}", bad[..bad.len().min(10)].join("\n"));
+    eprintln!(
+        "{name}: {n} checks, {} failures (shard {:?})",
+        bad.len(),
+        shard()
+    );
+    assert!(
+        bad.is_empty(),
+        "{name}: {}",
+        bad[..bad.len().min(10)].join("\n")
+    );
 }
 
 fn chk(op: &str, w: u32, m: Mode, src: &[u128], want: u128, bad: &mut Vec<String>) -> u64 {
@@ -419,9 +494,20 @@ fn chk(op: &str, w: u32, m: Mode, src: &[u128], want: u128, bad: &mut Vec<String
     1
 }
 
-const F32_BIN: [(&str, &str); 4] = [("v_add_f32", "add"), ("v_sub_f32", "sub"), ("v_subrev_f32", "subrev"), ("v_mul_f32", "mul")];
-const F16_BIN: [(&str, &str); 3] = [("v_add_f16", "add"), ("v_sub_f16", "sub"), ("v_mul_f16", "mul")];
-const F32_CMPS: [&str; 11] = ["eq", "ge", "gt", "lg", "le", "lt", "neq", "nge", "ngt", "nle", "nlt"];
+const F32_BIN: [(&str, &str); 4] = [
+    ("v_add_f32", "add"),
+    ("v_sub_f32", "sub"),
+    ("v_subrev_f32", "subrev"),
+    ("v_mul_f32", "mul"),
+];
+const F16_BIN: [(&str, &str); 3] = [
+    ("v_add_f16", "add"),
+    ("v_sub_f16", "sub"),
+    ("v_mul_f16", "mul"),
+];
+const F32_CMPS: [&str; 11] = [
+    "eq", "ge", "gt", "lg", "le", "lt", "neq", "nge", "ngt", "nle", "nlt",
+];
 const F16_CMPS: [&str; 6] = ["eq", "gt", "le", "lt", "neq", "nlt"];
 
 /// One random round over every farith op (except the exhaustive f16 binaries).
@@ -437,7 +523,14 @@ fn random_round(g: &mut Rng, modes: &[Mode], bad: &mut Vec<String>) -> u64 {
     for (op, kind) in F16_BIN {
         n += chk(op, 16, m, &[h0, h1], ref_bin(H, kind, h0, h1, m), bad);
     }
-    n += chk("v_add_f64", 64, m, &[d0, d1], ref_bin(D, "add", d0, d1, m), bad);
+    n += chk(
+        "v_add_f64",
+        64,
+        m,
+        &[d0, d1],
+        ref_bin(D, "add", d0, d1, m),
+        bad,
+    );
     let fma = ref_fma(S, a, b, c, m);
     for op in ["v_fma_f32", "v_fmac_f32", "v_fmaak_f32"] {
         n += chk(op, 32, m, &[a, b, c], fma, bad);
@@ -446,31 +539,105 @@ fn random_round(g: &mut Rng, modes: &[Mode], bad: &mut Vec<String>) -> u64 {
     for op in ["v_mad_f32", "v_mac_f32", "v_madak_f32"] {
         n += chk(op, 32, m, &[a, b, c], mad, bad);
     }
-    n += chk("v_mad_legacy_f32", 32, m, &[a, b, c], ref_mad(a, b, c, m, true), bad);
+    n += chk(
+        "v_mad_legacy_f32",
+        32,
+        m,
+        &[a, b, c],
+        ref_mad(a, b, c, m, true),
+        bad,
+    );
     let (fa, fb) = (S.flush(a, m.den_in), S.flush(b, m.den_in));
-    let legacy = if S.zero(fa) || S.zero(fb) { 0 } else { ref_bin(S, "mul", a, b, m) };
+    let legacy = if S.zero(fa) || S.zero(fb) {
+        0
+    } else {
+        ref_bin(S, "mul", a, b, m)
+    };
     n += chk("v_mul_legacy_f32", 32, m, &[a, b], legacy, bad);
-    n += chk("v_min_f32", 32, m, &[a, b], ref_minmax(S, false, a, b, m), bad);
-    n += chk("v_max_f32", 32, m, &[a, b], ref_minmax(S, true, a, b, m), bad);
+    n += chk(
+        "v_min_f32",
+        32,
+        m,
+        &[a, b],
+        ref_minmax(S, false, a, b, m),
+        bad,
+    );
+    n += chk(
+        "v_max_f32",
+        32,
+        m,
+        &[a, b],
+        ref_minmax(S, true, a, b, m),
+        bad,
+    );
     let mn3 = ref_minmax(S, false, ref_minmax(S, false, a, b, m), c, m);
     let mx3 = ref_minmax(S, true, ref_minmax(S, true, a, b, m), c, m);
     n += chk("v_min3_f32", 32, m, &[a, b, c], mn3, bad);
     n += chk("v_max3_f32", 32, m, &[a, b, c], mx3, bad);
-    n += chk("v_med3_f32", 32, m, &[a, b, c], ref_med3(S, a, b, c, m), bad);
-    n += chk("v_min_f16", 16, m, &[h0, h1], ref_minmax(H, false, h0, h1, m), bad);
-    n += chk("v_max_f16", 16, m, &[h0, h1], ref_minmax(H, true, h0, h1, m), bad);
+    n += chk(
+        "v_med3_f32",
+        32,
+        m,
+        &[a, b, c],
+        ref_med3(S, a, b, c, m),
+        bad,
+    );
+    n += chk(
+        "v_min_f16",
+        16,
+        m,
+        &[h0, h1],
+        ref_minmax(H, false, h0, h1, m),
+        bad,
+    );
+    n += chk(
+        "v_max_f16",
+        16,
+        m,
+        &[h0, h1],
+        ref_minmax(H, true, h0, h1, m),
+        bad,
+    );
     let f16fma = ref_fma(H, h0, h1, h2, m);
     n += chk("v_fma_f16", 16, m, &[h0, h1, h2], f16fma, bad);
     n += chk("v_fmac_f16", 16, m, &[h0, h1, h2], f16fma, bad);
-    n += chk("v_med3_f16", 16, m, &[h0, h1, h2], ref_med3(H, h0, h1, h2, m), bad);
+    n += chk(
+        "v_med3_f16",
+        16,
+        m,
+        &[h0, h1, h2],
+        ref_med3(H, h0, h1, h2, m),
+        bad,
+    );
     for p in F32_CMPS {
-        n += chk(&format!("v_cmp_{p}_f32"), 32, m, &[a, b], ref_cmp(S, p, a, b, m.den_in) as u128, bad);
+        n += chk(
+            &format!("v_cmp_{p}_f32"),
+            32,
+            m,
+            &[a, b],
+            ref_cmp(S, p, a, b, m.den_in) as u128,
+            bad,
+        );
     }
     for p in F16_CMPS {
-        n += chk(&format!("v_cmp_{p}_f16"), 16, m, &[h0, h1], ref_cmp(H, p, h0, h1, m.den_in) as u128, bad);
+        n += chk(
+            &format!("v_cmp_{p}_f16"),
+            16,
+            m,
+            &[h0, h1],
+            ref_cmp(H, p, h0, h1, m.den_in) as u128,
+            bad,
+        );
     }
     let mask = (g.next() & 0x3ff) as u128;
-    n += chk("v_cmp_class_f32", 32, m, &[a, mask], (class_ref(a as u32) as u128 & mask != 0) as u128, bad);
+    n += chk(
+        "v_cmp_class_f32",
+        32,
+        m,
+        &[a, mask],
+        (class_ref(a as u32) as u128 & mask != 0) as u128,
+        bad,
+    );
     n
 }
 
@@ -485,7 +652,12 @@ fn every_op_random() {
     for _ in 0..30_000 {
         random_round(&mut g, &modes, &mut bad);
     }
-    assert!(bad.is_empty(), "{} failures:\n{}", bad.len(), bad[..bad.len().min(10)].join("\n"));
+    assert!(
+        bad.is_empty(),
+        "{} failures:\n{}",
+        bad.len(),
+        bad[..bad.len().min(10)].join("\n")
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -495,10 +667,36 @@ fn every_op_random() {
 /// denormals flushed both ways and inputs kept with outputs flushed; FP16_OVFL
 /// toward −∞.
 fn modes_f16_bin() -> Vec<Mode> {
-    let mut v: Vec<Mode> = (0..4).map(|rm| Mode { rm, den_in: true, den_out: true, ieee: true, ovfl: false }).collect();
-    v.push(Mode { rm: 0, den_in: false, den_out: false, ieee: false, ovfl: false });
-    v.push(Mode { rm: 0, den_in: true, den_out: false, ieee: false, ovfl: false });
-    v.push(Mode { rm: 2, den_in: true, den_out: true, ieee: false, ovfl: true });
+    let mut v: Vec<Mode> = (0..4)
+        .map(|rm| Mode {
+            rm,
+            den_in: true,
+            den_out: true,
+            ieee: true,
+            ovfl: false,
+        })
+        .collect();
+    v.push(Mode {
+        rm: 0,
+        den_in: false,
+        den_out: false,
+        ieee: false,
+        ovfl: false,
+    });
+    v.push(Mode {
+        rm: 0,
+        den_in: true,
+        den_out: false,
+        ieee: false,
+        ovfl: false,
+    });
+    v.push(Mode {
+        rm: 2,
+        den_in: true,
+        den_out: true,
+        ieee: false,
+        ovfl: true,
+    });
     v
 }
 
@@ -533,14 +731,41 @@ fn f16_cmp_minmax_exhaustive() {
             let mut n = 0;
             for b in 0..1u128 << 16 {
                 for keep in [false, true] {
-                    let m = Mode { rm: 0, den_in: keep, den_out: !keep, ieee: false, ovfl: false };
+                    let m = Mode {
+                        rm: 0,
+                        den_in: keep,
+                        den_out: !keep,
+                        ieee: false,
+                        ovfl: false,
+                    };
                     for p in F16_CMPS {
-                        n += chk(&format!("v_cmp_{p}_f16"), 16, m, &[a, b], ref_cmp(H, p, a, b, keep) as u128, bad);
+                        n += chk(
+                            &format!("v_cmp_{p}_f16"),
+                            16,
+                            m,
+                            &[a, b],
+                            ref_cmp(H, p, a, b, keep) as u128,
+                            bad,
+                        );
                     }
                     for ieee in [false, true] {
                         let m = Mode { ieee, ..m };
-                        n += chk("v_min_f16", 16, m, &[a, b], ref_minmax(H, false, a, b, m), bad);
-                        n += chk("v_max_f16", 16, m, &[a, b], ref_minmax(H, true, a, b, m), bad);
+                        n += chk(
+                            "v_min_f16",
+                            16,
+                            m,
+                            &[a, b],
+                            ref_minmax(H, false, a, b, m),
+                            bad,
+                        );
+                        n += chk(
+                            "v_max_f16",
+                            16,
+                            m,
+                            &[a, b],
+                            ref_minmax(H, true, a, b, m),
+                            bad,
+                        );
                     }
                 }
             }
@@ -558,7 +783,10 @@ fn every_op_random_1e7() {
     report(
         "every farith op, 1e7 random rounds",
         par(1000, |chunk, bad| {
-            let mut g = Rng((0x9e37_79b9_7f4a_7c15u64 ^ si << 40 ^ chunk.wrapping_mul(0x2545_f491_4f6c_dd1d)) | 1);
+            let mut g = Rng((0x9e37_79b9_7f4a_7c15u64
+                ^ si << 40
+                ^ chunk.wrapping_mul(0x2545_f491_4f6c_dd1d))
+                | 1);
             (0..10_000).map(|_| random_round(&mut g, &modes, bad)).sum()
         }),
     );

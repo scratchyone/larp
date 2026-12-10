@@ -119,10 +119,17 @@ pub struct Policy {
 }
 
 impl Policy {
-    pub const RDNA2: Policy = Policy { nan: NanRule::FirstQuieted, tiny: Tiny::AfterRounding, fma_tiny: Tiny::InFormat };
+    pub const RDNA2: Policy = Policy {
+        nan: NanRule::FirstQuieted,
+        tiny: Tiny::AfterRounding,
+        fma_tiny: Tiny::InFormat,
+    };
     /// Plain IEEE 754 with default-NaN results: what the soft-float tests compare to.
-    pub const IEEE_DEFAULT_NAN: Policy =
-        Policy { nan: NanRule::Default, tiny: Tiny::AfterRounding, fma_tiny: Tiny::AfterRounding };
+    pub const IEEE_DEFAULT_NAN: Policy = Policy {
+        nan: NanRule::Default,
+        tiny: Tiny::AfterRounding,
+        fma_tiny: Tiny::AfterRounding,
+    };
 }
 
 /// The float controls an operation reads, as 1- and 2-bit vectors (so they may be
@@ -287,7 +294,11 @@ pub fn shr_sticky<B: Bv>(x: &B, n: &B) -> B {
 pub fn round_pack<B: Bv>(f: Fmt, sign: &B, exp: &B, sig: &B, c: &Ctl<B>) -> B {
     // Room for the kept bits, guard, round and a spare: widen on the right (the
     // top bit keeps its exponent).
-    let sig = if sig.width() < f.m + 4 { sig.zext(f.m + 4).shli(f.m + 4 - sig.width()) } else { sig.clone() };
+    let sig = if sig.width() < f.m + 4 {
+        sig.zext(f.m + 4).shli(f.m + 4 - sig.width())
+    } else {
+        sig.clone()
+    };
     let w = sig.width();
     // Normalize: top bit to W-1.
     let lz = sig.clz();
@@ -315,23 +326,44 @@ pub fn round_pack<B: Bv>(f: Fmt, sign: &B, exp: &B, sig: &B, c: &Ctl<B>) -> B {
     let up = B::ite(
         &r.eqi(rm::RNE),
         &up_rne,
-        &B::ite(&r.eqi(rm::RTP), &up_rtp, &B::ite(&r.eqi(rm::RTN), &up_rtn, &B::f())),
+        &B::ite(
+            &r.eqi(rm::RTP),
+            &up_rtp,
+            &B::ite(&r.eqi(rm::RTN), &up_rtn, &B::f()),
+        ),
     );
     let mant = t.lshri(2).trunc(f.m + 2); // m+1 bits + carry
     let mant = mant.add(&up.zext(f.m + 2));
     // Encode: (biased exponent − 1) × 2^m + mant, where a denormal has biased − 1 = 0
     // with mant < 2^m and the carries take care of the rest.
-    let be1 = B::ite(&below, &B::zero(EW), &exp.addi((f.bias() - 1) as u128 & crate::bv::mask(EW)));
+    let be1 = B::ite(
+        &below,
+        &B::zero(EW),
+        &exp.addi((f.bias() - 1) as u128 & crate::bv::mask(EW)),
+    );
     let ww = f.w() + 2;
-    let enc = be1.resize(ww).shl(&B::lit(ww, f.m as u128)).add(&mant.zext(ww));
+    let enc = be1
+        .resize(ww)
+        .shl(&B::lit(ww, f.m as u128))
+        .add(&mant.zext(ww));
     // Overflow: biased exponent field reached all ones (or exp too large before).
-    let too_big = exp.sgt(&B::lit(EW, f.emax() as u128)).bor(&enc.uge(&B::lit(ww, f.inf())));
+    let too_big = exp
+        .sgt(&B::lit(EW, f.emax() as u128))
+        .bor(&enc.uge(&B::lit(ww, f.inf())));
     let to_inf = B::ite(
         &r.eqi(rm::RNE),
         &B::t(),
-        &B::ite(&r.eqi(rm::RTP), &sign.not(), &B::ite(&r.eqi(rm::RTN), sign, &B::f())),
+        &B::ite(
+            &r.eqi(rm::RTP),
+            &sign.not(),
+            &B::ite(&r.eqi(rm::RTN), sign, &B::f()),
+        ),
     );
-    let ovf = B::ite(&to_inf, &B::lit(f.w() - 1, f.inf()), &B::lit(f.w() - 1, f.max_finite()));
+    let ovf = B::ite(
+        &to_inf,
+        &B::lit(f.w() - 1, f.inf()),
+        &B::lit(f.w() - 1, f.max_finite()),
+    );
     let body = B::ite(&too_big, &ovf, &enc.trunc(f.w() - 1));
     let out = sign.concat(&body);
     // Zero significand: signed zero.
@@ -347,7 +379,11 @@ pub fn round_pack<B: Bv>(f: Fmt, sign: &B, exp: &B, sig: &B, c: &Ctl<B>) -> B {
             let uup = B::ite(
                 &r.eqi(rm::RNE),
                 &ug.band(&ur.bor(&ulsb)),
-                &B::ite(&r.eqi(rm::RTP), &uin.band(&sign.not()), &B::ite(&r.eqi(rm::RTN), &uin.band(sign), &B::f())),
+                &B::ite(
+                    &r.eqi(rm::RTP),
+                    &uin.band(&sign.not()),
+                    &B::ite(&r.eqi(rm::RTN), &uin.band(sign), &B::f()),
+                ),
             );
             let all_ones = u.extract(f.m + 2, 2).eq(&B::ones(f.m + 1));
             let e2 = B::ite(&uup.band(&all_ones), &exp.addi(1), &exp);
@@ -378,9 +414,20 @@ pub fn add<B: Bv>(f: Fmt, a: &B, b: &B, c: &Ctl<B>) -> B {
     let ub = unpack(f, &b);
     let w = 2 * (f.m + 1) + 3;
     // align: larger exponent first
-    let a_big = ub.exp.slt(&ua.exp).bor(&ua.exp.eq(&ub.exp).band(&ub.sig.ule(&ua.sig)));
-    let (hi_s, hi_e, hi_m) = (B::ite(&a_big, &ua.sign, &ub.sign), B::ite(&a_big, &ua.exp, &ub.exp), B::ite(&a_big, &ua.sig, &ub.sig));
-    let (lo_s, lo_e, lo_m) = (B::ite(&a_big, &ub.sign, &ua.sign), B::ite(&a_big, &ub.exp, &ua.exp), B::ite(&a_big, &ub.sig, &ua.sig));
+    let a_big = ub
+        .exp
+        .slt(&ua.exp)
+        .bor(&ua.exp.eq(&ub.exp).band(&ub.sig.ule(&ua.sig)));
+    let (hi_s, hi_e, hi_m) = (
+        B::ite(&a_big, &ua.sign, &ub.sign),
+        B::ite(&a_big, &ua.exp, &ub.exp),
+        B::ite(&a_big, &ua.sig, &ub.sig),
+    );
+    let (lo_s, lo_e, lo_m) = (
+        B::ite(&a_big, &ub.sign, &ua.sign),
+        B::ite(&a_big, &ub.exp, &ua.exp),
+        B::ite(&a_big, &ub.sig, &ua.sig),
+    );
     let top = w - 2; // hi's top bit lands here, one spare bit above for the carry
     let hi_w = hi_m.zext(w).shli(top - f.m);
     let lo_w = lo_m.zext(w).shli(top - f.m);
@@ -394,7 +441,11 @@ pub fn add<B: Bv>(f: Fmt, a: &B, b: &B, c: &Ctl<B>) -> B {
     let r = B::ite(&exact_zero, &zero_of(f, &cancel_sign(c)), &r);
     // zeros
     let both_zero_sign = B::ite(&sa.eq(&sb), &sa, &cancel_sign(c));
-    let r = B::ite(&za.band(&zb), &zero_of(f, &both_zero_sign), &B::ite(&za, &b, &B::ite(&zb, &a, &r)));
+    let r = B::ite(
+        &za.band(&zb),
+        &zero_of(f, &both_zero_sign),
+        &B::ite(&za, &b, &B::ite(&zb, &a, &r)),
+    );
     // infinities
     let r = B::ite(&ia, &a, &B::ite(&ib, &b, &r));
     let r = B::ite(&inf_inf_opp, &B::lit(f.w(), f.default_nan()), &r);
@@ -421,7 +472,13 @@ pub fn mul<B: Bv>(f: Fmt, a: &B, b: &B, c: &Ctl<B>) -> B {
     let p = ua.sig.zext(w).mul(&ub.sig.zext(w));
     // sig_a × sig_b × 2^(ea − m + eb − m); top bit of a w-bit p is 2^(w−1)
     // exponent of bit w−1: ea + eb + 1
-    let r = round_pack(f, &s, &ua.exp.add(&ub.exp).addi(1), &p.zext(w + 2).shli(2), c);
+    let r = round_pack(
+        f,
+        &s,
+        &ua.exp.add(&ub.exp).addi(1),
+        &p.zext(w + 2).shli(2),
+        c,
+    );
     let r = B::ite(&za.bor(&zb), &zero_of(f, &s), &r);
     let r = B::ite(&ia.bor(&ib), &inf_of(f, &s), &r);
     let r = B::ite(&invalid, &B::lit(f.w(), f.default_nan()), &r);
@@ -430,7 +487,10 @@ pub fn mul<B: Bv>(f: Fmt, a: &B, b: &B, c: &Ctl<B>) -> B {
 
 /// a × b + c, rounded once.
 pub fn fma<B: Bv>(f: Fmt, a: &B, b: &B, cc: &B, c: &Ctl<B>) -> B {
-    assert!(3 * (f.m + 1) + 8 <= 128, "fma of {f:?} is wider than 128 bits");
+    assert!(
+        3 * (f.m + 1) + 8 <= 128,
+        "fma of {f:?} is wider than 128 bits"
+    );
     let a = flush_in(f, a, &c.den_in);
     let b = flush_in(f, b, &c.den_in);
     let z = flush_in(f, cc, &c.den_in);
@@ -440,7 +500,10 @@ pub fn fma<B: Bv>(f: Fmt, a: &B, b: &B, cc: &B, c: &Ctl<B>) -> B {
     let (iz, zz, zs) = (is_inf(f, &z), is_zero(f, &z), sign(f, &z));
     let pinf = ia.bor(&ib);
     let pzero = za.bor(&zb);
-    let invalid = ia.band(&zb).bor(&ib.band(&za)).bor(&pinf.band(&iz).band(&ps.xor(&zs)));
+    let invalid = ia
+        .band(&zb)
+        .bor(&ib.band(&za))
+        .bor(&pinf.band(&iz).band(&ps.xor(&zs)));
     let ua = unpack(f, &a);
     let ub = unpack(f, &b);
     let uz = unpack(f, &z);
@@ -455,8 +518,16 @@ pub fn fma<B: Bv>(f: Fmt, a: &B, b: &B, cc: &B, c: &Ctl<B>) -> B {
     let z_w = uz.sig.zext(w).shli(top - f.m);
     // A zero addend or zero product does not take part in alignment.
     let p_big = pe.sge(&uz.exp).bor(&zz).band(&pzero.not());
-    let (hs, he, hm) = (B::ite(&p_big, &ps, &zs), B::ite(&p_big, &pe, &uz.exp), B::ite(&p_big, &p_w, &z_w));
-    let (ls, le, lm) = (B::ite(&p_big, &zs, &ps), B::ite(&p_big, &uz.exp, &pe), B::ite(&p_big, &z_w, &p_w));
+    let (hs, he, hm) = (
+        B::ite(&p_big, &ps, &zs),
+        B::ite(&p_big, &pe, &uz.exp),
+        B::ite(&p_big, &p_w, &z_w),
+    );
+    let (ls, le, lm) = (
+        B::ite(&p_big, &zs, &ps),
+        B::ite(&p_big, &uz.exp, &pe),
+        B::ite(&p_big, &z_w, &p_w),
+    );
     let lm = B::ite(&B::ite(&p_big, &zz, &pzero), &B::zero(w), &lm);
     let d = he.sub(&le);
     let lm = shr_sticky(&lm, &d);
@@ -466,13 +537,35 @@ pub fn fma<B: Bv>(f: Fmt, a: &B, b: &B, cc: &B, c: &Ctl<B>) -> B {
     let neg_diff = diff.msb().band(&same.not());
     let sum = B::ite(&same, &hm.add(&lm), &B::ite(&neg_diff, &lm.sub(&hm), &diff));
     let rs = B::ite(&neg_diff, &ls, &hs);
-    let fc = Ctl { policy: Policy { tiny: c.policy.fma_tiny, ..c.policy }, ..c.clone() };
+    let fc = Ctl {
+        policy: Policy {
+            tiny: c.policy.fma_tiny,
+            ..c.policy
+        },
+        ..c.clone()
+    };
     let r = round_pack(f, &rs, &he.addi(1), &sum, &fc);
     let r = B::ite(&sum.is_zero(), &zero_of(f, &cancel_sign(c)), &r);
     // product zero: result is z (+ signed zero rules)
     let zero_sum_sign = B::ite(&ps.eq(&zs), &ps, &cancel_sign(c));
-    let r = B::ite(&pzero.band(&zz), &zero_of(f, &zero_sum_sign), &B::ite(&pzero, &z, &r));
-    let r = B::ite(&zz.band(&pzero.not()), &mul(f, &a, &b, &Ctl { den_in: B::t(), ..c.clone() }), &r);
+    let r = B::ite(
+        &pzero.band(&zz),
+        &zero_of(f, &zero_sum_sign),
+        &B::ite(&pzero, &z, &r),
+    );
+    let r = B::ite(
+        &zz.band(&pzero.not()),
+        &mul(
+            f,
+            &a,
+            &b,
+            &Ctl {
+                den_in: B::t(),
+                ..c.clone()
+            },
+        ),
+        &r,
+    );
     let r = B::ite(&pinf, &inf_of(f, &ps), &B::ite(&iz, &z, &r));
     // An invalid product (0 × ∞) gives the default NaN even when the addend is a NaN
     // (measured on RDNA2, AnyPS5 `F32ArithmeticNan`: ∞ × 0 + qNaN = 0xffc00000).
@@ -488,12 +581,24 @@ pub fn convert<B: Bv>(from: Fmt, to: Fmt, x: &B, c: &Ctl<B>) -> B {
     let s = sign(from, &x);
     // NaN: keep the top payload bits, quieted.
     let pay = man(from, &x);
-    let pay = if to.m >= from.m { pay.zext(to.m).shli(to.m - from.m) } else { pay.extract(from.m - 1, from.m - to.m) };
+    let pay = if to.m >= from.m {
+        pay.zext(to.m).shli(to.m - from.m)
+    } else {
+        pay.extract(from.m - 1, from.m - to.m)
+    };
     let nan_raw = s.concat(&B::ones(to.e)).concat(&pay);
     let nan_out = B::ite(&c.ieee, &nan_raw.ori(to.quiet_bit()), &nan_raw);
     // a narrowed signaling payload that became all zero must stay a NaN
-    let nan_out = B::ite(&man(to, &nan_out).is_zero(), &nan_out.ori(to.quiet_bit()), &nan_out);
-    let nan_out = if c.policy.nan == NanRule::Default { B::lit(to.w(), to.default_nan()) } else { nan_out };
+    let nan_out = B::ite(
+        &man(to, &nan_out).is_zero(),
+        &nan_out.ori(to.quiet_bit()),
+        &nan_out,
+    );
+    let nan_out = if c.policy.nan == NanRule::Default {
+        B::lit(to.w(), to.default_nan())
+    } else {
+        nan_out
+    };
     let u = unpack(from, &x);
     let w = (from.m + 1).max(to.m + 3) + 2;
     let sig = u.sig.zext(w).shli(w - 1 - from.m);
@@ -507,7 +612,11 @@ pub fn convert<B: Bv>(from: Fmt, to: Fmt, x: &B, c: &Ctl<B>) -> B {
 pub fn from_int<B: Bv>(f: Fmt, x: &B, signed: bool, c: &Ctl<B>) -> B {
     let n = x.width();
     let s = if signed { x.msb() } else { B::f() };
-    let mag = if signed { B::ite(&s, &x.neg(), x) } else { x.clone() };
+    let mag = if signed {
+        B::ite(&s, &x.neg(), x)
+    } else {
+        x.clone()
+    };
     let w = (n + 3).max(f.m + 3);
     let sig = mag.zext(w).shli(w - n);
     // bit w−1 of sig is 2^(n−1)
@@ -527,7 +636,11 @@ pub fn to_int<B: Bv>(f: Fmt, x: &B, n: u32, signed: bool, c: &Ctl<B>) -> B {
     let e = u.exp.clone();
     let sh_r = B::lit(EW, f.m as u128).sub(&e); // positive: shift right
     let right = sh_r.sgt(&B::zero(EW));
-    let rshift = B::ite(&sh_r.sgt(&B::lit(EW, w as u128)), &B::lit(EW, w as u128), &sh_r);
+    let rshift = B::ite(
+        &sh_r.sgt(&B::lit(EW, w as u128)),
+        &B::lit(EW, w as u128),
+        &sh_r,
+    );
     let lshift = B::ite(&right, &B::zero(EW), &e.subi(f.m as u128));
     let fits_l = lshift.slt(&B::lit(EW, n as u128));
     let r_val = sig.lshr(&rshift.resize(w));
@@ -537,14 +650,25 @@ pub fn to_int<B: Bv>(f: Fmt, x: &B, n: u32, signed: bool, c: &Ctl<B>) -> B {
     let mag = mag.zext(ww);
     let too_big_exp = e.sge(&B::lit(EW, n as u128));
     let (max, min) = if signed {
-        (B::lit(n, crate::bv::mask(n - 1)), B::lit(n, 1u128 << (n - 1)))
+        (
+            B::lit(n, crate::bv::mask(n - 1)),
+            B::lit(n, 1u128 << (n - 1)),
+        )
     } else {
         (B::ones(n), B::zero(n))
     };
-    let limit_pos = if signed { crate::bv::mask(n - 1) } else { crate::bv::mask(n) };
+    let limit_pos = if signed {
+        crate::bv::mask(n - 1)
+    } else {
+        crate::bv::mask(n)
+    };
     let limit_neg = if signed { 1u128 << (n - 1) } else { 0 };
-    let over_pos = too_big_exp.bor(&fits_l.not().band(&right.not())).bor(&mag.ugt(&B::lit(ww, limit_pos)));
-    let over_neg = too_big_exp.bor(&fits_l.not().band(&right.not())).bor(&mag.ugt(&B::lit(ww, limit_neg)));
+    let over_pos = too_big_exp
+        .bor(&fits_l.not().band(&right.not()))
+        .bor(&mag.ugt(&B::lit(ww, limit_pos)));
+    let over_neg = too_big_exp
+        .bor(&fits_l.not().band(&right.not()))
+        .bor(&mag.ugt(&B::lit(ww, limit_neg)));
     let pos = B::ite(&over_pos, &max, &mag.trunc(n));
     let negv = B::ite(&over_neg, &min, &mag.trunc(n).neg());
     let r = B::ite(&s, &negv, &pos);

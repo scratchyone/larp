@@ -29,12 +29,15 @@ impl Rng {
         let w = f.w();
         let bits = (r as u128) & rdna2_sem::bv::mask(w);
         match r >> 60 {
-            0 => bits & (f.sign_bit() | f.man_mask()),                 // denormal or zero
+            0 => bits & (f.sign_bit() | f.man_mask()), // denormal or zero
             1 => (bits & f.sign_bit()) | f.exp_mask() | (bits & f.man_mask() & 3), // inf / nan
-            2 => (bits & !f.man_mask()) | (bits & 0xF),               // short mantissa
+            2 => (bits & !f.man_mask()) | (bits & 0xF), // short mantissa
             3 => (bits & !f.man_mask()) | (f.man_mask() - (bits & 0xF)), // long mantissa
             4 => (bits & (f.sign_bit() | f.man_mask())) | (1u128 << f.m) * (bits >> 40 & 3), // near emin
-            5 => (bits & (f.sign_bit() | f.man_mask())) | (((1u128 << f.e) - 2 - (bits >> 40 & 3)) << f.m), // near emax
+            5 => {
+                (bits & (f.sign_bit() | f.man_mask()))
+                    | (((1u128 << f.e) - 2 - (bits >> 40 & 3)) << f.m)
+            } // near emax
             _ => bits,
         }
     }
@@ -57,8 +60,20 @@ macro_rules! check2 {
         let (a, b) = ($a, $b);
         for (r, rr) in MODES {
             let o = $ours($fmt, &C::new($fmt.w(), a), &C::new($fmt.w(), b), &ctl(r)).v;
-            let t = <$ty>::from_bits(a).$theirs(<$ty>::from_bits(b), rr).value.to_bits();
-            assert!(same($fmt, o, t), "{} {:#x} {:#x} rm {}: ours {:#x} theirs {:#x}", stringify!($ours), a, b, r, o, t);
+            let t = <$ty>::from_bits(a)
+                .$theirs(<$ty>::from_bits(b), rr)
+                .value
+                .to_bits();
+            assert!(
+                same($fmt, o, t),
+                "{} {:#x} {:#x} rm {}: ours {:#x} theirs {:#x}",
+                stringify!($ours),
+                a,
+                b,
+                r,
+                o,
+                t
+            );
         }
     }};
 }
@@ -98,13 +113,29 @@ fn f64_add_mul_random() {
 
 fn fma_check(f: Fmt, a: u128, b: u128, c: u128) {
     for (r, rr) in MODES {
-        let o = fp::fma(f, &C::new(f.w(), a), &C::new(f.w(), b), &C::new(f.w(), c), &ctl(r)).v;
+        let o = fp::fma(
+            f,
+            &C::new(f.w(), a),
+            &C::new(f.w(), b),
+            &C::new(f.w(), c),
+            &ctl(r),
+        )
+        .v;
         let t = if f == F32 {
-            Single::from_bits(a).mul_add_r(Single::from_bits(b), Single::from_bits(c), rr).value.to_bits()
+            Single::from_bits(a)
+                .mul_add_r(Single::from_bits(b), Single::from_bits(c), rr)
+                .value
+                .to_bits()
         } else {
-            Half::from_bits(a).mul_add_r(Half::from_bits(b), Half::from_bits(c), rr).value.to_bits()
+            Half::from_bits(a)
+                .mul_add_r(Half::from_bits(b), Half::from_bits(c), rr)
+                .value
+                .to_bits()
         };
-        assert!(same(f, o, t), "fma {f:?} {a:#x} {b:#x} {c:#x} rm {r}: ours {o:#x} theirs {t:#x}");
+        assert!(
+            same(f, o, t),
+            "fma {f:?} {a:#x} {b:#x} {c:#x} rm {r}: ours {o:#x} theirs {t:#x}"
+        );
     }
 }
 
@@ -125,7 +156,10 @@ fn fma_cancellation() {
     let mut g = Rng(6);
     for _ in 0..100_000 {
         let (a, b) = (g.f(F32), g.f(F32));
-        let p = Single::from_bits(a).mul_r(Single::from_bits(b), Round::NearestTiesToEven).value.to_bits();
+        let p = Single::from_bits(a)
+            .mul_r(Single::from_bits(b), Round::NearestTiesToEven)
+            .value
+            .to_bits();
         let d = (g.next() % 5) as u128;
         let c = (p ^ F32.sign_bit()).wrapping_add(d).wrapping_sub(2) & 0xffff_ffff;
         fma_check(F32, a, b, c);
@@ -141,16 +175,26 @@ fn conversions_random() {
             let o = fp::convert(F32, F16, &C::new(32, x), &ctl(r)).v;
             let mut li = false;
             let t: Half = Single::from_bits(x).convert_r(rr, &mut li).value;
-            assert!(same(F16, o, t.to_bits()), "f32->f16 {x:#x} rm {r}: {o:#x} vs {:#x}", t.to_bits());
+            assert!(
+                same(F16, o, t.to_bits()),
+                "f32->f16 {x:#x} rm {r}: {o:#x} vs {:#x}",
+                t.to_bits()
+            );
             let x64 = g.f(F64);
             let o = fp::convert(F64, F32, &C::new(64, x64), &ctl(r)).v;
             let t: Single = Double::from_bits(x64).convert_r(rr, &mut li).value;
-            assert!(same(F32, o, t.to_bits()), "f64->f32 {x64:#x} rm {r}: {o:#x} vs {:#x}", t.to_bits());
+            assert!(
+                same(F32, o, t.to_bits()),
+                "f64->f32 {x64:#x} rm {r}: {o:#x} vs {:#x}",
+                t.to_bits()
+            );
         }
         let h = x & 0xffff;
         let o = fp::convert(F16, F32, &C::new(16, h), &ctl(0)).v;
         let mut li = false;
-        let t: Single = Half::from_bits(h).convert_r(Round::NearestTiesToEven, &mut li).value;
+        let t: Single = Half::from_bits(h)
+            .convert_r(Round::NearestTiesToEven, &mut li)
+            .value;
         assert!(same(F32, o, t.to_bits()), "f16->f32 {h:#x}");
         let i = g.next() as u32;
         for (r, rr) in MODES {
@@ -269,7 +313,9 @@ fn from_narrow_ints() {
         assert_eq!(o, (x as f32).to_bits() as u128, "u16 {x:#x}");
         let o = fp::from_int(F16, &C::new(8, x & 0xff), false, &ctl(0)).v;
         let mut li = false;
-        let t: Half = Single::from_bits(((x & 0xff) as f32).to_bits() as u128).convert_r(Round::NearestTiesToEven, &mut li).value;
+        let t: Half = Single::from_bits(((x & 0xff) as f32).to_bits() as u128)
+            .convert_r(Round::NearestTiesToEven, &mut li)
+            .value;
         assert_eq!(o, t.to_bits(), "u8->f16 {x:#x}");
     }
 }

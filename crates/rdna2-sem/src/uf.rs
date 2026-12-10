@@ -58,7 +58,8 @@ pub fn reference(name: &str, args: &[C], w: u32) -> C {
                 h = (h ^ b as u64).wrapping_mul(0x100_0000_01b3);
             }
             for a in args {
-                h = (h ^ a.v as u64 ^ (a.v >> 64) as u64 ^ a.w as u64).wrapping_mul(0x100_0000_01b3);
+                h = (h ^ a.v as u64 ^ (a.v >> 64) as u64 ^ a.w as u64)
+                    .wrapping_mul(0x100_0000_01b3);
                 h ^= h >> 29;
             }
             let v = (h as u128) | ((h.rotate_left(17) as u128) << 64);

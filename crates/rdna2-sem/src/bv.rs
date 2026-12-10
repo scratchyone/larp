@@ -185,7 +185,11 @@ pub trait Bv: Clone + fmt::Debug {
     fn zext(&self, w: u32) -> Self {
         let n = self.width();
         assert!(w >= n);
-        if w == n { self.clone() } else { Self::zero(w - n).concat(self) }
+        if w == n {
+            self.clone()
+        } else {
+            Self::zero(w - n).concat(self)
+        }
     }
     fn sext(&self, w: u32) -> Self {
         let n = self.width();
@@ -199,7 +203,11 @@ pub trait Bv: Clone + fmt::Debug {
     /// Low `w` bits.
     fn trunc(&self, w: u32) -> Self {
         assert!(w <= self.width());
-        if w == self.width() { self.clone() } else { self.extract(w - 1, 0) }
+        if w == self.width() {
+            self.clone()
+        } else {
+            self.extract(w - 1, 0)
+        }
     }
     fn band(&self, b: &Self) -> Self {
         self.and(b)
@@ -259,7 +267,11 @@ pub trait Bv: Clone + fmt::Debug {
     }
     /// Zero-extends or truncates to `w` bits.
     fn resize(&self, w: u32) -> Self {
-        if w >= self.width() { self.zext(w) } else { self.trunc(w) }
+        if w >= self.width() {
+            self.zext(w)
+        } else {
+            self.trunc(w)
+        }
     }
     /// Logical or of all bits (1 bit).
     fn any(&self) -> Self {
@@ -268,7 +280,11 @@ pub trait Bv: Clone + fmt::Debug {
 }
 
 pub const fn mask(w: u32) -> u128 {
-    if w >= 128 { u128::MAX } else { (1u128 << w) - 1 }
+    if w >= 128 {
+        u128::MAX
+    } else {
+        (1u128 << w) - 1
+    }
 }
 
 /// Converts a 1-bit vector to bool where concrete.
@@ -346,10 +362,18 @@ impl Bv for C {
             Bin::Or => a | bb,
             Bin::Xor => a ^ bb,
             Bin::Shl => {
-                if bb >= w as u128 { 0 } else { a << bb }
+                if bb >= w as u128 {
+                    0
+                } else {
+                    a << bb
+                }
             }
             Bin::Lshr => {
-                if bb >= w as u128 { 0 } else { a >> bb }
+                if bb >= w as u128 {
+                    0
+                } else {
+                    a >> bb
+                }
             }
             Bin::Ashr => {
                 let s = self.s();
@@ -358,10 +382,18 @@ impl Bv for C {
             }
             // SMT-LIB: x udiv 0 = all ones, x urem 0 = x.
             Bin::Udiv => {
-                if bb == 0 { mask(w) } else { a / bb }
+                if bb == 0 {
+                    mask(w)
+                } else {
+                    a / bb
+                }
             }
             Bin::Urem => {
-                if bb == 0 { a } else { a % bb }
+                if bb == 0 {
+                    a
+                } else {
+                    a % bb
+                }
             }
         };
         C::new(w, v)
@@ -468,7 +500,10 @@ impl S {
             if let Some(s) = c.borrow().get(&key) {
                 return s.clone();
             }
-            let s = S(Rc::new(Term { w: key.0, node: key.1.clone() }));
+            let s = S(Rc::new(Term {
+                w: key.0,
+                node: key.1.clone(),
+            }));
             c.borrow_mut().insert(key, s.clone());
             s
         })
@@ -497,16 +532,27 @@ impl Bv for S {
         }
     }
     fn bin(&self, op: Bin, b: &Self) -> Self {
-        assert_eq!(self.width(), b.width(), "{op:?} on widths {} and {}", self.width(), b.width());
+        assert_eq!(
+            self.width(),
+            b.width(),
+            "{op:?} on widths {} and {}",
+            self.width(),
+            b.width()
+        );
         if let (Some(_), Some(_)) = (self.konst(), b.konst()) {
-            let r = C::new(self.width(), self.konst().unwrap()).bin(op, &C::new(b.width(), b.konst().unwrap()));
+            let r = C::new(self.width(), self.konst().unwrap())
+                .bin(op, &C::new(b.width(), b.konst().unwrap()));
             return S::lit(r.w, r.v);
         }
         // Light algebra that keeps printed terms small; every rule is exact.
         let w = self.width();
         match (op, self.konst(), b.konst()) {
             (Bin::Add | Bin::Or | Bin::Xor, Some(0), _) => return b.clone(),
-            (Bin::Add | Bin::Sub | Bin::Or | Bin::Xor | Bin::Shl | Bin::Lshr | Bin::Ashr, _, Some(0)) => {
+            (
+                Bin::Add | Bin::Sub | Bin::Or | Bin::Xor | Bin::Shl | Bin::Lshr | Bin::Ashr,
+                _,
+                Some(0),
+            ) => {
                 return self.clone();
             }
             (Bin::And, Some(0), _) | (Bin::And, _, Some(0)) => return S::zero(w),
@@ -517,7 +563,13 @@ impl Bv for S {
         S::mk(w, Node::Bin(op, self.clone(), b.clone()))
     }
     fn cmp(&self, op: Cmp, b: &Self) -> Self {
-        assert_eq!(self.width(), b.width(), "{op:?} on widths {} and {}", self.width(), b.width());
+        assert_eq!(
+            self.width(),
+            b.width(),
+            "{op:?} on widths {} and {}",
+            self.width(),
+            b.width()
+        );
         if let (Some(x), Some(y)) = (self.konst(), b.konst()) {
             let r = C::new(self.width(), x).cmp(op, &C::new(b.width(), y));
             return S::lit(1, r.v);
@@ -538,7 +590,13 @@ impl Bv for S {
     }
     fn ite(c: &Self, a: &Self, b: &Self) -> Self {
         assert_eq!(c.width(), 1);
-        assert_eq!(a.width(), b.width(), "ite on widths {} and {}", a.width(), b.width());
+        assert_eq!(
+            a.width(),
+            b.width(),
+            "ite on widths {} and {}",
+            a.width(),
+            b.width()
+        );
         if let Some(x) = c.konst() {
             return if x != 0 { a.clone() } else { b.clone() };
         }
@@ -556,7 +614,11 @@ impl Bv for S {
         S::mk(a.width(), Node::Ite(c.clone(), a.clone(), b.clone()))
     }
     fn extract(&self, hi: u32, lo: u32) -> Self {
-        assert!(hi >= lo && hi < self.width(), "extract {hi}:{lo} of {}", self.width());
+        assert!(
+            hi >= lo && hi < self.width(),
+            "extract {hi}:{lo} of {}",
+            self.width()
+        );
         if lo == 0 && hi + 1 == self.width() {
             return self.clone();
         }

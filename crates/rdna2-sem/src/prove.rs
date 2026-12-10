@@ -32,7 +32,11 @@ pub fn query(a: &S, b: &S, assume: &[S]) -> String {
         assert_eq!(c.width(), 1);
         q.push_str(&format!("(assert (= {} #b1))\n", smt::expr(c)));
     }
-    q.push_str(&format!("(assert (not (= {} {})))\n(check-sat)\n", smt::expr(a), smt::expr(b)));
+    q.push_str(&format!(
+        "(assert (not (= {} {})))\n(check-sat)\n",
+        smt::expr(a),
+        smt::expr(b)
+    ));
     let vars: Vec<String> = syms.vars.keys().map(|n| quote(n)).collect();
     if !vars.is_empty() {
         q.push_str(&format!("(get-value ({}))\n", vars.join(" ")));
@@ -41,7 +45,13 @@ pub fn query(a: &S, b: &S, assume: &[S]) -> String {
 }
 
 fn quote(n: &str) -> String {
-    if n.chars().all(|c| c.is_ascii_alphanumeric() || "_.$-".contains(c)) { n.to_string() } else { format!("|{n}|") }
+    if n.chars()
+        .all(|c| c.is_ascii_alphanumeric() || "_.$-".contains(c))
+    {
+        n.to_string()
+    } else {
+        format!("|{n}|")
+    }
 }
 
 /// Runs [`query`] through the solver.

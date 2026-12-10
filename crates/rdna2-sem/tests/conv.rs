@@ -33,7 +33,12 @@ type Wh = IeeeFloat<WhS>;
 type Ws = IeeeFloat<WsS>;
 type X = IeeeFloat<XS>;
 
-const RNDS: [Round; 4] = [Round::NearestTiesToEven, Round::TowardPositive, Round::TowardNegative, Round::TowardZero];
+const RNDS: [Round; 4] = [
+    Round::NearestTiesToEven,
+    Round::TowardPositive,
+    Round::TowardNegative,
+    Round::TowardZero,
+];
 
 /// The MODE fields, decoded independently of the crate.
 #[derive(Clone, Copy, Debug)]
@@ -79,13 +84,25 @@ fn inf16(x: u32) -> bool {
     x & 0x7fff == 0x7c00
 }
 fn flush32(x: u32, keep: bool) -> u32 {
-    if !keep && x & 0x7f80_0000 == 0 { x & 0x8000_0000 } else { x }
+    if !keep && x & 0x7f80_0000 == 0 {
+        x & 0x8000_0000
+    } else {
+        x
+    }
 }
 fn flush16(x: u32, keep: bool) -> u32 {
-    if !keep && x & 0x7c00 == 0 { x & 0x8000 } else { x }
+    if !keep && x & 0x7c00 == 0 {
+        x & 0x8000
+    } else {
+        x
+    }
 }
 fn flush64(x: u64, keep: bool) -> u64 {
-    if !keep && x & 0x7ff0_0000_0000_0000 == 0 { x & 1 << 63 } else { x }
+    if !keep && x & 0x7ff0_0000_0000_0000 == 0 {
+        x & 1 << 63
+    } else {
+        x
+    }
 }
 fn q32(x: u32, ieee: bool) -> u32 {
     if ieee { x | 0x40_0000 } else { x }
@@ -106,7 +123,11 @@ fn narrow_nan(x: u32) -> u32 {
     (x >> 16 & 0x8000) | 0x7e00 | (x & 0x7f_ffff) >> 13
 }
 fn ovfl16(r: u32, src_inf: bool, m: Md) -> u32 {
-    if m.ovfl && inf16(r) && !src_inf { (r & 0x8000) | 0x7bff } else { r }
+    if m.ovfl && inf16(r) && !src_inf {
+        (r & 0x8000) | 0x7bff
+    } else {
+        r
+    }
 }
 
 /// An exact (or round-to-odd) X value to f16 / f32 with the flush rule: tiny when
@@ -116,7 +137,11 @@ fn x_to16(x: X, r: Round, dout: bool) -> u32 {
     let w: Wh = x.convert_r(r, &mut false).value;
     let min: Wh = Half::smallest_normalized().convert(&mut false).value;
     let tiny = !w.is_zero() && w.abs() < min;
-    if tiny && !dout { (h.to_bits() as u32) & 0x8000 } else { h.to_bits() as u32 }
+    if tiny && !dout {
+        (h.to_bits() as u32) & 0x8000
+    } else {
+        h.to_bits() as u32
+    }
 }
 fn x_to32(x: X, r: Round, dout: bool) -> u32 {
     x_to32t(x, r, dout, false)
@@ -127,8 +152,16 @@ fn x_to32t(x: X, r: Round, dout: bool, in_format: bool) -> u32 {
     let s: Single = x.convert_r(r, &mut false).value;
     let w: Ws = x.convert_r(r, &mut false).value;
     let min: Ws = Single::smallest_normalized().convert(&mut false).value;
-    let tiny = if in_format { s.is_denormal() } else { !w.is_zero() && w.abs() < min };
-    if tiny && !dout { (s.to_bits() as u32) & 0x8000_0000 } else { s.to_bits() as u32 }
+    let tiny = if in_format {
+        s.is_denormal()
+    } else {
+        !w.is_zero() && w.abs() < min
+    };
+    if tiny && !dout {
+        (s.to_bits() as u32) & 0x8000_0000
+    } else {
+        s.to_bits() as u32
+    }
 }
 fn x32(x: u32) -> X {
     Single::from_bits(x as u128).convert(&mut false).value
@@ -147,7 +180,17 @@ fn fma_x(a: X, b: X, c: X, r: Round) -> X {
 
 /// The f32-input FMA rule: first NaN (quieted when `q`), default NaN for an invalid
 /// op, an invalid product winning over a NaN addend; else `fin(exact)`.
-fn fma_ref(a: u32, b: u32, c: u32, r: Round, q: bool, dn: u32, nan_to: impl Fn(u32) -> u32, fin: impl Fn(X, bool) -> u32) -> u32 {
+#[allow(clippy::too_many_arguments)]
+fn fma_ref(
+    a: u32,
+    b: u32,
+    c: u32,
+    r: Round,
+    q: bool,
+    dn: u32,
+    nan_to: impl Fn(u32) -> u32,
+    fin: impl Fn(X, bool) -> u32,
+) -> u32 {
     let zero = |x: u32| x & 0x7fff_ffff == 0;
     if inf32(a) && zero(b) || inf32(b) && zero(a) {
         return dn;
@@ -172,13 +215,19 @@ fn r_round_int(f16: bool, x: u32, dir: Round, m: Md) -> u32 {
         if nan16(x) {
             return q16(x, m.ieee);
         }
-        Half::from_bits(x as u128).round_to_integral(dir).value.to_bits() as u32
+        Half::from_bits(x as u128)
+            .round_to_integral(dir)
+            .value
+            .to_bits() as u32
     } else {
         let x = flush32(x, m.din32);
         if nan32(x) {
             return q32(x, m.ieee);
         }
-        Single::from_bits(x as u128).round_to_integral(dir).value.to_bits() as u32
+        Single::from_bits(x as u128)
+            .round_to_integral(dir)
+            .value
+            .to_bits() as u32
     }
 }
 
@@ -234,8 +283,19 @@ fn r_pk_u8(x: u32, sel: u32, d: u32, m: Md) -> u32 {
     let byte = if nan32(x) {
         0
     } else {
-        let r = f32::from_bits(Single::from_bits(x as u128).round_to_integral(m.r32).value.to_bits() as u32);
-        if r <= 0.0 { 0 } else if r >= 255.0 { 255 } else { r as u32 }
+        let r = f32::from_bits(
+            Single::from_bits(x as u128)
+                .round_to_integral(m.r32)
+                .value
+                .to_bits() as u32,
+        );
+        if r <= 0.0 {
+            0
+        } else if r >= 255.0 {
+            255
+        } else {
+            r as u32
+        }
     };
     let sh = (sel & 3) * 8;
     (d & !(0xff << sh)) | byte << sh
@@ -249,9 +309,47 @@ fn r_pack(a: u32, b: u32, m: Md) -> u32 {
     h(b) << 16 | h(a)
 }
 
+/// One f16 lane of v_pk_add (op 1) / v_pk_mul (op 2), in Half directly; tininess
+/// from the same op in Wh (11-bit precision, unbounded exponent).
+fn r_pk_addmul(op: u32, a: u32, b: u32, m: Md) -> u32 {
+    let (a, b) = (flush16(a, m.din16), flush16(b, m.din16));
+    for x in [a, b] {
+        if nan16(x) {
+            return q16(x, m.ieee);
+        }
+    }
+    let zero = |x: u32| x & 0x7fff == 0;
+    let invalid = if op == 1 {
+        inf16(a) && inf16(b) && (a ^ b) & 0x8000 != 0
+    } else {
+        inf16(a) && zero(b) || inf16(b) && zero(a)
+    };
+    if invalid {
+        return 0xfe00;
+    }
+    let (ha, hb) = (Half::from_bits(a as u128), Half::from_bits(b as u128));
+    let wa: Wh = ha.convert(&mut false).value;
+    let wb: Wh = hb.convert(&mut false).value;
+    let (v, w) = if op == 1 {
+        (ha.add_r(hb, m.r16).value, wa.add_r(wb, m.r16).value)
+    } else {
+        (ha.mul_r(hb, m.r16).value, wa.mul_r(wb, m.r16).value)
+    };
+    let min: Wh = Half::smallest_normalized().convert(&mut false).value;
+    let mut r = v.to_bits() as u32;
+    if !w.is_zero() && w.abs() < min && !m.dout16 {
+        r &= 0x8000;
+    }
+    ovfl16(r, inf16(a) || inf16(b), m)
+}
+
 /// One f16 lane of v_pk_fma/add/mul: `op` 0 fma, 1 add, 2 mul.
 fn r_pk_arith(op: u32, a: u32, b: u32, c: u32, m: Md) -> u32 {
-    let (a, b, c) = (flush16(a, m.din16), flush16(b, m.din16), flush16(c, m.din16));
+    let (a, b, c) = (
+        flush16(a, m.din16),
+        flush16(b, m.din16),
+        flush16(c, m.din16),
+    );
     let zero = |x: u32| x & 0x7fff == 0;
     if op == 2 && !nan16(a) && !nan16(b) && (zero(a) || zero(b)) && !inf16(a) && !inf16(b) {
         return (a ^ b) & 0x8000;
@@ -261,10 +359,19 @@ fn r_pk_arith(op: u32, a: u32, b: u32, c: u32, m: Md) -> u32 {
         1 => (a, 0x3c00, b),
         _ => (a, b, 0),
     };
-    let r = fma_ref(widen(a), widen(b), widen(c), m.r16, m.ieee, 0xfe00, |n| {
-        // a NaN operand: back to its f16 bits
-        (n >> 16 & 0x8000) | 0x7c00 | (n >> 13 & 0x3ff)
-    }, |x, _| x_to16(x, m.r16, m.dout16));
+    let r = fma_ref(
+        widen(a),
+        widen(b),
+        widen(c),
+        m.r16,
+        m.ieee,
+        0xfe00,
+        |n| {
+            // a NaN operand: back to its f16 bits
+            (n >> 16 & 0x8000) | 0x7c00 | (n >> 13 & 0x3ff)
+        },
+        |x, _| x_to16(x, m.r16, m.dout16),
+    );
     ovfl16(r, inf16(a) || inf16(b) || inf16(c), m)
 }
 
@@ -294,7 +401,11 @@ fn r_pk_minmax(a: u32, b: u32, max: bool, m: Md) -> u32 {
 }
 
 fn r_clamp(f16: bool, r: u32, m: Md) -> u32 {
-    let (nan, sign, one) = if f16 { (nan16(r), r & 0x8000 != 0, 0x3c00) } else { (nan32(r), r >> 31 == 1, 0x3f80_0000) };
+    let (nan, sign, one) = if f16 {
+        (nan16(r), r & 0x8000 != 0, 0x3c00)
+    } else {
+        (nan32(r), r >> 31 == 1, 0x3f80_0000)
+    };
     if nan {
         return if m.dx10 { 0 } else { r };
     }
@@ -311,55 +422,154 @@ fn r_mix(i: &[u32], m: Md, kind: u32) -> u32 {
             } else {
                 flush32(i[n], m.din32)
             };
-            let v = if k >> (9 + n) & 1 == 1 { v & 0x7fff_ffff } else { v };
-            if k >> (6 + n) & 1 == 1 { v ^ 0x8000_0000 } else { v }
+            let v = if k >> (9 + n) & 1 == 1 {
+                v & 0x7fff_ffff
+            } else {
+                v
+            };
+            if k >> (6 + n) & 1 == 1 {
+                v ^ 0x8000_0000
+            } else {
+                v
+            }
         })
         .collect();
     let clamp = k >> 12 & 1 == 1;
     if kind == 0 {
-        let r = fma_ref(s[0], s[1], s[2], m.r32, m.ieee, 0xffc0_0000, |n| n, |x, nz| x_to32t(x, m.r32, m.dout32, nz));
+        let r = fma_ref(
+            s[0],
+            s[1],
+            s[2],
+            m.r32,
+            m.ieee,
+            0xffc0_0000,
+            |n| n,
+            |x, nz| x_to32t(x, m.r32, m.dout32, nz),
+        );
         return if clamp { r_clamp(false, r, m) } else { r };
     }
-    let r = fma_ref(s[0], s[1], s[2], m.r16, true, 0xfe00, narrow_nan, |x, _| x_to16(x, m.r16, m.dout16));
+    let r = fma_ref(s[0], s[1], s[2], m.r16, true, 0xfe00, narrow_nan, |x, _| {
+        x_to16(x, m.r16, m.dout16)
+    });
     let r = ovfl16(r, s.iter().any(|&x| inf32(x)), m);
     let r = if clamp { r_clamp(true, r, m) } else { r };
-    if kind == 1 { (i[4] & 0xffff_0000) | r } else { r << 16 | (i[4] & 0xffff) }
+    if kind == 1 {
+        (i[4] & 0xffff_0000) | r
+    } else {
+        r << 16 | (i[4] & 0xffff)
+    }
 }
 
 fn r_interp_f32(bary: u32, base: u32, p: u32, m: Md) -> u32 {
-    let (a, b, c) = (flush32(p, m.din32), flush32(bary, m.din32), flush32(base, m.din32));
-    fma_ref(a, b, c, m.r32, m.ieee, 0xffc0_0000, |n| n, |x, nz| x_to32t(x, m.r32, m.dout32, nz))
+    let (a, b, c) = (
+        flush32(p, m.din32),
+        flush32(bary, m.din32),
+        flush32(base, m.din32),
+    );
+    fma_ref(
+        a,
+        b,
+        c,
+        m.r32,
+        m.ieee,
+        0xffc0_0000,
+        |n| n,
+        |x, nz| x_to32t(x, m.r32, m.dout32, nz),
+    )
 }
 fn r_p1ll(i: u32, p0: u32, p10: u32, m: Md) -> u32 {
-    let (a, b, c) = (widen(flush16(p10, m.din16)), flush32(i, m.din32), widen(flush16(p0, m.din16)));
-    fma_ref(a, b, c, m.r32, m.ieee, 0xffc0_0000, |n| n, |x, nz| x_to32t(x, m.r32, m.dout32, nz))
+    let (a, b, c) = (
+        widen(flush16(p10, m.din16)),
+        flush32(i, m.din32),
+        widen(flush16(p0, m.din16)),
+    );
+    fma_ref(
+        a,
+        b,
+        c,
+        m.r32,
+        m.ieee,
+        0xffc0_0000,
+        |n| n,
+        |x, nz| x_to32t(x, m.r32, m.dout32, nz),
+    )
 }
 fn r_p2_16(j: u32, p20: u32, s2: u32, m: Md) -> u32 {
-    let (a, b, c) = (widen(flush16(p20, m.din16)), flush32(j, m.din32), flush32(s2, m.din32));
-    let r = fma_ref(a, b, c, m.r16, true, 0xfe00, narrow_nan, |x, _| x_to16(x, m.r16, m.dout16));
+    let (a, b, c) = (
+        widen(flush16(p20, m.din16)),
+        flush32(j, m.din32),
+        flush32(s2, m.din32),
+    );
+    let r = fma_ref(a, b, c, m.r16, true, 0xfe00, narrow_nan, |x, _| {
+        x_to16(x, m.r16, m.dout16)
+    });
     ovfl16(r, inf32(a) || inf32(b) || inf32(c), m)
 }
 
 /// The guide's pseudocode, on host floats (comparisons with a NaN are false).
 fn r_cube(which: u32, s: &[u32], m: Md) -> u32 {
-    let (xb, yb, zb) = (flush32(s[0], false), flush32(s[1], false), flush32(s[2], false));
+    let (xb, yb, zb) = (
+        flush32(s[0], false),
+        flush32(s[1], false),
+        flush32(s[2], false),
+    );
     let (x, y, z) = (f32::from_bits(xb), f32::from_bits(yb), f32::from_bits(zb));
     let zmaj = z.abs() >= x.abs() && z.abs() >= y.abs();
     let ymaj = !zmaj && y.abs() >= x.abs();
     let fix = |v: u32| if nan32(v) { q32(v, m.ieee) } else { v };
     let neg = |v: u32| fix(v ^ 0x8000_0000);
     match which {
-        0 => (if zmaj { if z < 0.0 { 5.0f32 } else { 4.0 } } else if ymaj { if y < 0.0 { 3.0 } else { 2.0 } } else if x < 0.0 { 1.0 } else { 0.0 }).to_bits(),
-        1 => if zmaj { if z < 0.0 { neg(xb) } else { fix(xb) } } else if ymaj { fix(xb) } else if x < 0.0 { fix(zb) } else { neg(zb) },
-        2 => if zmaj { neg(yb) } else if ymaj { if y < 0.0 { neg(zb) } else { fix(zb) } } else { neg(yb) },
+        0 => (if zmaj {
+            if z < 0.0 { 5.0f32 } else { 4.0 }
+        } else if ymaj {
+            if y < 0.0 { 3.0 } else { 2.0 }
+        } else if x < 0.0 {
+            1.0
+        } else {
+            0.0
+        })
+        .to_bits(),
+        1 => {
+            if zmaj {
+                if z < 0.0 { neg(xb) } else { fix(xb) }
+            } else if ymaj {
+                fix(xb)
+            } else if x < 0.0 {
+                fix(zb)
+            } else {
+                neg(zb)
+            }
+        }
+        2 => {
+            if zmaj {
+                neg(yb)
+            } else if ymaj {
+                if y < 0.0 { neg(zb) } else { fix(zb) }
+            } else {
+                neg(yb)
+            }
+        }
         _ => {
-            let v = if zmaj { zb } else if ymaj { yb } else { xb };
+            let v = if zmaj {
+                zb
+            } else if ymaj {
+                yb
+            } else {
+                xb
+            };
             if nan32(v) {
                 return q32(v, m.ieee);
             }
-            let r = Single::from_bits(v as u128).mul_r(Single::from_bits(0x4000_0000), m.r32).value.to_bits() as u32;
+            let r = Single::from_bits(v as u128)
+                .mul_r(Single::from_bits(0x4000_0000), m.r32)
+                .value
+                .to_bits() as u32;
             if r & 0x7fff_ffff == 0 {
-                if matches!(m.r32, Round::TowardNegative) { v & 0x8000_0000 } else { 0 }
+                if matches!(m.r32, Round::TowardNegative) {
+                    v & 0x8000_0000
+                } else {
+                    0
+                }
             } else {
                 r
             }
@@ -388,7 +598,9 @@ fn reference(name: &str, s: &[u64], raw: u32) -> u64 {
         "v_cvt_f16_f32" => ovfl16(r_cvt_f16_f32(u(0), m.r16, m), inf32(u(0)), m),
         "v_cvt_f32_f16" => widen(flush16(u(0), m.din16)),
         "v_cvt_f32_f64" => r_cvt_f32_f64(s[0], m),
-        "v_cvt_f32_i32" => Single::from_i128_r(u(0) as i32 as i128, m.r32).value.to_bits() as u32,
+        "v_cvt_f32_i32" => Single::from_i128_r(u(0) as i32 as i128, m.r32)
+            .value
+            .to_bits() as u32,
         "v_cvt_f32_u32" => Single::from_u128_r(u(0) as u128, m.r32).value.to_bits() as u32,
         "v_cvt_f32_ubyte0" => ((u(0) & 0xff) as f32).to_bits(),
         "v_cvt_f32_ubyte1" => ((u(0) >> 8 & 0xff) as f32).to_bits(),
@@ -397,16 +609,27 @@ fn reference(name: &str, s: &[u64], raw: u32) -> u64 {
         "v_cvt_i32_f32" => f32::from_bits(flush32(u(0), m.din32)) as i32 as u32,
         "v_cvt_u32_f32" => f32::from_bits(flush32(u(0), m.din32)) as u32,
         "v_cvt_pk_u8_f32" => r_pk_u8(u(0), u(1), u(2), m),
-        "v_cvt_pkrtz_f16_f32" => r_cvt_f16_f32(u(1), Round::TowardZero, m) << 16 | r_cvt_f16_f32(u(0), Round::TowardZero, m),
+        "v_cvt_pkrtz_f16_f32" => {
+            r_cvt_f16_f32(u(1), Round::TowardZero, m) << 16
+                | r_cvt_f16_f32(u(0), Round::TowardZero, m)
+        }
         "v_pack_b32_f16" => r_pack(u(0), u(1), m),
         "v_pk_fma_f16" => return pk(&|v| r_pk_arith(0, v[0], v[1], v[2], m)),
-        "v_pk_add_f16" => return pk(&|v| r_pk_arith(1, v[0], v[1], 0, m)),
-        "v_pk_mul_f16" => return pk(&|v| r_pk_arith(2, v[0], v[1], 0, m)),
+        "v_pk_add_f16" => return pk(&|v| r_pk_addmul(1, v[0], v[1], m)),
+        "v_pk_mul_f16" => return pk(&|v| r_pk_addmul(2, v[0], v[1], m)),
         "v_pk_min_f16" => return pk(&|v| r_pk_minmax(v[0], v[1], false, m)),
         "v_pk_max_f16" => return pk(&|v| r_pk_minmax(v[0], v[1], true, m)),
         "v_fma_mix_f32" | "v_fma_mixlo_f16" | "v_fma_mixhi_f16" => {
             let v: Vec<u32> = (0..s.len()).map(u).collect();
-            r_mix(&v, m, match name { "v_fma_mix_f32" => 0, "v_fma_mixlo_f16" => 1, _ => 2 })
+            r_mix(
+                &v,
+                m,
+                match name {
+                    "v_fma_mix_f32" => 0,
+                    "v_fma_mixlo_f16" => 1,
+                    _ => 2,
+                },
+            )
         }
         "v_interp_p1_f32" => r_interp_f32(u(0), u(1), u(2), m),
         "v_interp_p2_f32" => r_interp_f32(u(0), u(1), u(2), m),
@@ -422,12 +645,42 @@ fn reference(name: &str, s: &[u64], raw: u32) -> u64 {
 }
 
 const NAMES: [&str; 37] = [
-    "v_trunc_f32", "v_floor_f32", "v_ceil_f32", "v_rndne_f32", "v_fract_f32", "v_trunc_f16", "v_cvt_f16_f32",
-    "v_cvt_f32_f16", "v_cvt_f32_f64", "v_cvt_f32_i32", "v_cvt_f32_u32", "v_cvt_f32_ubyte0", "v_cvt_f32_ubyte1",
-    "v_cvt_f32_ubyte2", "v_cvt_f32_ubyte3", "v_cvt_i32_f32", "v_cvt_u32_f32", "v_cvt_pk_u8_f32",
-    "v_cvt_pkrtz_f16_f32", "v_pack_b32_f16", "v_pk_add_f16", "v_pk_mul_f16", "v_pk_fma_f16", "v_pk_min_f16",
-    "v_pk_max_f16", "v_fma_mix_f32", "v_fma_mixlo_f16", "v_fma_mixhi_f16", "v_interp_p1_f32", "v_interp_p2_f32",
-    "v_interp_mov_f32", "v_interp_p1ll_f16", "v_interp_p2_f16", "v_cubeid_f32", "v_cubesc_f32", "v_cubetc_f32",
+    "v_trunc_f32",
+    "v_floor_f32",
+    "v_ceil_f32",
+    "v_rndne_f32",
+    "v_fract_f32",
+    "v_trunc_f16",
+    "v_cvt_f16_f32",
+    "v_cvt_f32_f16",
+    "v_cvt_f32_f64",
+    "v_cvt_f32_i32",
+    "v_cvt_f32_u32",
+    "v_cvt_f32_ubyte0",
+    "v_cvt_f32_ubyte1",
+    "v_cvt_f32_ubyte2",
+    "v_cvt_f32_ubyte3",
+    "v_cvt_i32_f32",
+    "v_cvt_u32_f32",
+    "v_cvt_pk_u8_f32",
+    "v_cvt_pkrtz_f16_f32",
+    "v_pack_b32_f16",
+    "v_pk_add_f16",
+    "v_pk_mul_f16",
+    "v_pk_fma_f16",
+    "v_pk_min_f16",
+    "v_pk_max_f16",
+    "v_fma_mix_f32",
+    "v_fma_mixlo_f16",
+    "v_fma_mixhi_f16",
+    "v_interp_p1_f32",
+    "v_interp_p2_f32",
+    "v_interp_mov_f32",
+    "v_interp_p1ll_f16",
+    "v_interp_p2_f16",
+    "v_cubeid_f32",
+    "v_cubesc_f32",
+    "v_cubetc_f32",
     "v_cubema_f32",
 ];
 
@@ -436,16 +689,36 @@ fn op(name: &str) -> Op {
 }
 
 fn ours(o: &Op, s: &[u64], raw: u32) -> u64 {
-    let src = o.src.iter().zip(s).map(|(t, v)| C::new(t.width(), *v as u128 & rdna2_sem::bv::mask(t.width()))).collect();
-    (o.c)(&LaneIn { mode: C::u32(raw), src }).d.expect("a result").v as u64
+    let src = o
+        .src
+        .iter()
+        .zip(s)
+        .map(|(t, v)| C::new(t.width(), *v as u128 & rdna2_sem::bv::mask(t.width())))
+        .collect();
+    (o.c)(&LaneIn {
+        mode: C::u32(raw),
+        src,
+    })
+    .d
+    .expect("a result")
+    .v as u64
 }
 
 fn check(o: &Op, s: &[u64], raw: u32) {
     let mask = |w: u32| if w >= 64 { u64::MAX } else { (1u64 << w) - 1 };
-    let s: Vec<u64> = o.src.iter().zip(s).map(|(t, v)| v & mask(t.width())).collect();
+    let s: Vec<u64> = o
+        .src
+        .iter()
+        .zip(s)
+        .map(|(t, v)| v & mask(t.width()))
+        .collect();
     let a = ours(o, &s, raw);
     let b = reference(o.name, &s, raw);
-    assert_eq!(a, b, "{} {:x?} mode {raw:#x}: ours {a:#x} reference {b:#x}", o.name, s);
+    assert_eq!(
+        a, b,
+        "{} {:x?} mode {raw:#x}: ours {a:#x} reference {b:#x}",
+        o.name, s
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -465,13 +738,65 @@ impl Rng {
 /// 255.5 / i32 and u32 limits, the f16 boundaries, max, ∞, NaNs (quiet, signaling).
 fn edges32() -> Vec<u32> {
     let mut v = vec![
-        0, 1, 2, 0x3ff, 0x7f_ffff, 0x80_0000, 0x80_0001, 0x3e80_0000, 0x3eff_ffff, 0x3f00_0000, 0x3f00_0001,
-        0x3f3f_ffff, 0x3f40_0000, 0x3f7f_ffff, 0x3f80_0000, 0x3f80_0001, 0x3fbf_ffff, 0x3fc0_0000, 0x4020_0000,
-        0x4b00_0000, 0x4aff_ffff, 0x4b7f_ffff, 0x4b80_0000, 0x437f_8000, 0x437f_7fff, 0x437f_0000, 0x4f00_0000,
-        0x4eff_ffff, 0x4f80_0000, 0x4f7f_ffff, 0x477f_e000, 0x477f_efff, 0x477f_f000, 0x477f_f001, 0x4780_0000,
-        0x3880_0000, 0x387f_ffff, 0x387f_f000, 0x387f_efff, 0x387f_e000, 0x3380_0000, 0x337f_ffff, 0x3380_0001,
-        0x3300_0000, 0x3300_0001, 0x32ff_ffff, 0x3400_0000, 0x7f7f_ffff, 0x7f80_0000, 0x7f80_0001, 0x7fa0_0000,
-        0x7fc0_0000, 0x7fc1_2345, 0x7fff_ffff, 0x3380_1000, 0x3381_0000, 0x2f80_0000, 0x3b80_0000, 0x3a00_0000,
+        0,
+        1,
+        2,
+        0x3ff,
+        0x7f_ffff,
+        0x80_0000,
+        0x80_0001,
+        0x3e80_0000,
+        0x3eff_ffff,
+        0x3f00_0000,
+        0x3f00_0001,
+        0x3f3f_ffff,
+        0x3f40_0000,
+        0x3f7f_ffff,
+        0x3f80_0000,
+        0x3f80_0001,
+        0x3fbf_ffff,
+        0x3fc0_0000,
+        0x4020_0000,
+        0x4b00_0000,
+        0x4aff_ffff,
+        0x4b7f_ffff,
+        0x4b80_0000,
+        0x437f_8000,
+        0x437f_7fff,
+        0x437f_0000,
+        0x4f00_0000,
+        0x4eff_ffff,
+        0x4f80_0000,
+        0x4f7f_ffff,
+        0x477f_e000,
+        0x477f_efff,
+        0x477f_f000,
+        0x477f_f001,
+        0x4780_0000,
+        0x3880_0000,
+        0x387f_ffff,
+        0x387f_f000,
+        0x387f_efff,
+        0x387f_e000,
+        0x3380_0000,
+        0x337f_ffff,
+        0x3380_0001,
+        0x3300_0000,
+        0x3300_0001,
+        0x32ff_ffff,
+        0x3400_0000,
+        0x7f7f_ffff,
+        0x7f80_0000,
+        0x7f80_0001,
+        0x7fa0_0000,
+        0x7fc0_0000,
+        0x7fc1_2345,
+        0x7fff_ffff,
+        0x3380_1000,
+        0x3381_0000,
+        0x2f80_0000,
+        0x3b80_0000,
+        0x3a00_0000,
     ];
     let n = v.len();
     for i in 0..n {
@@ -480,7 +805,11 @@ fn edges32() -> Vec<u32> {
     v
 }
 fn edges16() -> Vec<u32> {
-    let mut v = vec![0, 1, 2, 0x3ff, 0x400, 0x401, 0x3800, 0x37ff, 0x3801, 0x3bff, 0x3c00, 0x3c01, 0x3e00, 0x6400, 0x63ff, 0x7bff, 0x7c00, 0x7c01, 0x7d00, 0x7e00, 0x7e01, 0x7fff, 0x1400, 0x0200, 0x5bf8];
+    let mut v = vec![
+        0, 1, 2, 0x3ff, 0x400, 0x401, 0x3800, 0x37ff, 0x3801, 0x3bff, 0x3c00, 0x3c01, 0x3e00,
+        0x6400, 0x63ff, 0x7bff, 0x7c00, 0x7c01, 0x7d00, 0x7e00, 0x7e01, 0x7fff, 0x1400, 0x0200,
+        0x5bf8,
+    ];
     let n = v.len();
     for i in 0..n {
         v.push(v[i] | 0x8000);
@@ -489,11 +818,32 @@ fn edges16() -> Vec<u32> {
 }
 fn edges64() -> Vec<u64> {
     let mut v: Vec<u64> = vec![
-        0, 1, 0xf_ffff_ffff_ffff, 0x10_0000_0000_0000, 0x380f_ffff_e000_0000, 0x380f_ffff_ffff_ffff, 0x3810_0000_0000_0000,
-        0x36a0_0000_0000_0000, 0x369f_ffff_ffff_ffff, 0x36a0_0000_0000_0001, 0x3690_0000_0000_0000, 0x3690_0000_0000_0001,
-        0x47ef_ffff_e000_0000, 0x47ef_ffff_f000_0000, 0x47ef_ffff_efff_ffff, 0x47f0_0000_0000_0000, 0x3ff0_0000_1000_0000,
-        0x3ff0_0000_1000_0001, 0x3ff0_0000_3000_0000, 0x7fef_ffff_ffff_ffff, 0x7ff0_0000_0000_0000, 0x7ff0_0000_0000_0001,
-        0x7ff8_0000_0000_0000, 0x7ff4_0000_2000_0000, 0x7ff0_0000_1000_0000, 0x3ff0_0000_0000_0000,
+        0,
+        1,
+        0xf_ffff_ffff_ffff,
+        0x10_0000_0000_0000,
+        0x380f_ffff_e000_0000,
+        0x380f_ffff_ffff_ffff,
+        0x3810_0000_0000_0000,
+        0x36a0_0000_0000_0000,
+        0x369f_ffff_ffff_ffff,
+        0x36a0_0000_0000_0001,
+        0x3690_0000_0000_0000,
+        0x3690_0000_0000_0001,
+        0x47ef_ffff_e000_0000,
+        0x47ef_ffff_f000_0000,
+        0x47ef_ffff_efff_ffff,
+        0x47f0_0000_0000_0000,
+        0x3ff0_0000_1000_0000,
+        0x3ff0_0000_1000_0001,
+        0x3ff0_0000_3000_0000,
+        0x7fef_ffff_ffff_ffff,
+        0x7ff0_0000_0000_0000,
+        0x7ff0_0000_0000_0001,
+        0x7ff8_0000_0000_0000,
+        0x7ff4_0000_2000_0000,
+        0x7ff0_0000_1000_0000,
+        0x3ff0_0000_0000_0000,
     ];
     let n = v.len();
     for i in 0..n {
@@ -510,7 +860,7 @@ fn pick(g: &mut Rng, t: ops::Ty) -> u64 {
     match t {
         ops::Ty::F32 => match r % 4 {
             0 => e32[(r >> 8) as usize % e32.len()] as u64,
-            1 => (r >> 8) & 0x807f_ffff | (((r >> 40) % 3 + 0x7d) << 23) * ((r >> 50) & 1), // small / denormal
+            1 => ((r >> 8) & 0x807f_ffff) | ((((r >> 40) % 3 + 0x7d) << 23) * ((r >> 50) & 1)), // denormal or near 0.25..1
             _ => r >> 16 & 0xffff_ffff,
         },
         ops::Ty::F16 => match r % 3 {
@@ -518,18 +868,33 @@ fn pick(g: &mut Rng, t: ops::Ty) -> u64 {
             _ => r >> 16 & 0xffff,
         },
         ops::Ty::Pk16 => {
-            let a = if r & 1 == 0 { e16[(r >> 8) as usize % e16.len()] as u64 } else { r >> 20 & 0xffff };
-            let b = if r & 2 == 0 { e16[(r >> 30) as usize % e16.len()] as u64 } else { r >> 40 & 0xffff };
+            let a = if r & 1 == 0 {
+                e16[(r >> 8) as usize % e16.len()] as u64
+            } else {
+                r >> 20 & 0xffff
+            };
+            let b = if r & 2 == 0 {
+                e16[(r >> 30) as usize % e16.len()] as u64
+            } else {
+                r >> 40 & 0xffff
+            };
             b << 16 | a
         }
         ops::Ty::F64 => {
             let e = edges64();
-            if r % 3 == 0 { e[(r >> 8) as usize % e.len()] } else { g.next() }
+            if r.is_multiple_of(3) {
+                e[(r >> 8) as usize % e.len()]
+            } else {
+                g.next()
+            }
         }
         ops::Ty::B16 => r & 0x1fff,
         _ => match r % 3 {
             0 => e32[(r >> 8) as usize % e32.len()] as u64,
-            1 => (e16[(r >> 8) as usize % e16.len()] as u64) << 16 | e16[(r >> 20) as usize % e16.len()] as u64,
+            1 => {
+                (e16[(r >> 8) as usize % e16.len()] as u64) << 16
+                    | e16[(r >> 20) as usize % e16.len()] as u64
+            }
             _ => r >> 16 & 0xffff_ffff,
         },
     }
@@ -538,7 +903,9 @@ fn pick(g: &mut Rng, t: ops::Ty) -> u64 {
 /// Every MODE combination of the fields the conv ops read: round 32/16, denorm
 /// 32/16 in and out, DX10_CLAMP, IEEE and FP16_OVFL.
 fn all_modes() -> Vec<u32> {
-    (0..1u32 << 11).map(|k| (k & 0x3ff) | (k >> 10) << 23).collect()
+    (0..1u32 << 11)
+        .map(|k| (k & 0x3ff) | (k >> 10) << 23)
+        .collect()
 }
 
 #[test]
@@ -556,7 +923,10 @@ fn conv_vs_reference_random() {
     let mut g = Rng(0x1234_5678_9abc_def1);
     for n in NAMES {
         let o = op(n);
-        let iters = std::env::var("CONV_RANDOM").ok().and_then(|v| v.parse().ok()).unwrap_or(4000usize);
+        let iters = std::env::var("CONV_RANDOM")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(4000usize);
         for _ in 0..iters {
             let raw = modes[g.next() as usize % modes.len()];
             let s: Vec<u64> = o.src.iter().map(|t| pick(&mut g, *t)).collect();
@@ -601,23 +971,32 @@ fn conv_f16_unary_exhaustive() {
 #[test]
 fn hw_fract_directed() {
     const IN: [u32; 36] = [
-        0xb5de8693, 0xb3000000, 0xb3800000, 0xb3800001, 0xb4000001, 0xbe800001, 0xbeffffff, 0xbf000001, 0xbf7fffff,
-        0xbfc00001, 0xc0490fdb, 0xc2c8999a, 0xcb7ffff1, 0x3fa00000, 0x00000000, 0x80000000, 0x3effffff, 0xbf800000,
-        0xb0000000, 0xbd800001, 0xb5a8e4de, 0xc279c597, 0xc252d763, 0xb5712ad6, 0xb972890a, 0xc54f8cca, 0xc3b5d6b5,
-        0xcb4949ef, 0xc3ebd3d1, 0xc96366ba, 0xcabed5f4, 0xca62f40c, 0xff800000, 0x7f800000, 0xffc00000, 0x7fc12345,
+        0xb5de8693, 0xb3000000, 0xb3800000, 0xb3800001, 0xb4000001, 0xbe800001, 0xbeffffff,
+        0xbf000001, 0xbf7fffff, 0xbfc00001, 0xc0490fdb, 0xc2c8999a, 0xcb7ffff1, 0x3fa00000,
+        0x00000000, 0x80000000, 0x3effffff, 0xbf800000, 0xb0000000, 0xbd800001, 0xb5a8e4de,
+        0xc279c597, 0xc252d763, 0xb5712ad6, 0xb972890a, 0xc54f8cca, 0xc3b5d6b5, 0xcb4949ef,
+        0xc3ebd3d1, 0xc96366ba, 0xcabed5f4, 0xca62f40c, 0xff800000, 0x7f800000, 0xffc00000,
+        0x7fc12345,
     ];
     const RTN: [u32; 36] = [
-        0x3f7fffe4, 0x3f7fffff, 0x3f7fffff, 0x3f7ffffe, 0x3f7ffffd, 0x3f3fffff, 0x3f000000, 0x3efffffe, 0x33800000,
-        0x3efffffc, 0x3f5bc094, 0x3f333300, 0x00000000, 0x3e800000, 0x00000000, 0x00000000, 0x3effffff, 0x00000000,
-        0x3f7fffff, 0x3f6fffff, 0x3f7fffea, 0x3f0e9a40, 0x3e944e80, 0x3f7ffff0, 0x3f7ff0d7, 0x3e4d8000, 0x3ea52c00,
-        0x00000000, 0x3eb0bc00, 0x3ec00000, 0x00000000, 0x00000000, 0xffc00000, 0xffc00000, 0xffc00000, 0x7fc12345,
+        0x3f7fffe4, 0x3f7fffff, 0x3f7fffff, 0x3f7ffffe, 0x3f7ffffd, 0x3f3fffff, 0x3f000000,
+        0x3efffffe, 0x33800000, 0x3efffffc, 0x3f5bc094, 0x3f333300, 0x00000000, 0x3e800000,
+        0x00000000, 0x00000000, 0x3effffff, 0x00000000, 0x3f7fffff, 0x3f6fffff, 0x3f7fffea,
+        0x3f0e9a40, 0x3e944e80, 0x3f7ffff0, 0x3f7ff0d7, 0x3e4d8000, 0x3ea52c00, 0x00000000,
+        0x3eb0bc00, 0x3ec00000, 0x00000000, 0x00000000, 0xffc00000, 0xffc00000, 0xffc00000,
+        0x7fc12345,
     ];
     let o = op("v_fract_f32");
     for den in [0xc0u32, 0xf0] {
         for ieee in [0u32, 1 << 9] {
             for (i, &x) in IN.iter().enumerate() {
                 let got = ours(&o, &[x as u64], den | 2 | 2 << 2 | ieee) as u32;
-                assert_eq!(got, RTN[i], "fract RTN {x:#x} mode {:#x}", den | 2 | 2 << 2 | ieee);
+                assert_eq!(
+                    got,
+                    RTN[i],
+                    "fract RTN {x:#x} mode {:#x}",
+                    den | 2 | 2 << 2 | ieee
+                );
             }
         }
     }
@@ -627,34 +1006,58 @@ fn hw_fract_directed() {
 #[test]
 fn hw_cubema_directed() {
     const IN: [[u32; 3]; 32] = [
-        [0x3f800000, 0x40000000, 0x40400000], [0x40400000, 0xc0000000, 0x3f800000], [0x3f800000, 0xc0800000, 0x40000000],
-        [0xc1200000, 0x3f800000, 0x40000000], [0xd425f3c7, 0x008689c1, 0x14431c88], [0xb17e6cc6, 0x7d12cce4, 0x0a1c4278],
-        [0x3e800000, 0x3e800000, 0xbe800000], [0x00800000, 0x00800000, 0x80800000], [0x7f7fffff, 0x172523e3, 0x0059db9a],
-        [0xff7fffff, 0x3f800000, 0x00000000], [0x3f800000, 0x7f000000, 0x2459f126], [0x80000000, 0xff000000, 0x00400000],
-        [0x736e865f, 0x7f3966d0, 0xff37721e], [0xd3567b9c, 0xa1125b08, 0xff000000], [0x7effffff, 0x80000000, 0xfeffffff],
-        [0x00000000, 0x80000000, 0x7f000000], [0x7f000000, 0x7f000000, 0x7f000000], [0xff000000, 0xff000000, 0xff000000],
-        [0x7e800000, 0x7e000000, 0x00000000], [0xfe800000, 0x00000000, 0x7e000000], [0x00000000, 0x00000000, 0x00000000],
-        [0x80000000, 0x80000000, 0x80000000], [0x00000000, 0x00000000, 0x807fffff], [0x80000000, 0x00000000, 0x00000001],
-        [0x00000001, 0x00000001, 0x80400000], [0x807fffff, 0x00000000, 0x00000000], [0x00000000, 0x80000001, 0x00000000],
-        [0x80000000, 0x007fffff, 0x80000001], [0x7f800000, 0x3f800000, 0x00000000], [0x3f800000, 0xff800000, 0x40000000],
-        [0x00000000, 0x7f7fffff, 0x7f800000], [0xbf800000, 0x3f800000, 0xff7fffff],
+        [0x3f800000, 0x40000000, 0x40400000],
+        [0x40400000, 0xc0000000, 0x3f800000],
+        [0x3f800000, 0xc0800000, 0x40000000],
+        [0xc1200000, 0x3f800000, 0x40000000],
+        [0xd425f3c7, 0x008689c1, 0x14431c88],
+        [0xb17e6cc6, 0x7d12cce4, 0x0a1c4278],
+        [0x3e800000, 0x3e800000, 0xbe800000],
+        [0x00800000, 0x00800000, 0x80800000],
+        [0x7f7fffff, 0x172523e3, 0x0059db9a],
+        [0xff7fffff, 0x3f800000, 0x00000000],
+        [0x3f800000, 0x7f000000, 0x2459f126],
+        [0x80000000, 0xff000000, 0x00400000],
+        [0x736e865f, 0x7f3966d0, 0xff37721e],
+        [0xd3567b9c, 0xa1125b08, 0xff000000],
+        [0x7effffff, 0x80000000, 0xfeffffff],
+        [0x00000000, 0x80000000, 0x7f000000],
+        [0x7f000000, 0x7f000000, 0x7f000000],
+        [0xff000000, 0xff000000, 0xff000000],
+        [0x7e800000, 0x7e000000, 0x00000000],
+        [0xfe800000, 0x00000000, 0x7e000000],
+        [0x00000000, 0x00000000, 0x00000000],
+        [0x80000000, 0x80000000, 0x80000000],
+        [0x00000000, 0x00000000, 0x807fffff],
+        [0x80000000, 0x00000000, 0x00000001],
+        [0x00000001, 0x00000001, 0x80400000],
+        [0x807fffff, 0x00000000, 0x00000000],
+        [0x00000000, 0x80000001, 0x00000000],
+        [0x80000000, 0x007fffff, 0x80000001],
+        [0x7f800000, 0x3f800000, 0x00000000],
+        [0x3f800000, 0xff800000, 0x40000000],
+        [0x00000000, 0x7f7fffff, 0x7f800000],
+        [0xbf800000, 0x3f800000, 0xff7fffff],
     ];
     const OUT: [[u32; 32]; 3] = [
         [
-            0x40c00000, 0x40c00000, 0xc1000000, 0xc1a00000, 0xd4a5f3c7, 0x7d92cce4, 0xbf000000, 0x81000000, 0x7f800000,
-            0xff7fffff, 0x7f800000, 0xff7fffff, 0x7f800000, 0xff7fffff, 0xff7fffff, 0x7f800000, 0x7f800000, 0xff7fffff,
-            0x7f000000, 0xff000000, 0, 0, 0, 0, 0, 0, 0, 0, 0x7f800000, 0xff800000, 0x7f800000, 0xff7fffff,
+            0x40c00000, 0x40c00000, 0xc1000000, 0xc1a00000, 0xd4a5f3c7, 0x7d92cce4, 0xbf000000,
+            0x81000000, 0x7f800000, 0xff7fffff, 0x7f800000, 0xff7fffff, 0x7f800000, 0xff7fffff,
+            0xff7fffff, 0x7f800000, 0x7f800000, 0xff7fffff, 0x7f000000, 0xff000000, 0, 0, 0, 0, 0,
+            0, 0, 0, 0x7f800000, 0xff800000, 0x7f800000, 0xff7fffff,
         ],
         [
-            0x40c00000, 0x40c00000, 0xc1000000, 0xc1a00000, 0xd4a5f3c7, 0x7d92cce4, 0xbf000000, 0x81000000, 0x7f7fffff,
-            0xff800000, 0x7f7fffff, 0xff800000, 0x7f7fffff, 0xff800000, 0xff7fffff, 0x7f7fffff, 0x7f7fffff, 0xff800000,
-            0x7f000000, 0xff000000, 0, 0x80000000, 0x80000000, 0, 0x80000000, 0, 0, 0x80000000, 0x7f800000, 0xff800000,
-            0x7f800000, 0xff800000,
+            0x40c00000, 0x40c00000, 0xc1000000, 0xc1a00000, 0xd4a5f3c7, 0x7d92cce4, 0xbf000000,
+            0x81000000, 0x7f7fffff, 0xff800000, 0x7f7fffff, 0xff800000, 0x7f7fffff, 0xff800000,
+            0xff7fffff, 0x7f7fffff, 0x7f7fffff, 0xff800000, 0x7f000000, 0xff000000, 0, 0x80000000,
+            0x80000000, 0, 0x80000000, 0, 0, 0x80000000, 0x7f800000, 0xff800000, 0x7f800000,
+            0xff800000,
         ],
         [
-            0x40c00000, 0x40c00000, 0xc1000000, 0xc1a00000, 0xd4a5f3c7, 0x7d92cce4, 0xbf000000, 0x81000000, 0x7f7fffff,
-            0xff7fffff, 0x7f7fffff, 0xff7fffff, 0x7f7fffff, 0xff7fffff, 0xff7fffff, 0x7f7fffff, 0x7f7fffff, 0xff7fffff,
-            0x7f000000, 0xff000000, 0, 0, 0, 0, 0, 0, 0, 0, 0x7f800000, 0xff800000, 0x7f800000, 0xff7fffff,
+            0x40c00000, 0x40c00000, 0xc1000000, 0xc1a00000, 0xd4a5f3c7, 0x7d92cce4, 0xbf000000,
+            0x81000000, 0x7f7fffff, 0xff7fffff, 0x7f7fffff, 0xff7fffff, 0x7f7fffff, 0xff7fffff,
+            0xff7fffff, 0x7f7fffff, 0x7f7fffff, 0xff7fffff, 0x7f000000, 0xff000000, 0, 0, 0, 0, 0,
+            0, 0, 0, 0x7f800000, 0xff800000, 0x7f800000, 0xff7fffff,
         ],
     ];
     let o = op("v_cubema_f32");
@@ -685,8 +1088,18 @@ fn hw_rows() {
     // addend zero, as v_mul_f32 measured): 0x3f7ffffe × 0x00800001 → 0x00800000,
     // 0x3f7fffff × 0x00800000 → 0 with f32 output denormals flushed.
     let mf = op("v_fma_mix_f32");
-    assert_eq!(ours(&mf, &[0x3f7f_fffe, 0x0080_0001, 0, 0], 0xd0), 0x0080_0000);
+    assert_eq!(
+        ours(&mf, &[0x3f7f_fffe, 0x0080_0001, 0, 0], 0xd0),
+        0x0080_0000
+    );
     assert_eq!(ours(&mf, &[0x3f7f_ffff, 0x0080_0000, 0, 0], 0xd0), 0);
+    // f32 fma with a nonzero addend detects tininess in the format (measured for
+    // v_fma_f32, AnyPS5 F32FmaDenormalMode1; v_fma_mix_f32 assumed to share it):
+    // −(2^-126 − 2^-150 + 2^-173) is kept as −2^-126.
+    assert_eq!(
+        ours(&mf, &[0x1a00_0000, 0x19ff_fffe, 0x8080_0000, 0], 0xd0),
+        0x8080_0000
+    );
     // f16 tininess: 0x3bff × 0x0400 flushes, 0x3c01 × 0x03ff rounds to 0x0400 (kept).
     let pm = op("v_pk_mul_f16");
     assert_eq!(ours(&pm, &[0x3bff, 0x0400], 0x40), 0);
@@ -712,7 +1125,9 @@ fn shard() -> (u64, u64) {
 }
 
 fn par(lo: u64, hi: u64, f: impl Fn(u64) + Sync) {
-    let t = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4) as u64;
+    let t = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4) as u64;
     let chunk = (hi - lo).div_ceil(t);
     std::thread::scope(|sc| {
         for k in 0..t {
@@ -726,42 +1141,97 @@ fn par(lo: u64, hi: u64, f: impl Fn(u64) + Sync) {
     });
 }
 
-/// Every f32 input of the unary 32-bit-source ops. Main pass: every round mode
-/// with f32 denormals flushed (as the title runs) and kept; every other MODE
-/// combination on the specials (exponent field 0 or 255).
+/// The MODE values an op's exhaustive pass uses: `main` for every input, `special`
+/// (every combination of the fields the op reads) for inputs whose exponent
+/// field is 0 or 255.
+fn exhaustive_modes(name: &str) -> (Vec<u32>, Vec<u32>) {
+    let prod = |sets: &[&[u32]]| -> Vec<u32> {
+        sets.iter().fold(vec![0u32], |acc, set| {
+            acc.iter()
+                .flat_map(|a| set.iter().map(move |b| a | b))
+                .collect()
+        })
+    };
+    let (r32, r16): (&[u32], &[u32]) = (&[0, 1, 2, 3], &[0, 4, 8, 12]);
+    let (din32, dout32, dout16, ieee, ovfl): (&[u32], &[u32], &[u32], &[u32], &[u32]) = (
+        &[0, 0x10],
+        &[0, 0x20],
+        &[0, 0x80],
+        &[0, 0x200],
+        &[0, 1 << 23],
+    );
+    match name {
+        "v_trunc_f32" | "v_floor_f32" | "v_ceil_f32" | "v_rndne_f32" => {
+            (vec![0], prod(&[din32, ieee]))
+        }
+        "v_cvt_i32_f32" | "v_cvt_u32_f32" => (vec![0], prod(&[din32, ieee])),
+        "v_cvt_f32_i32" | "v_cvt_f32_u32" => (r32.to_vec(), vec![]),
+        "v_fract_f32" => (prod(&[r32, &[0x30]]), prod(&[r32, din32, dout32, ieee])),
+        "v_cvt_f16_f32" => (
+            prod(&[r16, &[0x80]]),
+            prod(&[r16, din32, dout16, ovfl, ieee]),
+        ),
+        "v_cvt_pk_u8_f32" => (r32.to_vec(), prod(&[r32, din32, ieee])),
+        "v_cvt_pkrtz_f16_f32" => (prod(&[dout16]), prod(&[din32, dout16, ieee, r32])),
+        _ => panic!("no exhaustive modes for {name}"),
+    }
+}
+
+/// Every f32 input of the unary 32-bit-source ops (see [`exhaustive_modes`]).
 #[test]
 #[ignore]
 fn conv_unary_f32_exhaustive() {
-    let names: Vec<String> = std::env::var("CONV_OPS").map(|s| s.split(',').map(String::from).collect()).unwrap_or_else(|_| {
-        [
-            "v_trunc_f32", "v_floor_f32", "v_ceil_f32", "v_rndne_f32", "v_fract_f32", "v_cvt_f16_f32", "v_cvt_i32_f32",
-            "v_cvt_u32_f32", "v_cvt_f32_i32", "v_cvt_f32_u32", "v_cvt_f32_ubyte0", "v_cvt_f32_ubyte1", "v_cvt_f32_ubyte2",
-            "v_cvt_f32_ubyte3", "v_cvt_pk_u8_f32", "v_cvt_pkrtz_f16_f32",
-        ]
-        .map(String::from)
-        .to_vec()
-    });
+    let names: Vec<String> = std::env::var("CONV_OPS")
+        .map(|s| s.split(',').map(String::from).collect())
+        .unwrap_or_else(|_| {
+            [
+                "v_trunc_f32",
+                "v_floor_f32",
+                "v_ceil_f32",
+                "v_rndne_f32",
+                "v_fract_f32",
+                "v_cvt_f16_f32",
+                "v_cvt_i32_f32",
+                "v_cvt_u32_f32",
+                "v_cvt_f32_i32",
+                "v_cvt_f32_u32",
+                "v_cvt_pk_u8_f32",
+                "v_cvt_pkrtz_f16_f32",
+            ]
+            .map(String::from)
+            .to_vec()
+        });
     let (lo, hi) = shard();
-    let main: Vec<u32> = (0..4u32).flat_map(|r| [0xc0 | r | r << 2, 0xf0 | r | r << 2, 0x3c0 | r | r << 2]).collect();
-    let all = all_modes();
     for n in &names {
         let o = op(n);
+        let (main, special) = exhaustive_modes(n);
         let t0 = std::time::Instant::now();
         par(lo, hi, |x| {
-            let srcs = |x: u64| -> Vec<u64> {
-                match o.src.len() {
-                    1 => vec![x],
-                    2 => vec![x, x.rotate_left(7) & 0xffff_ffff], // pkrtz: second half a rotated copy
-                    _ => vec![x, x & 3, 0x5a5a_5a5a],              // pk_u8: byte select from x
-                }
+            let s: Vec<u64> = match o.src.len() {
+                1 => vec![x],
+                2 => vec![x, x.rotate_right(13) & 0xffff_ffff], // pkrtz: the high half gets a rotated copy
+                _ => vec![x, x >> 7 & 3, 0x5a5a_5a5a],          // pk_u8: byte select from x
             };
-            let s = srcs(x);
             for &raw in &main {
                 check(&o, &s, raw);
             }
             let e = (x >> 23) & 0xff;
+            if n == "v_cvt_f16_f32" {
+                // below 2^-14 (results may be flushed) / at or above 2^15 (FP16_OVFL)
+                let r16 = [0u32, 4, 8, 12];
+                if e <= 113 {
+                    for r in r16 {
+                        check(&o, &s, r);
+                    }
+                }
+                if e >= 142 {
+                    for r in r16 {
+                        check(&o, &s, r | 0x80 | 1 << 23);
+                    }
+                }
+            }
             if e == 0 || e == 0xff {
-                for &raw in &all {
+                for &raw in &special {
                     check(&o, &s, raw);
                 }
             }
@@ -770,27 +1240,112 @@ fn conv_unary_f32_exhaustive() {
     }
 }
 
+/// Every byte value in every position of the v_cvt_f32_ubyte ops, other bytes random.
+#[test]
+fn conv_ubyte_all() {
+    let mut g = Rng(99);
+    for (k, n) in [
+        "v_cvt_f32_ubyte0",
+        "v_cvt_f32_ubyte1",
+        "v_cvt_f32_ubyte2",
+        "v_cvt_f32_ubyte3",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let o = op(n);
+        for b in 0..256u64 {
+            for raw in [0u32, 1, 2, 3, 0x3ff] {
+                let x = (g.next() & 0xffff_ffff & !(0xff << (8 * k))) | b << (8 * k);
+                check(&o, &[x], raw);
+            }
+        }
+    }
+}
+
 /// Every f16 pair (one half; the other half gets the swapped pair) of the binary
-/// packed ops and v_pack_b32_f16, in the f16 round modes with denormals kept and
-/// flushed at IEEE 0/1, FP16_OVFL 0/1.
+/// packed ops and v_pack_b32_f16. `main` modes for every pair, every combination
+/// of the fields the op reads when either half is zero/denormal/∞/NaN (exponent
+/// field 0 or 31).
 #[test]
 #[ignore]
 fn conv_f16_pairs_exhaustive() {
     let names: Vec<String> = std::env::var("CONV_OPS")
         .map(|s| s.split(',').map(String::from).collect())
-        .unwrap_or_else(|_| ["v_pk_add_f16", "v_pk_mul_f16", "v_pk_min_f16", "v_pk_max_f16", "v_pack_b32_f16"].map(String::from).to_vec());
+        .unwrap_or_else(|_| {
+            [
+                "v_pk_add_f16",
+                "v_pk_mul_f16",
+                "v_pk_min_f16",
+                "v_pk_max_f16",
+                "v_pack_b32_f16",
+            ]
+            .map(String::from)
+            .to_vec()
+        });
     let (lo, hi) = shard();
-    let modes: Vec<u32> = (0..4u32)
-        .flat_map(|r| [0x0c0, 0x000, 0x080, 0x040].map(|d| d | r << 2 | r))
-        .flat_map(|m| [m, m | 1 << 9, m | 1 << 23 | 1 << 9])
-        .collect();
+    let prod = |sets: &[&[u32]]| -> Vec<u32> {
+        sets.iter().fold(vec![0u32], |acc, set| {
+            acc.iter()
+                .flat_map(|a| set.iter().map(move |b| a | b))
+                .collect()
+        })
+    };
+    let r16: &[u32] = &[0, 4, 8, 12];
     for n in &names {
         let o = op(n);
+        let arith = matches!(n.as_str(), "v_pk_add_f16" | "v_pk_mul_f16");
+        // main: every pair in each f16 round mode, denormals kept
+        let main = if arith {
+            prod(&[r16, &[0xc0]])
+        } else {
+            vec![0x40]
+        };
         let t0 = std::time::Instant::now();
         par(lo, hi, |x| {
             let (a, b) = (x & 0xffff, x >> 16);
-            let s = if o.src[0] == ops::Ty::F16 { vec![a, b] } else { vec![b << 16 | a, a << 16 | b] };
-            for &raw in &modes {
+            let s = if o.src[0] == ops::Ty::F16 {
+                vec![a, b]
+            } else {
+                vec![b << 16 | a, a << 16 | b]
+            };
+            for &raw in &main {
+                check(&o, &s, raw);
+            }
+            let (ea, eb) = (a >> 10 & 0x1f, b >> 10 & 0x1f);
+            let mut extra: Vec<u32> = Vec::new();
+            if nan16(a as u32) || nan16(b as u32) {
+                extra.extend(prod(&[&[0, 0x40, 0x80, 0xc0], &[0, 0x200]]));
+            }
+            if !arith {
+                if matches!(ea, 0 | 0x1f) || matches!(eb, 0 | 0x1f) {
+                    extra.extend(prod(&[&[0, 0x40, 0x80, 0xc0], &[0, 0x200]]));
+                }
+            } else {
+                // zero/denormal/∞ halves: every denormal control
+                if matches!(ea, 0 | 0x1f) || matches!(eb, 0 | 0x1f) {
+                    extra.extend(prod(&[r16, &[0, 0x40, 0x80]]));
+                }
+                // a result that may be tiny: results flushed
+                let tiny = if n == "v_pk_add_f16" {
+                    (ea <= 1 && eb <= 1) || ((a ^ b) & 0x8000 != 0 && ea.abs_diff(eb) <= 1)
+                } else {
+                    ea + eb <= 16
+                };
+                if tiny {
+                    extra.extend(prod(&[r16, &[0x40]]));
+                }
+                // a result that may overflow: FP16_OVFL
+                let big = if n == "v_pk_add_f16" {
+                    ea >= 29 && eb >= 29
+                } else {
+                    ea + eb >= 44
+                };
+                if big {
+                    extra.extend(prod(&[r16, &[0xc0 | 1 << 23]]));
+                }
+            }
+            for &raw in &extra {
                 check(&o, &s, raw);
             }
         });
@@ -803,27 +1358,50 @@ fn conv_f16_pairs_exhaustive() {
 #[test]
 #[ignore]
 fn conv_ternary_random_large() {
-    let n: u64 = std::env::var("CONV_N").ok().and_then(|v| v.parse().ok()).unwrap_or(10_000_000);
-    let names: Vec<String> = std::env::var("CONV_OPS").map(|s| s.split(',').map(String::from).collect()).unwrap_or_else(|_| {
-        [
-            "v_pk_fma_f16", "v_fma_mix_f32", "v_fma_mixlo_f16", "v_fma_mixhi_f16", "v_interp_p1_f32", "v_interp_p2_f32",
-            "v_interp_p1ll_f16", "v_interp_p2_f16", "v_cubeid_f32", "v_cubesc_f32", "v_cubetc_f32", "v_cubema_f32",
-            "v_cvt_f32_f64", "v_cvt_pk_u8_f32",
-        ]
-        .map(String::from)
-        .to_vec()
-    });
-    let seed: u64 = std::env::var("CONV_SEED").ok().and_then(|v| v.parse().ok()).unwrap_or(7);
+    let n: u64 = std::env::var("CONV_N")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(10_000_000);
+    let names: Vec<String> = std::env::var("CONV_OPS")
+        .map(|s| s.split(',').map(String::from).collect())
+        .unwrap_or_else(|_| {
+            [
+                "v_pk_fma_f16",
+                "v_fma_mix_f32",
+                "v_fma_mixlo_f16",
+                "v_fma_mixhi_f16",
+                "v_interp_p1_f32",
+                "v_interp_p2_f32",
+                "v_interp_p1ll_f16",
+                "v_interp_p2_f16",
+                "v_cubeid_f32",
+                "v_cubesc_f32",
+                "v_cubetc_f32",
+                "v_cubema_f32",
+                "v_cvt_f32_f64",
+                "v_cvt_pk_u8_f32",
+            ]
+            .map(String::from)
+            .to_vec()
+        });
+    let seed: u64 = std::env::var("CONV_SEED")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(7);
     let modes = all_modes();
     for name in &names {
         let o = op(name);
         let t0 = std::time::Instant::now();
-        let t = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4) as u64;
+        let t = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4) as u64;
         std::thread::scope(|sc| {
             for k in 0..t {
                 let (o, modes) = (&o, &modes);
                 sc.spawn(move || {
-                    let mut g = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (k + 1) ^ (name.len() as u64) << 32);
+                    let mut g = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                        ^ (k + 1)
+                        ^ (name.len() as u64) << 32);
                     for _ in 0..n / t {
                         let raw = modes[g.next() as usize % modes.len()];
                         let s: Vec<u64> = o.src.iter().map(|ty| pick(&mut g, *ty)).collect();

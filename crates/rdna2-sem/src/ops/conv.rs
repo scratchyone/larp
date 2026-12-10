@@ -8,7 +8,7 @@
 
 use super::{LaneIn, LaneOut, Op};
 use crate::bv::Bv;
-use crate::fp::{self, rm, Ctl, Fmt, NanRule, Policy, Tiny, EW, F16, F32, F64};
+use crate::fp::{self, Ctl, EW, F16, F32, F64, Fmt, NanRule, Policy, Tiny, rm};
 use crate::mode::bits;
 use crate::op;
 
@@ -63,10 +63,17 @@ fn mode<B: Bv>(m: &B) -> Mode<B> {
 
 /// Tininess for this family: the result rounded with an unbounded exponent
 /// (AnyPS5: v_cvt_f16_f32, v_cvt_f32_f64, the f16 FMAs, packed mul/fma, mixlo/hi).
-const UNBOUNDED: Policy = Policy { nan: NanRule::FirstQuietedIfIeee, tiny: Tiny::Unbounded, mul_tiny: Tiny::Unbounded };
+const UNBOUNDED: Policy = Policy {
+    nan: NanRule::FirstQuieted,
+    tiny: Tiny::AfterRounding,
+    fma_tiny: Tiny::AfterRounding,
+};
 
 fn ctl<B: Bv>(round: &B, den_in: &B, den_out: &B, m: &Mode<B>) -> Ctl<B> {
-    Ctl { policy: UNBOUNDED, ..ctl_fma32(round, den_in, den_out, m) }
+    Ctl {
+        policy: UNBOUNDED,
+        ..ctl_fma32(round, den_in, den_out, m)
+    }
 }
 
 /// f32-result FMAs follow v_fma_f32: in-format tininess with a nonzero addend,
@@ -92,27 +99,43 @@ fn nanq<B: Bv>(f: Fmt, x: &B, ieee: &B) -> B {
 /// halves read as ±0 unless `din16`.
 fn widen<B: Bv>(h: &B, din16: &B) -> B {
     let h = fp::flush_in(F16, h, din16);
-    let nan = fp::sign(F16, &h).concat(&B::ones(8)).concat(&fp::man(F16, &h).zext(23).shli(13));
-    let c = Ctl { den_in: B::t(), den_out: B::t(), ..Ctl::<B>::ieee() };
+    let nan = fp::sign(F16, &h)
+        .concat(&B::ones(8))
+        .concat(&fp::man(F16, &h).zext(23).shli(13));
+    let c = Ctl {
+        den_in: B::t(),
+        den_out: B::t(),
+        ..Ctl::<B>::ieee()
+    };
     B::ite(&fp::is_nan(F16, &h), &nan, &fp::convert(F16, F32, &h, &c))
 }
 
 /// f32 NaN to f16: sign, quiet bit, top 9 payload bits (AnyPS5 `NarrowBits`).
 fn narrow_nan<B: Bv>(x: &B) -> B {
-    fp::sign(F32, x).concat(&B::ones(5)).concat(&x.extract(22, 13).ori(0x200))
+    fp::sign(F32, x)
+        .concat(&B::ones(5))
+        .concat(&x.extract(22, 13).ori(0x200))
 }
 
 /// f32 to f16 in `c`'s round mode and denormal controls; NaN as [`narrow_nan`].
 fn narrow<B: Bv>(x: &B, c: &Ctl<B>) -> B {
     let x = fp::flush_in(F32, x, &c.den_in);
-    B::ite(&fp::is_nan(F32, &x), &narrow_nan(&x), &fp::convert(F32, F16, &x, c))
+    B::ite(
+        &fp::is_nan(F32, &x),
+        &narrow_nan(&x),
+        &fp::convert(F32, F16, &x, c),
+    )
 }
 
 /// With MODE.FP16_OVFL an f16 result that rounded to ±∞ is ±max finite, unless a
 /// source was infinite (AnyPS5, gfx1036).
 fn ovfl16<B: Bv>(r: &B, src_inf: &B, m: &Mode<B>) -> B {
     let hit = m.ovfl.band(&fp::is_inf(F16, r)).band(&src_inf.not());
-    B::ite(&hit, &fp::sign(F16, r).concat(&B::lit(15, F16.max_finite())), r)
+    B::ite(
+        &hit,
+        &fp::sign(F16, r).concat(&B::lit(15, F16.max_finite())),
+        r,
+    )
 }
 
 /// The clamp output modifier on an op that applies its own: [0, 1]; a NaN is +0
@@ -120,7 +143,11 @@ fn ovfl16<B: Bv>(r: &B, src_inf: &B, m: &Mode<B>) -> B {
 fn clamp01<B: Bv>(f: Fmt, r: &B, dx10: &B) -> B {
     let one = B::lit(f.w(), F_ONE(f));
     let nan = fp::is_nan(f, r);
-    let neg = if policy::CLAMP_NEG_ZERO_TO_POS { fp::sign(f, r) } else { fp::sign(f, r).band(&fp::is_zero(f, r).not()) };
+    let neg = if policy::CLAMP_NEG_ZERO_TO_POS {
+        fp::sign(f, r)
+    } else {
+        fp::sign(f, r).band(&fp::is_zero(f, r).not())
+    };
     let big = fp::sign(f, r).not().band(&fp::abs(f, r).ugt(&one));
     let v = B::ite(&neg, &B::zero(f.w()), &B::ite(&big, &one, r));
     B::ite(&nan, &B::ite(dx10, &B::zero(f.w()), r), &v)
@@ -156,7 +183,11 @@ fn rint<B: Bv>(f: Fmt, x: &B, dir: &B) -> B {
         B::ite(
             &dir.eqi(rm::RNE),
             &even,
-            &B::ite(&dir.eqi(rm::RTP), &inx.band(&s.not()), &B::ite(&dir.eqi(rm::RTN), &inx.band(&s), &B::f())),
+            &B::ite(
+                &dir.eqi(rm::RTP),
+                &inx.band(&s.not()),
+                &B::ite(&dir.eqi(rm::RTN), &inx.band(&s), &B::f()),
+            ),
         )
     };
     let up = pick(up_even, inexact);
@@ -165,14 +196,22 @@ fn rint<B: Bv>(f: Fmt, x: &B, dir: &B) -> B {
     let nz = mag.any();
     let half_bits = B::lit(w, ((f.bias() - 1) as u128) << f.m);
     let up0 = pick(mag.ugt(&half_bits), nz);
-    let zero = if policy::RNDNE_KEEPS_SIGN { fp::zero_of(f, &s) } else { B::ite(&dir.eqi(rm::RNE), &B::zero(w), &fp::zero_of(f, &s)) };
+    let zero = if policy::RNDNE_KEEPS_SIGN {
+        fp::zero_of(f, &s)
+    } else {
+        B::ite(&dir.eqi(rm::RNE), &B::zero(w), &fp::zero_of(f, &s))
+    };
     let tiny = B::ite(&up0, &s.concat(&B::lit(w - 1, F_ONE(f))), &zero);
     B::ite(&integral, x, &B::ite(&small, &tiny, &mid))
 }
 
 fn round_int<B: Bv>(f: Fmt, x: &B, dir: u128, din: &B, ieee: &B) -> B {
     let x = fp::flush_in(f, x, din);
-    B::ite(&fp::is_nan(f, &x), &nanq(f, &x, ieee), &rint(f, &x, &B::lit(2, dir)))
+    B::ite(
+        &fp::is_nan(f, &x),
+        &nanq(f, &x, ieee),
+        &rint(f, &x, &B::lit(2, dir)),
+    )
 }
 
 pub fn v_trunc_f32<B: Bv>(i: &LaneIn<B>) -> LaneOut<B> {
@@ -209,7 +248,11 @@ pub fn v_fract_f32<B: Bv>(i: &LaneIn<B>) -> LaneOut<B> {
     let below_one = B::lit(32, 0x3f7f_ffff);
     // fraction bits of |x| in 2^-48 fixed point, for −24 ≤ e < 23
     let k = B::lit(EW, 23).sub(e).trunc(8).zext(24);
-    let fs = B::ite(&e.slt(&B::zero(EW)), &u.sig, &u.sig.and(&B::ones(24).shl(&k).not()));
+    let fs = B::ite(
+        &e.slt(&B::zero(EW)),
+        &u.sig,
+        &u.sig.and(&B::ones(24).shl(&k).not()),
+    );
     let sh = e.addi(25).trunc(8).zext(64);
     let fx = fs.zext(64).shl(&sh);
     let pos = fp::round_pack(F32, &B::f(), &B::lit(EW, 15), &fx, &c);
@@ -218,7 +261,11 @@ pub fn v_fract_f32<B: Bv>(i: &LaneIn<B>) -> LaneOut<B> {
     let mid = B::ite(&fx.is_zero(), &B::zero(32), &B::ite(&s, &neg, &pos));
     let tiny = e.slt(&B::lit(EW, (-24i64) as u128 & crate::bv::mask(EW)));
     let tiny_r = B::ite(&s, &below_one, &fp::flush_out(F32, &x, &m.dout32));
-    let r = B::ite(&e.sge(&B::lit(EW, 23)), &B::zero(32), &B::ite(&tiny, &tiny_r, &mid));
+    let r = B::ite(
+        &e.sge(&B::lit(EW, 23)),
+        &B::zero(32),
+        &B::ite(&tiny, &tiny_r, &mid),
+    );
     let r = B::ite(&fp::is_zero(F32, &x), &B::zero(32), &r);
     let r = B::ite(&fp::is_inf(F32, &x), &B::lit(32, F32.default_nan()), &r);
     LaneOut::d(B::ite(&fp::is_nan(F32, &x), &nanq(F32, &x, &m.ieee), &r))
@@ -246,22 +293,42 @@ pub fn v_cvt_f32_f16<B: Bv>(i: &LaneIn<B>) -> LaneOut<B> {
 /// results by MODE[5] (AnyPS5, gfx1031/gfx1036).
 pub fn v_cvt_f32_f64<B: Bv>(i: &LaneIn<B>) -> LaneOut<B> {
     let m = mode(&i.mode);
-    LaneOut::d(fp::convert(F64, F32, &i.src[0], &ctl(&m.r32, &m.din16, &m.dout32, &m)))
+    LaneOut::d(fp::convert(
+        F64,
+        F32,
+        &i.src[0],
+        &ctl(&m.r32, &m.din16, &m.dout32, &m),
+    ))
 }
 
 pub fn v_cvt_f32_i32<B: Bv>(i: &LaneIn<B>) -> LaneOut<B> {
     let m = mode(&i.mode);
-    LaneOut::d(fp::from_int(F32, &i.src[0], true, &ctl(&m.r32, &B::t(), &B::t(), &m)))
+    LaneOut::d(fp::from_int(
+        F32,
+        &i.src[0],
+        true,
+        &ctl(&m.r32, &B::t(), &B::t(), &m),
+    ))
 }
 pub fn v_cvt_f32_u32<B: Bv>(i: &LaneIn<B>) -> LaneOut<B> {
     let m = mode(&i.mode);
-    LaneOut::d(fp::from_int(F32, &i.src[0], false, &ctl(&m.r32, &B::t(), &B::t(), &m)))
+    LaneOut::d(fp::from_int(
+        F32,
+        &i.src[0],
+        false,
+        &ctl(&m.r32, &B::t(), &B::t(), &m),
+    ))
 }
 
 fn ubyte<B: Bv>(i: &LaneIn<B>, n: u32) -> LaneOut<B> {
     let m = mode(&i.mode);
     let b = i.src[0].extract(8 * n + 7, 8 * n).zext(32);
-    LaneOut::d(fp::from_int(F32, &b, false, &ctl(&m.r32, &B::t(), &B::t(), &m)))
+    LaneOut::d(fp::from_int(
+        F32,
+        &b,
+        false,
+        &ctl(&m.r32, &B::t(), &B::t(), &m),
+    ))
 }
 pub fn v_cvt_f32_ubyte0<B: Bv>(i: &LaneIn<B>) -> LaneOut<B> {
     ubyte(i, 0)
@@ -279,11 +346,23 @@ pub fn v_cvt_f32_ubyte3<B: Bv>(i: &LaneIn<B>) -> LaneOut<B> {
 /// Round toward zero, saturate, NaN → 0; f32 denormal inputs by MODE[4].
 pub fn v_cvt_i32_f32<B: Bv>(i: &LaneIn<B>) -> LaneOut<B> {
     let m = mode(&i.mode);
-    LaneOut::d(fp::to_int(F32, &i.src[0], 32, true, &ctl(&m.r32, &m.din32, &B::t(), &m)))
+    LaneOut::d(fp::to_int(
+        F32,
+        &i.src[0],
+        32,
+        true,
+        &ctl(&m.r32, &m.din32, &B::t(), &m),
+    ))
 }
 pub fn v_cvt_u32_f32<B: Bv>(i: &LaneIn<B>) -> LaneOut<B> {
     let m = mode(&i.mode);
-    LaneOut::d(fp::to_int(F32, &i.src[0], 32, false, &ctl(&m.r32, &m.din32, &B::t(), &m)))
+    LaneOut::d(fp::to_int(
+        F32,
+        &i.src[0],
+        32,
+        false,
+        &ctl(&m.r32, &m.din32, &B::t(), &m),
+    ))
 }
 
 /// S0 rounded to an integer in the f32 round mode, clamped to 0..255 (NaN → 0),
@@ -293,7 +372,11 @@ pub fn v_cvt_pk_u8_f32<B: Bv>(i: &LaneIn<B>) -> LaneOut<B> {
     let x = fp::flush_in(F32, &i.src[0], &m.din32);
     let r = rint(F32, &x, &m.r32);
     let n = fp::to_int(F32, &r, 32, true, &ctl(&m.r32, &B::t(), &B::t(), &m));
-    let byte = B::ite(&n.slt(&B::zero(32)), &B::zero(32), &B::ite(&n.sgt(&B::lit(32, 255)), &B::lit(32, 255), &n));
+    let byte = B::ite(
+        &n.slt(&B::zero(32)),
+        &B::zero(32),
+        &B::ite(&n.sgt(&B::lit(32, 255)), &B::lit(32, 255), &n),
+    );
     let byte = B::ite(&fp::is_nan(F32, &x), &B::zero(32), &byte);
     let sh = i.src[1].extract(1, 0).zext(32).shli(3);
     let keep = B::lit(32, 0xff).shl(&sh).not();
@@ -326,7 +409,12 @@ pub fn v_pack_b32_f16<B: Bv>(i: &LaneIn<B>) -> LaneOut<B> {
 /// cases are the caller's.
 fn fma_to<B: Bv>(fi: Fmt, fo: Fmt, a: &B, b: &B, z: &B, c: &Ctl<B>) -> B {
     let ps = fp::sign(fi, a).xor(&fp::sign(fi, b));
-    let (ia, ib, za, zb) = (fp::is_inf(fi, a), fp::is_inf(fi, b), fp::is_zero(fi, a), fp::is_zero(fi, b));
+    let (ia, ib, za, zb) = (
+        fp::is_inf(fi, a),
+        fp::is_inf(fi, b),
+        fp::is_zero(fi, a),
+        fp::is_zero(fi, b),
+    );
     let (iz, zz, zs) = (fp::is_inf(fi, z), fp::is_zero(fi, z), fp::sign(fi, z));
     let pinf = ia.bor(&ib);
     let pzero = za.bor(&zb);
@@ -341,8 +429,16 @@ fn fma_to<B: Bv>(fi: Fmt, fo: Fmt, a: &B, b: &B, z: &B, c: &Ctl<B>) -> B {
     let p_w = p.zext(w).shli(top - (pw - 1));
     let z_w = uz.sig.zext(w).shli(top - fi.m);
     let p_big = pe.sge(&uz.exp).bor(&zz).band(&pzero.not());
-    let (hs, he, hm) = (B::ite(&p_big, &ps, &zs), B::ite(&p_big, &pe, &uz.exp), B::ite(&p_big, &p_w, &z_w));
-    let (ls, le, lm) = (B::ite(&p_big, &zs, &ps), B::ite(&p_big, &uz.exp, &pe), B::ite(&p_big, &z_w, &p_w));
+    let (hs, he, hm) = (
+        B::ite(&p_big, &ps, &zs),
+        B::ite(&p_big, &pe, &uz.exp),
+        B::ite(&p_big, &p_w, &z_w),
+    );
+    let (ls, le, lm) = (
+        B::ite(&p_big, &zs, &ps),
+        B::ite(&p_big, &uz.exp, &pe),
+        B::ite(&p_big, &z_w, &p_w),
+    );
     let lm = B::ite(&B::ite(&p_big, &zz, &pzero), &B::zero(w), &lm);
     let lm = fp::shr_sticky(&lm, &he.sub(&le));
     let same = hs.eq(&ls);
@@ -352,12 +448,22 @@ fn fma_to<B: Bv>(fi: Fmt, fo: Fmt, a: &B, b: &B, z: &B, c: &Ctl<B>) -> B {
     let rs = B::ite(&neg_diff, &ls, &hs);
     let cancel = c.round.eqi(rm::RTN);
     let r = fp::round_pack(fo, &rs, &he.addi(1), &sum, c);
-    let cm = Ctl { policy: Policy { tiny: c.policy.mul_tiny, ..c.policy }, ..c.clone() };
-    let r = B::ite(&zz, &fp::round_pack(fo, &rs, &he.addi(1), &sum, &cm), &r);
+    let cf = Ctl {
+        policy: Policy {
+            tiny: c.policy.fma_tiny,
+            ..c.policy
+        },
+        ..c.clone()
+    };
+    let r = B::ite(&zz, &r, &fp::round_pack(fo, &rs, &he.addi(1), &sum, &cf));
     let r = B::ite(&sum.is_zero(), &fp::zero_of(fo, &cancel), &r);
     let zsign = B::ite(&ps.eq(&zs), &ps, &cancel);
     let r = B::ite(&pzero.band(&zz), &fp::zero_of(fo, &zsign), &r);
-    B::ite(&pinf, &fp::inf_of(fo, &ps), &B::ite(&iz, &fp::inf_of(fo, &zs), &r))
+    B::ite(
+        &pinf,
+        &fp::inf_of(fo, &ps),
+        &B::ite(&iz, &fp::inf_of(fo, &zs), &r),
+    )
 }
 
 /// The full f32-input FMA family rule: first NaN operand (quieted with `nan_ieee`),
@@ -365,13 +471,29 @@ fn fma_to<B: Bv>(fi: Fmt, fo: Fmt, a: &B, b: &B, z: &B, c: &Ctl<B>) -> B {
 /// over a NaN addend (AnyPS5, gfx1031). Result in format `fo`; `nan_to` maps the
 /// f32 NaN to `fo`.
 #[allow(clippy::too_many_arguments)]
-fn fma_rule<B: Bv>(fi: Fmt, fo: Fmt, a: &B, b: &B, z: &B, c: &Ctl<B>, nan_ieee: &B, nan_to: impl Fn(&B) -> B) -> B {
-    let cn = Ctl { ieee: nan_ieee.clone(), ..c.clone() };
-    let (nan, any) = fp::nan_result(fi, &[a, b, z], &cn);
-    let (ia, ib, za, zb) = (fp::is_inf(fi, a), fp::is_inf(fi, b), fp::is_zero(fi, a), fp::is_zero(fi, b));
+fn fma_rule<B: Bv>(
+    fi: Fmt,
+    fo: Fmt,
+    a: &B,
+    b: &B,
+    z: &B,
+    c: &Ctl<B>,
+    nan_ieee: &B,
+    nan_to: impl Fn(&B) -> B,
+) -> B {
+    let (nan, any) = fp::nan_result(fi, &[a, b, z], c.policy, nan_ieee);
+    let (ia, ib, za, zb) = (
+        fp::is_inf(fi, a),
+        fp::is_inf(fi, b),
+        fp::is_zero(fi, a),
+        fp::is_zero(fi, b),
+    );
     let bad_prod = ia.band(&zb).bor(&ib.band(&za));
     let ps = fp::sign(fi, a).xor(&fp::sign(fi, b));
-    let bad_sum = ia.bor(&ib).band(&fp::is_inf(fi, z)).band(&ps.xor(&fp::sign(fi, z)));
+    let bad_sum = ia
+        .bor(&ib)
+        .band(&fp::is_inf(fi, z))
+        .band(&ps.xor(&fp::sign(fi, z)));
     let dn = B::lit(fo.w(), fo.default_nan());
     let r = fma_to(fi, fo, a, b, z, c);
     let r = B::ite(&bad_sum, &dn, &r);
@@ -389,51 +511,34 @@ fn halves<B: Bv>(i: &LaneIn<B>, f: impl Fn(&[B]) -> B) -> LaneOut<B> {
     LaneOut::d(f(&hi).concat(&f(&lo)))
 }
 
-/// One f16 lane of add/mul/fma, single rounding in the f16 mode (AnyPS5, gfx1036
-/// and gfx1031, every f16 round/denormal/IEEE/FP16_OVFL mode).
-fn pk_fma1<B: Bv>(m: &Mode<B>, a: &B, b: &B, z: &B) -> B {
-    let a = fp::flush_in(F16, a, &m.din16);
-    let b = fp::flush_in(F16, b, &m.din16);
-    let z = fp::flush_in(F16, z, &m.din16);
-    let c = ctl(&m.r16, &B::t(), &m.dout16, m);
-    let r = fma_rule(F16, F16, &a, &b, &z, &c, &m.ieee, |n| n.clone());
-    let inf = fp::is_inf(F16, &a).bor(&fp::is_inf(F16, &b)).bor(&fp::is_inf(F16, &z));
-    ovfl16(&r, &inf, m)
+/// One f16 lane of add/mul/fma: the core f16 arithmetic, single rounding in the
+/// f16 mode, f16 denormal controls, unbounded tininess, then FP16_OVFL (AnyPS5,
+/// gfx1036 and gfx1031, every f16 round/denormal/IEEE/FP16_OVFL mode).
+fn pk_lane<B: Bv>(m: &Mode<B>, s: &[B], f: impl Fn(&Ctl<B>) -> B) -> B {
+    let c = ctl(&m.r16, &m.din16, &m.dout16, m);
+    let inf = s.iter().fold(B::f(), |a, x| {
+        a.bor(&fp::is_inf(F16, &fp::flush_in(F16, x, &m.din16)))
+    });
+    ovfl16(&f(&c), &inf, m)
 }
 
 pub fn v_pk_fma_f16<B: Bv>(i: &LaneIn<B>) -> LaneOut<B> {
     let m = mode(&i.mode);
-    halves(i, |s| pk_fma1(&m, &s[0], &s[1], &s[2]))
+    // not fp::fma: its ∞ − ∞ check fires on ∞ × NaN + −∞, where the NaN wins
+    halves(i, |s| {
+        pk_lane(&m, s, |c| {
+            let [a, b, z] = [0, 1, 2].map(|k| fp::flush_in(F16, &s[k], &m.din16));
+            fma_rule(F16, F16, &a, &b, &z, c, &m.ieee, |n| n.clone())
+        })
+    })
 }
-
-/// a × 1 + b is a + b exactly (zero signs and ∞ − ∞ included).
 pub fn v_pk_add_f16<B: Bv>(i: &LaneIn<B>) -> LaneOut<B> {
     let m = mode(&i.mode);
-    let one = B::lit(16, F_ONE(F16));
-    halves(i, |s| {
-        let a = fp::flush_in(F16, &s[0], &m.din16);
-        let b = fp::flush_in(F16, &s[1], &m.din16);
-        let c = ctl(&m.r16, &B::t(), &m.dout16, &m);
-        let r = fma_rule(F16, F16, &a, &one, &b, &c, &m.ieee, |n| n.clone());
-        // the NaN rule reads (a, b), not (a, 1, b): same order
-        ovfl16(&r, &fp::is_inf(F16, &a).bor(&fp::is_inf(F16, &b)), &m)
-    })
+    halves(i, |s| pk_lane(&m, s, |c| fp::add(F16, &s[0], &s[1], c)))
 }
-
 pub fn v_pk_mul_f16<B: Bv>(i: &LaneIn<B>) -> LaneOut<B> {
     let m = mode(&i.mode);
-    halves(i, |s| {
-        let a = fp::flush_in(F16, &s[0], &m.din16);
-        let b = fp::flush_in(F16, &s[1], &m.din16);
-        let ps = fp::sign(F16, &a).xor(&fp::sign(F16, &b));
-        let pz = fp::is_zero(F16, &a).bor(&fp::is_zero(F16, &b));
-        let pi = fp::is_inf(F16, &a).bor(&fp::is_inf(F16, &b));
-        let c = ctl(&m.r16, &B::t(), &m.dout16, &m);
-        let r = fma_rule(F16, F16, &a, &b, &B::zero(16), &c, &m.ieee, |n| n.clone());
-        let ok = pz.band(&pi.not()).band(&fp::is_nan(F16, &a).bor(&fp::is_nan(F16, &b)).not());
-        let r = B::ite(&ok, &fp::zero_of(F16, &ps), &r);
-        ovfl16(&r, &pi, &m)
-    })
+    halves(i, |s| pk_lane(&m, s, |c| fp::mul(F16, &s[0], &s[1], c)))
 }
 
 /// The guide's v_min/v_max rule: with IEEE=1 a signaling NaN operand is returned
@@ -447,8 +552,16 @@ fn minmax1<B: Bv>(m: &Mode<B>, a: &B, b: &B, max: bool) -> B {
     let (gt, _, _) = fp::compare(F16, &b, &a, &c);
     let both_zero = fp::is_zero(F16, &a).band(&fp::is_zero(F16, &b));
     // −0 vs +0: min takes the negative one, max the positive one
-    let zero_pick = if max { B::ite(&fp::sign(F16, &a), &b, &a) } else { B::ite(&fp::sign(F16, &a), &a, &b) };
-    let pick = if max { B::ite(&gt, &a, &b) } else { B::ite(&lt, &a, &b) };
+    let zero_pick = if max {
+        B::ite(&fp::sign(F16, &a), &b, &a)
+    } else {
+        B::ite(&fp::sign(F16, &a), &a, &b)
+    };
+    let pick = if max {
+        B::ite(&gt, &a, &b)
+    } else {
+        B::ite(&lt, &a, &b)
+    };
     let r = B::ite(&both_zero, &zero_pick, &pick);
     let r = B::ite(&fp::is_nan(F16, &b), &a, &r);
     let r = B::ite(&fp::is_nan(F16, &a), &b, &r);
@@ -484,8 +597,16 @@ fn mix_srcs<B: Bv>(i: &LaneIn<B>, m: &Mode<B>) -> [B; 3] {
     std::array::from_fn(|n| {
         let n = n as u32;
         let s = &i.src[n as usize];
-        let half = B::ite(&k.bit(mix_ctl::OPSEL + n), &s.extract(31, 16), &s.extract(15, 0));
-        let v = B::ite(&k.bit(mix_ctl::OPSEL_HI + n), &widen(&half, &m.din16), &fp::flush_in(F32, s, &m.din32));
+        let half = B::ite(
+            &k.bit(mix_ctl::OPSEL + n),
+            &s.extract(31, 16),
+            &s.extract(15, 0),
+        );
+        let v = B::ite(
+            &k.bit(mix_ctl::OPSEL_HI + n),
+            &widen(&half, &m.din16),
+            &fp::flush_in(F32, s, &m.din32),
+        );
         let v = B::ite(&k.bit(mix_ctl::ABS + n), &fp::abs(F32, &v), &v);
         B::ite(&k.bit(mix_ctl::NEG + n), &fp::neg(F32, &v), &v)
     })
@@ -497,7 +618,11 @@ pub fn v_fma_mix_f32<B: Bv>(i: &LaneIn<B>) -> LaneOut<B> {
     let [a, b, z] = mix_srcs(i, &m);
     let c = ctl_fma32(&m.r32, &B::t(), &m.dout32, &m);
     let r = fma_rule(F32, F32, &a, &b, &z, &c, &m.ieee, |n| n.clone());
-    let r = B::ite(&i.src[3].bit(mix_ctl::CLAMP), &clamp01(F32, &r, &m.dx10), &r);
+    let r = B::ite(
+        &i.src[3].bit(mix_ctl::CLAMP),
+        &clamp01(F32, &r, &m.dx10),
+        &r,
+    );
     LaneOut::d(r)
 }
 
@@ -507,11 +632,21 @@ fn mix16<B: Bv>(i: &LaneIn<B>) -> B {
     let m = mode(&i.mode);
     let [a, b, z] = mix_srcs(i, &m);
     let c = ctl(&m.r16, &B::t(), &m.dout16, &m);
-    let q = if policy::MIX16_NAN_ALWAYS_QUIET { B::t() } else { m.ieee.clone() };
+    let q = if policy::MIX16_NAN_ALWAYS_QUIET {
+        B::t()
+    } else {
+        m.ieee.clone()
+    };
     let r = fma_rule(F32, F16, &a, &b, &z, &c, &q, |n| narrow_nan(n));
-    let inf = fp::is_inf(F32, &a).bor(&fp::is_inf(F32, &b)).bor(&fp::is_inf(F32, &z));
+    let inf = fp::is_inf(F32, &a)
+        .bor(&fp::is_inf(F32, &b))
+        .bor(&fp::is_inf(F32, &z));
     let r = ovfl16(&r, &inf, &m);
-    B::ite(&i.src[3].bit(mix_ctl::CLAMP), &clamp01(F16, &r, &m.dx10), &r)
+    B::ite(
+        &i.src[3].bit(mix_ctl::CLAMP),
+        &clamp01(F16, &r, &m.dx10),
+        &r,
+    )
 }
 
 /// D[15:0] = the f16 result, D[31:16] kept (old D is the last source).
@@ -562,7 +697,9 @@ pub fn v_interp_p1ll_f16<B: Bv>(i: &LaneIn<B>) -> LaneOut<B> {
     let p0 = widen(&i.src[1], &m.din16);
     let p10 = widen(&i.src[2], &m.din16);
     let c = ctl_fma32(&m.r32, &B::t(), &m.dout32, &m);
-    LaneOut::d(fma_rule(F32, F32, &p10, &bary, &p0, &c, &m.ieee, |n| n.clone()))
+    LaneOut::d(fma_rule(F32, F32, &p10, &bary, &p0, &c, &m.ieee, |n| {
+        n.clone()
+    }))
 }
 
 /// D.f16 = P20 × J + S2 rounded once to f16 in the f16 round mode. Sources
@@ -574,7 +711,9 @@ pub fn v_interp_p2_f16<B: Bv>(i: &LaneIn<B>) -> LaneOut<B> {
     let s2 = fp::flush_in(F32, &i.src[2], &m.din32);
     let c = ctl(&m.r16, &B::t(), &m.dout16, &m);
     let r = fma_rule(F32, F16, &p20, &bary, &s2, &c, &B::t(), |n| narrow_nan(n));
-    let inf = fp::is_inf(F32, &p20).bor(&fp::is_inf(F32, &bary)).bor(&fp::is_inf(F32, &s2));
+    let inf = fp::is_inf(F32, &p20)
+        .bor(&fp::is_inf(F32, &bary))
+        .bor(&fp::is_inf(F32, &s2));
     LaneOut::d(ovfl16(&r, &inf, &m))
 }
 
@@ -592,20 +731,37 @@ struct Cube<B: Bv> {
 
 fn cube<B: Bv>(i: &LaneIn<B>) -> (Cube<B>, Mode<B>) {
     let m = mode(&i.mode);
-    let keep = if policy::CUBE_FLUSHES_ALL { B::f() } else { m.din32.clone() };
+    let keep = if policy::CUBE_FLUSHES_ALL {
+        B::f()
+    } else {
+        m.din32.clone()
+    };
     let [x, y, z] = std::array::from_fn(|n| fp::flush_in(F32, &i.src[n], &keep));
     // |a| >= |b|, false when either is a NaN
     let ge = |a: &B, b: &B| {
-        fp::abs(F32, a).uge(&fp::abs(F32, b)).band(&fp::is_nan(F32, a).bor(&fp::is_nan(F32, b)).not())
+        fp::abs(F32, a)
+            .uge(&fp::abs(F32, b))
+            .band(&fp::is_nan(F32, a).bor(&fp::is_nan(F32, b)).not())
     };
     let zmaj = ge(&z, &x).band(&ge(&z, &y));
     let ymaj = zmaj.not().band(&ge(&y, &x));
-    (Cube { x, y, z, zmaj, ymaj }, m)
+    (
+        Cube {
+            x,
+            y,
+            z,
+            zmaj,
+            ymaj,
+        },
+        m,
+    )
 }
 
 /// a < 0 (false for −0 and NaN).
 fn ltz<B: Bv>(a: &B) -> B {
-    fp::sign(F32, a).band(&fp::is_zero(F32, a).not()).band(&fp::is_nan(F32, a).not())
+    fp::sign(F32, a)
+        .band(&fp::is_zero(F32, a).not())
+        .band(&fp::is_nan(F32, a).not())
 }
 
 fn neg_nanq<B: Bv>(a: &B, m: &Mode<B>) -> B {
@@ -629,7 +785,11 @@ pub fn v_cubesc_f32<B: Bv>(i: &LaneIn<B>) -> LaneOut<B> {
     let (c, m) = cube(i);
     let zf = B::ite(&ltz(&c.z), &neg_nanq(&c.x, &m), &pos_nanq(&c.x, &m));
     let xf = B::ite(&ltz(&c.x), &pos_nanq(&c.z, &m), &neg_nanq(&c.z, &m));
-    LaneOut::d(B::ite(&c.zmaj, &zf, &B::ite(&c.ymaj, &pos_nanq(&c.x, &m), &xf)))
+    LaneOut::d(B::ite(
+        &c.zmaj,
+        &zf,
+        &B::ite(&c.ymaj, &pos_nanq(&c.x, &m), &xf),
+    ))
 }
 
 pub fn v_cubetc_f32<B: Bv>(i: &LaneIn<B>) -> LaneOut<B> {
@@ -647,14 +807,21 @@ pub fn v_cubema_f32<B: Bv>(i: &LaneIn<B>) -> LaneOut<B> {
     let u = fp::unpack(F32, &v);
     let cc = ctl(&m.r32, &B::t(), &B::t(), &m);
     let r = fp::round_pack(F32, &u.sign, &u.exp.addi(1), &u.sig.zext(27).shli(3), &cc);
-    let zero = B::ite(&m.r32.eqi(rm::RTN), &fp::zero_of(F32, &u.sign), &B::zero(32));
+    let zero = B::ite(
+        &m.r32.eqi(rm::RTN),
+        &fp::zero_of(F32, &u.sign),
+        &B::zero(32),
+    );
     let r = B::ite(&fp::is_zero(F32, &v), &zero, &r);
     let r = B::ite(&fp::is_inf(F32, &v), &v, &r);
     LaneOut::d(B::ite(&fp::is_nan(F32, &v), &nanq(F32, &v, &m.ieee), &r))
 }
 
 pub fn ops() -> Vec<Op> {
-    let raw = |o: Op| Op { float_mods: false, ..o };
+    let raw = |o: Op| Op {
+        float_mods: false,
+        ..o
+    };
     vec![
         op!("v_trunc_f32", v_trunc_f32, [F32] -> F32),
         op!("v_floor_f32", v_floor_f32, [F32] -> F32),

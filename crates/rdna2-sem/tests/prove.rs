@@ -7,11 +7,19 @@ use rdna2_sem::prove::{Verdict, equiv};
 fn solver_ok() -> bool {
     let s = std::env::var("RDNA2_SEM_SOLVER").unwrap_or_else(|_| "bitwuzla".into());
     let p = s.split_whitespace().next().unwrap().to_string();
-    std::process::Command::new(p).arg("--version").output().is_ok()
+    std::process::Command::new(p)
+        .arg("--version")
+        .output()
+        .is_ok()
 }
 
 fn lane(name: &str, mode: &S, src: Vec<S>) -> S {
-    (ops::find(name).unwrap().s)(&LaneIn { mode: mode.clone(), src }).d.unwrap()
+    (ops::find(name).unwrap().s)(&LaneIn {
+        mode: mode.clone(),
+        src,
+    })
+    .d
+    .unwrap()
 }
 
 #[test]
