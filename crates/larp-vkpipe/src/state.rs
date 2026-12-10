@@ -36,10 +36,33 @@ pub fn samples(n: u32) -> vk::SampleCountFlags {
     }
 }
 
-/// `vs` is the vertex shader's SPIR-V (its input locations take the input layout's elements in
-/// order); `logic_op` is whether the device has the logicOp feature.
-pub fn state(p: &Title, vs: Option<&[u32]>, logic_op: bool) -> State {
-    let locations = vs.map(reflect::input_locations).unwrap_or_default();
+/// How a vertex shader's inputs meet the input layout's elements.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Inputs {
+    /// The shader's input locations, sorted, take the elements in order (dxil-spirv's default
+    /// mapping, as `dxil-spirv --bindless` gives it).
+    ByOrder,
+    /// Element `i` is location `i` (the [`crate::dxil`] remap, by semantic).
+    ByElement,
+}
+
+/// `vs` is the vertex shader's SPIR-V; `logic_op` is whether the device has the logicOp
+/// feature.
+pub fn state(p: &Title, vs: Option<&[u32]>, inputs: Inputs, logic_op: bool) -> State {
+    let declared = vs.map(reflect::input_locations).unwrap_or_default();
+    let locations: Vec<u32> = match inputs {
+        Inputs::ByOrder => declared,
+        Inputs::ByElement => {
+            let n = p.elements.len() as u32;
+            let mut l: Vec<u32> = (0..n).collect();
+            l.extend(declared.iter().copied().filter(|&x| x >= n));
+            l
+        }
+    };
+    let used = |l: u32| match inputs {
+        Inputs::ByOrder => true,
+        Inputs::ByElement => vs.is_some_and(|w| reflect::input_locations(w).contains(&l)),
+    };
     let mut bindings: BTreeMap<u32, (u32, bool, u32)> = BTreeMap::new();
     let mut attributes = Vec::new();
     let mut running: HashMap<u32, u32> = HashMap::new();
@@ -50,7 +73,9 @@ pub fn state(p: &Title, vs: Option<&[u32]>, logic_op: bool) -> State {
         *at = offset + size;
         let b = bindings.entry(e.slot).or_insert((0, e.instance, e.step));
         b.0 = b.0.max(offset + size);
-        if let Some(&location) = locations.get(i) {
+        if let Some(&location) = locations.get(i)
+            && used(location)
+        {
             attributes.push(vk::VertexInputAttributeDescription {
                 location,
                 binding: e.slot,

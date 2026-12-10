@@ -21,6 +21,7 @@ pub struct Builder<'a> {
     pub retain_lto: bool,
     /// The device has the logicOp feature.
     pub logic_op: bool,
+    pub inputs: crate::state::Inputs,
 }
 
 /// # Safety
@@ -48,7 +49,7 @@ pub unsafe fn graphics<'s>(b: &Builder<'_>, p: &Title, spv: &dyn Fn(u64) -> Opti
     let d = b.device;
     let get = |h: u64| spv(h).ok_or_else(|| "shader did not convert".to_string());
     let vs = p.shader(vk::ShaderStageFlags::VERTEX).map(get).transpose()?;
-    let st = state(p, vs, b.logic_op);
+    let st = state(p, vs, b.inputs, b.logic_op);
     let wants = |s: vk::ShaderStageFlags| match part {
         Part::Whole => true,
         Part::PreRaster => s != vk::ShaderStageFlags::FRAGMENT,

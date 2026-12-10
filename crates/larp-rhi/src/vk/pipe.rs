@@ -101,6 +101,7 @@ impl VkDevice {
             flags: vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT,
             retain_lto,
             logic_op: true,
+            inputs: larp_vkpipe::state::Inputs::ByElement,
         }
     }
 

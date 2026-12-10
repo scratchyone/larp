@@ -608,7 +608,7 @@ unsafe fn record(c: &Ctx, l: &Layout, t: &Targets, cb: vk::CommandBuffer, p: &Pi
     let so = c.so.as_ref().ok_or("no VK_EXT_shader_object")?;
     let d = &c.device;
     let vs = p.shader(vk::ShaderStageFlags::VERTEX).map(|h| spv(shaders, h)).transpose()?;
-    let st = state(p, vs, c.logic_op);
+    let st = state(p, vs, larp_vkpipe::state::Inputs::ByOrder, c.logic_op);
     unsafe {
         let mut colors = Vec::new();
         for &f in &st.colors {
@@ -816,6 +816,7 @@ fn main() {
         flags: c.pflags,
         retain_lto: c.retain,
         logic_op: c.logic_op,
+        inputs: larp_vkpipe::state::Inputs::ByOrder,
     };
     let spv_of = |h: u64| shaders.get(&h).and_then(|s| s.spv.as_deref());
     let graphics_pipes: Vec<&Pipe> = pipes.iter().filter(|p| !p.is_compute()).collect();
