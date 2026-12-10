@@ -9,8 +9,9 @@
 //!   inputs read by every pixel stage paired with it in `created-pipelines.bin` (a
 //!   pipeline with no pixel stage reads none).
 //!
-//! `dir` is the program's DIR after dead-code removal alone (the empty key), the baseline
-//! every reduction is measured against. Writes `rows.csv` and prints per-stage totals.
+//! `dir` is the program's DIR after dead-code removal alone, the baseline every reduction
+//! is measured against; `fold_after` is `specialize` with the empty key (folding of
+//! constant-only expressions plus DCE). Writes `rows.csv` and prints per-stage totals.
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::sync::Mutex;
@@ -47,6 +48,7 @@ struct Row {
     stage: &'static str,
     result: String,
     dir: usize,
+    fold_after: usize,
     zero_after: usize,
     zero_pruned: usize,
     zero_folds: usize,
@@ -137,7 +139,8 @@ fn analyse(c: &[u8], union: Option<&HashMap<Sem, u8>>) -> Row {
     };
     row.result = "ok".into();
     let f = &l.function;
-    row.dir = specialize(f, &Key::default(), &NoViews).insts_after;
+    row.dir = cut_outputs(f, &|_, _| true).insts_after;
+    row.fold_after = specialize(f, &Key::default(), &NoViews).insts_after;
     let sgprs: Vec<u8> = f
         .insts()
         .iter()
@@ -285,12 +288,12 @@ fn main() {
     }
     {
         let mut f = std::fs::File::create(&rows_path).expect("csv");
-        writeln!(f, "i,stage,result,dir,user_sgprs,zero_after,zero_pruned,zero_folds,ones_after,ones_pruned,cut_after,cut_channels,cut_exports").expect("w");
+        writeln!(f, "i,stage,result,dir,fold_after,user_sgprs,zero_after,zero_pruned,zero_folds,ones_after,ones_pruned,cut_after,cut_channels,cut_exports").expect("w");
         for l in &lines {
             writeln!(f, "{l}").expect("w");
         }
         for i in &crashed {
-            writeln!(f, "{i},,lift crashed (stack overflow),0,0,0,0,0,0,0,,0,0").expect("w");
+            writeln!(f, "{i},,lift crashed (stack overflow),0,0,0,0,0,0,0,0,,0,0").expect("w");
             done.insert(*i);
         }
     }
@@ -316,8 +319,8 @@ fn main() {
                     let mut g = rows_f.lock().expect("rows");
                     writeln!(
                         g,
-                        "{i},{},{},{},{},{},{},{},{},{},{},{},{}",
-                        r.stage, r.result, r.dir, r.user_sgprs, r.zero_after, r.zero_pruned, r.zero_folds, r.ones_after, r.ones_pruned,
+                        "{i},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+                        r.stage, r.result, r.dir, r.fold_after, r.user_sgprs, r.zero_after, r.zero_pruned, r.zero_folds, r.ones_after, r.ones_pruned,
                         r.cut_after.map_or(String::new(), |x| x.to_string()), r.cut_channels, r.cut_exports
                     )
                     .expect("w");
@@ -344,18 +347,19 @@ fn main() {
             stage,
             result: v.get(2).unwrap_or(&"").to_string(),
             dir: n(3),
-            user_sgprs: n(4),
-            zero_after: n(5),
-            zero_pruned: n(6),
-            zero_folds: n(7),
-            ones_after: n(8),
-            ones_pruned: n(9),
-            cut_after: v.get(10).and_then(|x| x.parse().ok()),
-            cut_channels: n(11),
-            cut_exports: n(12),
+            fold_after: n(4),
+            user_sgprs: n(5),
+            zero_after: n(6),
+            zero_pruned: n(7),
+            zero_folds: n(8),
+            ones_after: n(9),
+            ones_pruned: n(10),
+            cut_after: v.get(11).and_then(|x| x.parse().ok()),
+            cut_channels: n(12),
+            cut_exports: n(13),
         }));
     }
-    let mut per: HashMap<&str, [usize; 10]> = HashMap::new();
+    let mut per: HashMap<&str, [usize; 11]> = HashMap::new();
     for (_, r) in &rows {
         let e = per.entry(if r.result == "ok" { r.stage } else { "failed" }).or_default();
         e[0] += 1;
@@ -373,6 +377,7 @@ fn main() {
             e[8] += 1;
             e[9] += r.cut_channels;
         }
+        e[10] += r.fold_after;
     }
     let pct = |a: usize, b: usize| if b == 0 { 0.0 } else { 100.0 * (b as f64 - a as f64) / b as f64 };
     let mut keys: Vec<_> = per.keys().copied().collect();
@@ -380,8 +385,8 @@ fn main() {
     for k in keys {
         let e = per[k];
         println!(
-            "{k}: {} programs, {} DIR insts; specialise all-user-data=0: -{:.1}% ({} ifs resolved), =0xffffffff: -{:.1}% ({} ifs); interface cut on {} first stages: -{:.1}% of their DIR insts, {} channels",
-            e[0], e[1], pct(e[2], e[1]), e[4], pct(e[3], e[1]), e[5], e[8], pct(e[7], e[6]), e[9]
+            "{k}: {} programs, {} DIR insts after DCE; folding constants alone: -{:.1}%; specialise all-user-data=0: -{:.1}% ({} ifs resolved), =0xffffffff: -{:.1}% ({} ifs); interface cut on {} first stages: -{:.1}% of their DIR insts, {} channels",
+            e[0], e[1], pct(e[10], e[1]), pct(e[2], e[1]), e[4], pct(e[3], e[1]), e[5], e[8], pct(e[7], e[6]), e[9]
         );
     }
     eprintln!("{:.1} s", t0.elapsed().as_secs_f64());
