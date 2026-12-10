@@ -343,6 +343,7 @@ pub fn capture<D: Device>(h: &Harness<D>, composer: &mut Composer<D>, case: &Cas
             depth: None,
             width: w,
             height: ht,
+            shading_rate_image: None,
         });
         l.end_render();
         if let Err(e) = composer.record(&h.dev, l, &back, &frame, base, &overlays) {
