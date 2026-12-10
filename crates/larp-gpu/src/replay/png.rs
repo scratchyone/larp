@@ -66,10 +66,12 @@ pub fn decode(png: &[u8]) -> anyhow::Result<Image> {
     }
     let Some((width, height, channels)) = header else { bail!("a PNG with no header") };
     let stride = width as usize * channels;
-    let mut raw = vec![0u8; (stride + 1) * height as usize];
+    let want = (stride + 1) * height as usize;
+    let mut raw = vec![0u8; want];
     let (got, rc) = zlib_rs::decompress_slice(&mut raw, &idat, zlib_rs::InflateConfig::default());
+    let got = got.len();
     ensure!(rc == zlib_rs::ReturnCode::Ok, "the PNG's data does not inflate ({rc:?})");
-    ensure!(got.len() == raw.len(), "the PNG's data is {} bytes, not {}", got.len(), raw.len());
+    ensure!(got == want, "the PNG's data is {got} bytes, not {want}");
     let mut pixels = vec![0u8; stride * height as usize];
     for y in 0..height as usize {
         let filter = raw[y * (stride + 1)];
