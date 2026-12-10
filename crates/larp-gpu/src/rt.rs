@@ -2666,7 +2666,7 @@ fn host_inputs(
         } else {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL
         },
-        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(flags as i32),
+        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(fast_trace(top, flags) as i32),
         NumDescs: if top { count } else { geometries.len() as u32 },
         DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
         Anonymous: if top {
@@ -2674,6 +2674,70 @@ fn host_inputs(
         } else {
             D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { pGeometryDescs: geometries.as_ptr() }
         },
+    }
+}
+
+/// `LARP_RT_FAST_TRACE` (off by default): host structures are built with
+/// `PREFER_FAST_TRACE` in place of `PREFER_FAST_BUILD` or no preference, `tlas`
+/// for top levels only, `all` for bottom levels too. Every host prebuild, build and
+/// update goes through [`host_inputs`], so sizes, builds and in-place updates keep
+/// the same flags; the title's own flags are what is kept and compared. Same
+/// instances and triangles, so the same closest hits; only traversal speed and
+/// structure size change (a ray that takes the first hit it finds, or any-hit order,
+/// may differ). From skuza-oss/vodka (GPL-3.0) `fast_trace_flags`, whose default is
+/// top levels only: there, promoting bottom levels made them about 1.47x larger on
+/// NVIDIA and left holes in RT shadows (vodka #66).
+fn fast_trace(top: bool, flags: u32) -> u32 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    let mode = *MODE.get_or_init(|| {
+        let mode = match larp_core::switch::word("LARP_RT_FAST_TRACE", &["off", "0", "tlas", "all"]) {
+            Some("tlas") => 1,
+            Some("all") => 2,
+            _ => 0,
+        };
+        if mode > 0 {
+            tracing::info!(mode, "host ray tracing: structures built with PREFER_FAST_TRACE (LARP_RT_FAST_TRACE)");
+        }
+        mode
+    });
+    if mode == 0 || (mode == 1 && !top) {
+        return flags;
+    }
+    if top {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!(
+                title_flags = format_args!("{flags:#x}"),
+                "host ray tracing: the title's first top-level build flags (LARP_RT_FAST_TRACE: PREFER_FAST_BUILD 0x8 becomes PREFER_FAST_TRACE 0x4)"
+            );
+        });
+    }
+    promote_fast_trace(mode, top, flags)
+}
+
+/// [`fast_trace`]'s flags for `mode` (0 off, 1 top levels, 2 all).
+fn promote_fast_trace(mode: u8, top: bool, flags: u32) -> u32 {
+    if mode == 0 || (mode == 1 && !top) {
+        return flags;
+    }
+    let fast_build = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
+    let fast_trace = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
+    (flags & !fast_build) | fast_trace
+}
+
+#[cfg(test)]
+mod fast_trace_tests {
+    use super::promote_fast_trace;
+
+    #[test]
+    fn promotes_only_what_the_mode_names_and_keeps_other_flags() {
+        // ALLOW_UPDATE 0x1, ALLOW_COMPACTION 0x2, PREFER_FAST_TRACE 0x4, PREFER_FAST_BUILD 0x8.
+        assert_eq!(promote_fast_trace(0, true, 0x9), 0x9);
+        assert_eq!(promote_fast_trace(1, true, 0x9), 0x5);
+        assert_eq!(promote_fast_trace(1, false, 0xA), 0xA);
+        assert_eq!(promote_fast_trace(2, false, 0xA), 0x6);
+        assert_eq!(promote_fast_trace(1, true, 0x5), 0x5);
+        assert_eq!(promote_fast_trace(2, true, 0x0), 0x4);
     }
 }
 
