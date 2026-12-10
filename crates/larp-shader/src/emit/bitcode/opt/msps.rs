@@ -27,21 +27,23 @@ use super::successors;
 const ROUNDS: usize = 6;
 /// Most blocks a value is made again in.
 const MAX_BLOCKS: usize = 4;
+/// Most blocks a value is made again in, with [`LIVE_RANGE`](super::LIVE_RANGE).
+const MAX_BLOCKS_WIDE: usize = 8;
 /// Most instructions made again for one value at one block.
 const MAX_TREE: usize = 4;
 
 /// A set of instruction ids.
 #[derive(Clone, PartialEq, Eq)]
-struct Bits(Vec<u64>);
+pub(super) struct Bits(pub(super) Vec<u64>);
 
 impl Bits {
-    fn new(n: usize) -> Self {
+    pub(super) fn new(n: usize) -> Self {
         Bits(vec![0; n.div_ceil(64)])
     }
-    fn get(&self, i: u32) -> bool {
+    pub(super) fn get(&self, i: u32) -> bool {
         self.0[i as usize / 64] >> (i % 64) & 1 != 0
     }
-    fn set(&mut self, i: u32) {
+    pub(super) fn set(&mut self, i: u32) {
         self.0[i as usize / 64] |= 1 << (i % 64);
     }
     fn union(&mut self, o: &Bits) {
@@ -54,7 +56,10 @@ impl Bits {
 impl Module {
     /// Whether instruction `id` is cheap integer arithmetic that may be made
     /// again anywhere its operands are: no effect, no fault, one ALU op.
-    fn is_cheap_remat(&self, id: u32) -> bool {
+    fn is_cheap_remat(&self, id: u32, wide: bool) -> bool {
+        if wide && self.is_cheap_live_range(id) {
+            return true;
+        }
         let inst = &self.insts[id as usize];
         let int32 = matches!(
             self.types.get(inst.ty.0 as usize),
@@ -107,14 +112,16 @@ impl Module {
         }
     }
 
-    /// [`MS_PS_REMAT`](super::MS_PS_REMAT): see the module notes.
-    pub(super) fn remat_cheap_values(&mut self) -> bool {
+    /// [`MS_PS_REMAT`](super::MS_PS_REMAT): see the module notes; `wide`
+    /// ([`LIVE_RANGE`](super::LIVE_RANGE)) with the values of
+    /// [`Module::is_cheap_live_range`] too.
+    pub(super) fn remat_cheap_values(&mut self, wide: bool) -> bool {
         if self.blocks.len() <= 1 {
             return false;
         }
         let mut any = false;
         for _ in 0..ROUNDS {
-            if !self.remat_round() {
+            if !self.remat_round(wide) {
                 break;
             }
             any = true;
@@ -124,7 +131,7 @@ impl Module {
 
     /// SSA liveness: the values live into and out of each block of `order`
     /// (`placed`: each instruction's block).
-    fn liveness(&self, order: &[usize], placed: &[usize]) -> (Vec<Bits>, Vec<Bits>) {
+    pub(super) fn liveness(&self, order: &[usize], placed: &[usize]) -> (Vec<Bits>, Vec<Bits>) {
         let n = self.blocks.len();
         let n_insts = self.insts.len();
         // SSA liveness at block entries and exits.
@@ -186,7 +193,7 @@ impl Module {
         (live_in, live_out)
     }
 
-    fn remat_round(&mut self) -> bool {
+    fn remat_round(&mut self, wide: bool) -> bool {
         let n = self.blocks.len();
         let (_, _, hdr_loops, order, _) = self.natural_loops();
         let mut enclosing: Vec<Vec<usize>> = vec![Vec::new(); n];
@@ -250,7 +257,11 @@ impl Module {
         let mut plans: Vec<(u32, usize, Option<u32>, Vec<u32>)> = Vec::new();
         for &d in order.iter().rev() {
             for &v in self.blocks[d].body.iter().rev() {
-                if moved.get(v) || read.get(v) || !self.is_cheap_remat(v) {
+                if moved.get(v) || read.get(v) || !self.is_cheap_remat(v, wide) {
+                    continue;
+                }
+                // A predicate is no register of the values counted.
+                if wide && self.value_weight(v) == 0 {
                     continue;
                 }
                 let mut blocks: Vec<usize> = Vec::new();
@@ -272,7 +283,10 @@ impl Module {
                     }
                     blocks.push(ub);
                 }
-                if !ok || blocks.is_empty() || blocks.len() > MAX_BLOCKS {
+                if !ok
+                    || blocks.is_empty()
+                    || blocks.len() > if wide { MAX_BLOCKS_WIDE } else { MAX_BLOCKS }
+                {
                     continue;
                 }
                 // The chain made again: `v` and, at each link, one cheap
@@ -289,7 +303,7 @@ impl Module {
                             && !tree.contains(&u)
                             && !inner.contains(&u)
                             && placed[u as usize] == d
-                            && self.is_cheap_remat(u)
+                            && self.is_cheap_remat(u, wide)
                             && uses[u as usize]
                                 .iter()
                                 .all(|&(_, w)| w.is_some_and(|w| w == node))
@@ -324,10 +338,14 @@ impl Module {
                 let mut points: Vec<(usize, Option<u32>)> = Vec::with_capacity(blocks.len());
                 let mut extended: Option<u32> = None;
                 let mut fits = true;
+                let mut in_loop = false;
                 for &ub in &blocks {
                     if !sub_loops(ub, d) {
-                        fits = false;
-                        break;
+                        if !wide {
+                            fits = false;
+                            break;
+                        }
+                        in_loop = true;
                     }
                     let body = &self.blocks[ub].body;
                     let at = body
@@ -359,6 +377,17 @@ impl Module {
                 // two, one block's copy and the leaf the other needs later
                 // could be live at once where `v` alone was.
                 if !fits || (extended.is_some() && points.len() > 1) {
+                    continue;
+                }
+                // A leaf live longer in `v`'s place must take no more room
+                // than `v` did.
+                if wide && extended.is_some_and(|o| self.value_weight(o) > self.value_weight(v)) {
+                    continue;
+                }
+                // Made again in a loop `v` is not in, it runs each time
+                // round: only one operation that takes no register beyond
+                // what is live there anyway.
+                if in_loop && (extended.is_some() || tree.len() > 1) {
                     continue;
                 }
                 for &t in &tree {

@@ -81,6 +81,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
 mod guarded_facts;
+mod live_range;
 mod mesh_pso;
 mod msps;
 
@@ -194,6 +195,14 @@ pub const MS_PS_REMAT: u32 = 8_388_608;
 /// are that value ([`Module::eliminate_uniform_wave_reads`] in its graphics
 /// form).
 pub const MS_PS_UNIFORM: u32 = 16_777_216;
+/// Register pressure of every stage, after every other pass: the cheap
+/// values `MS_PS_REMAT` makes again, in compute and vertex programs too,
+/// and with halves widened to floats (`legacyF16ToF32`, so a packed dword
+/// stays live in place of its two floats), integer casts, integers
+/// converted to floats and selects; then, within a block, such values
+/// moved down to their first use where what they are made of is live
+/// there anyway (`live_range`). Values and effects are unchanged.
+pub const LIVE_RANGE: u32 = 1 << 30;
 /// The passes over the module.
 pub const MODULE: u32 = DEAD
     | FOLD
@@ -215,7 +224,8 @@ pub const MODULE: u32 = DEAD
     | CS_HOT
     | MESH_PSO_OPT
     | MS_PS_REMAT
-    | MS_PS_UNIFORM;
+    | MS_PS_UNIFORM
+    | LIVE_RANGE;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST | F16_HW_NEAREST | NATIVE_BFE | NATIVE_16BIT;
 
@@ -953,8 +963,14 @@ impl Module {
         } else if cs_hot {
             self.sink_single_branch();
         }
-        if self.is_mesh_or_pixel && passes & MS_PS_REMAT != 0 && self.remat_cheap_values() {
+        let live_range = passes & LIVE_RANGE != 0;
+        if ((self.is_mesh_or_pixel && passes & MS_PS_REMAT != 0) || live_range)
+            && self.remat_cheap_values(live_range)
+        {
             self.drop_dead_insts();
+        }
+        if live_range {
+            self.sink_within_blocks();
         }
     }
 

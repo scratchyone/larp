@@ -230,6 +230,10 @@ pub fn loop_report() -> bool {
 ///   non-speculative anticipable read-only SRV load hoisting, `select` branch
 ///   fact learning, `legacy_mul` constant-factor guard narrowing, and
 ///   dominator-tree late sinking).
+///   1073741824 register pressure of every stage: cheap values (halves
+///   widened to floats, integer arithmetic and casts, selects) made again at
+///   later uses and moved down to their first use within a block where what
+///   they are made of is live anyway.
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
