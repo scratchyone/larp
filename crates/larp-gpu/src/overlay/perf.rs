@@ -286,15 +286,41 @@ mod figures {
         }
     }
 
-    /// The card's busy share: a card that is not kept busy waits for the
-    /// CPU (the title's, or the layer's).
-    pub(super) fn gpu_busy(percent: f32) -> Health {
-        if percent >= 85.0 {
-            Health::Good
-        } else if percent >= 60.0 {
-            Health::Warn
-        } else {
-            Health::Bad
+    /// The least share of the target rate that counts as holding it.
+    pub(super) const HOLDING_TARGET: f32 = 0.95;
+
+    /// The card's busy share against the title's rate and the rate it is
+    /// paced to. Holding the target, an idle share is headroom, and only a
+    /// card near saturation is worth a look. Below it, a card that is not
+    /// kept busy waits for the CPU (the title's, or the layer's), and a
+    /// saturated one is why the target is missed. With no target known,
+    /// a busy card is the goal.
+    pub(super) fn gpu_busy(percent: f32, fps: Option<f32>, target_fps: Option<f32>) -> Health {
+        let target = target_fps.filter(|t| t.is_finite() && *t > 0.0);
+        match (fps, target) {
+            (Some(fps), Some(target)) if fps >= target * HOLDING_TARGET => {
+                if percent >= 95.0 {
+                    Health::Warn
+                } else {
+                    Health::Good
+                }
+            }
+            (_, Some(_)) => {
+                if percent >= 60.0 {
+                    Health::Warn
+                } else {
+                    Health::Bad
+                }
+            }
+            (_, None) => {
+                if percent >= 85.0 {
+                    Health::Good
+                } else if percent >= 60.0 {
+                    Health::Warn
+                } else {
+                    Health::Bad
+                }
+            }
         }
     }
 
@@ -532,6 +558,8 @@ mod sampler {
     pub(super) struct Figures {
         /// The title's rate over the last second and its mean frame time.
         rate: Option<(f32, f32)>,
+        /// The frame rate the title is paced to (`crate::frame::target_fps`).
+        target_fps: Option<f32>,
         /// Frame generation: off, paused, or what the swap chain is given
         /// while it runs.
         generated: Generation,
@@ -594,6 +622,7 @@ mod sampler {
             });
             Figures {
                 rate: figures::recent_rate(self.times.iter().copied(), RATE_OVER_MS),
+                target_fps: Some(crate::frame::target_fps()),
                 generated,
                 stats: figures::frame_stats(&mut self.scratch),
                 second: last_second(),
@@ -679,6 +708,12 @@ mod sampler {
         Some((busy, busy / 100.0 * s.frame_ms as f32))
     }
 
+    /// The colour of the card's busy share, against the title's rate and
+    /// its target.
+    fn gpu_tone(f: &Figures, busy: f32) -> Tone {
+        health(figures::gpu_busy(busy, f.rate.map(|(fps, _)| fps), f.target_fps))
+    }
+
     /// The two lines of the compact strip.
     pub(super) fn compact(f: &Figures) -> Panel {
         let p = pacing(f);
@@ -712,7 +747,7 @@ mod sampler {
         let mut second = vec![("GPU".to_owned(), Tone::Dim)];
         match gpu(f.second) {
             Some((busy, ms)) => {
-                second.push((format!(" {busy:>3.0}%"), health(figures::gpu_busy(busy))));
+                second.push((format!(" {busy:>3.0}%"), gpu_tone(f, busy)));
                 second.push((format!(" {:>4}ms", figures::ms(ms)), Tone::Value));
             }
             None => second.push(("    -".to_owned(), Tone::Dim)),
@@ -854,7 +889,7 @@ mod sampler {
         // The card.
         rows.push(rule());
         rows.push(match gpu(f.second) {
-            Some((busy, ms)) => section("GPU", format!("{busy:.0}%  {} ms", figures::ms(ms)), health(figures::gpu_busy(busy))),
+            Some((busy, ms)) => section("GPU", format!("{busy:.0}%  {} ms", figures::ms(ms)), gpu_tone(f, busy)),
             None => section("GPU", "-", Tone::Dim),
         });
         match &f.upscaler {
@@ -921,6 +956,7 @@ mod sampler {
             let mut minute: Vec<f32> = (0..600).map(|i| if i % 100 == 0 { 40.0 } else { 14.0 }).collect();
             Figures {
                 rate: Some((71.4, 14.0)),
+                target_fps: None,
                 generated: Generation::On("DLSS", 2, Some(142.6)),
                 stats: if stats { figures::frame_stats(&mut minute) } else { None },
                 second: Some(Second {
@@ -943,6 +979,14 @@ mod sampler {
                 pipelines: [1200, 30, 2, 5],
                 rolling: Some([812, 1034]),
             }
+        }
+
+        /// The figures of a card `busy` percent busy, the title at `fps`
+        /// against `target_fps`.
+        pub(in super::super) fn paced(busy: f64, fps: f32, target_fps: Option<f32>) -> Figures {
+            let f = figures(true);
+            let second = f.second.map(|s| Second { busy_percent: Some(busy), frame_ms: 1000.0 / f64::from(fps), ..s });
+            Figures { rate: Some((fps, 1000.0 / fps)), target_fps, second, ..f }
         }
 
         /// The same figures with frame generation `generated`.
@@ -1053,9 +1097,9 @@ mod tests {
         assert_eq!(figures::pacing(20.0, 14.0), Health::Good);
         assert_eq!(figures::pacing(30.0, 14.0), Health::Warn);
         assert_eq!(figures::pacing(40.0, 14.0), Health::Bad);
-        assert_eq!(figures::gpu_busy(97.0), Health::Good);
-        assert_eq!(figures::gpu_busy(70.0), Health::Warn);
-        assert_eq!(figures::gpu_busy(40.0), Health::Bad);
+        assert_eq!(figures::gpu_busy(97.0, Some(71.0), None), Health::Good);
+        assert_eq!(figures::gpu_busy(70.0, Some(71.0), None), Health::Warn);
+        assert_eq!(figures::gpu_busy(40.0, None, None), Health::Bad);
         assert_eq!(figures::vram(8 << 30, 12 << 30), Health::Good);
         assert_eq!(figures::vram(11 << 30, 12 << 30), Health::Warn);
         assert_eq!(figures::vram(12 << 30, 12 << 30), Health::Bad);
@@ -1073,6 +1117,44 @@ mod tests {
         assert_eq!(figures::upscaler("DLSS", Some(false), "D", size).0, "DLSS SR");
         assert_eq!(figures::upscaler("DLSS", None, "D", [0; 4]), ("DLSS SR".to_owned(), None));
         assert_eq!(figures::upscaler("FSR", None, "D", size).0, "FSR");
+    }
+
+    #[test]
+    fn an_idle_card_holding_the_target_is_headroom() {
+        let at = |busy, fps| figures::gpu_busy(busy, Some(fps), Some(30.0));
+        // Locked at 30 (or within 5% of it): idle or busy, the card has room.
+        assert_eq!(at(50.0, 30.0), Health::Good);
+        assert_eq!(at(20.0, 29.9), Health::Good);
+        assert_eq!(at(90.0, 28.5), Health::Good);
+        // Holding it with the card near saturation: little room left.
+        assert_eq!(at(96.0, 30.0), Health::Warn);
+    }
+
+    #[test]
+    fn below_the_target_an_idle_card_waits_for_the_cpu() {
+        let at = |busy, fps| figures::gpu_busy(busy, Some(fps), Some(30.0));
+        assert_eq!(at(50.0, 24.0), Health::Bad);
+        assert_eq!(at(50.0, 28.4), Health::Bad);
+        // A saturated card is why the target is missed.
+        assert_eq!(at(99.0, 24.0), Health::Warn);
+        assert_eq!(at(75.0, 24.0), Health::Warn);
+        // No rate yet: not holding the target.
+        assert_eq!(figures::gpu_busy(50.0, None, Some(30.0)), Health::Bad);
+        // A target of nothing is none.
+        assert_eq!(figures::gpu_busy(50.0, Some(30.0), Some(0.0)), Health::Bad);
+        assert_eq!(figures::gpu_busy(97.0, Some(30.0), Some(f32::INFINITY)), Health::Good);
+    }
+
+    #[test]
+    fn the_strip_colours_the_card_by_the_target() {
+        use crate::overlay::Tone;
+        let tone = |target, fps| {
+            let f = testing::paced(50.0, fps, target);
+            let panel = compact(&f);
+            panel.rows[1].spans.iter().find(|s| s.text.trim() == "50%").map(|s| s.tone)
+        };
+        assert_eq!(tone(Some(30.0), 30.0), Some(Tone::Rgb([112, 214, 142])));
+        assert_eq!(tone(Some(30.0), 22.0), Some(Tone::Rgb([255, 104, 104])));
     }
 
     #[test]
