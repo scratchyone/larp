@@ -556,8 +556,24 @@ impl<'b, 'm> Emitter<'b, 'm> {
         let to_env = goes_to_env(&i.op);
         let mut args = Vec::with_capacity(i.args.len());
         for &a in &i.args {
-            if !to_env && let Some(why) = self.poisoned.get(&a.0) {
-                return Err(why.clone());
+            if !to_env && let Some(why) = self.poisoned.get(&a.0).cloned() {
+                // A pure value of unresolved values is unresolved too; anything else that
+                // reads one falls back.
+                let pure = !i.op.has_effect() && !matches!(i.op, Op::VarSet(_));
+                return match i.dst {
+                    Some(d) if pure => {
+                        self.poisoned.insert(d.0, why);
+                        let t = self.scalar_ty(i.ty.scalar);
+                        let u = self.undef_of(t);
+                        let slot = d.0 as usize;
+                        if self.vals.len() <= slot {
+                            self.vals.resize(slot + 1, None);
+                        }
+                        self.vals[slot] = Some(vec![u; usize::from(i.ty.lanes.max(1))]);
+                        Ok(())
+                    }
+                    _ => Err(why),
+                };
             }
             args.push(self.val(a)?.clone());
         }
