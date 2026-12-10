@@ -12014,7 +12014,7 @@ mod command_bench {
             let vertices = 3 * (1 + rng.below(2000) as u32);
             with(&mut |s| s.draw(list, vertices, 1, 0, 0));
         }
-        with(&mut |s| s.flush_batch(list));
+        with(&mut |s| s.flush_batch(list, crate::draw::Why::Close));
         take_stream()
     }
 
