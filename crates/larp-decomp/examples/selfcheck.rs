@@ -50,7 +50,21 @@ fn main() {
         plan: larp_shader::emit::bitcode::check_bridge::Plan { seeds, ..Default::default() },
         ..Policy::default()
     };
-    let idx: Vec<usize> = (0..cs.len()).filter(|i| i % every == 0).collect();
+    // RESUME=1: skip the containers the `.part` file already has
+    let done: std::collections::HashSet<usize> = if std::env::var("RESUME").is_ok_and(|v| v == "1") {
+        std::fs::read_to_string(format!("{}.part", a[2]))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| l.split(',').next()?.parse().ok())
+            .collect()
+    } else {
+        Default::default()
+    };
+    // ONLY=i,j,..: just those containers
+    let only: Option<Vec<usize>> = std::env::var("ONLY").ok().map(|v| v.split(',').filter_map(|x| x.parse().ok()).collect());
+    let idx: Vec<usize> = (0..cs.len())
+        .filter(|i| i % every == 0 && !done.contains(i) && only.as_ref().is_none_or(|o| o.contains(i)))
+        .collect();
     let next = AtomicUsize::new(0);
     let rows = Mutex::new(Vec::new());
     let t0 = std::time::Instant::now();

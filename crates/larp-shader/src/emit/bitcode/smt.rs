@@ -55,7 +55,7 @@ use super::opt::{Effect, effect};
 use super::{Bin, Cast, Const, Module, Op, Term, TypeDef, V};
 
 /// Instructions of both modules together above which no query is built.
-pub const MAX_TERMS: usize = 60_000;
+pub const MAX_TERMS: usize = 400_000;
 
 /// How float arithmetic reads and writes f32 denormals.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -967,10 +967,10 @@ pub fn solve(q: &str, timeout_ms: u64) -> Smt {
     }
     let prog = std::env::var("LARP_SMT").unwrap_or_else(|_| "z3".into());
     let child = std::process::Command::new(&prog)
-        .args(["-in", "-smt2", &format!("-t:{timeout_ms}")])
+        .args(["-in", "-smt2", &format!("-t:{timeout_ms}"), "-memory:2048"])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
         .spawn();
     let mut child = match child {
         Ok(c) => c,
@@ -979,7 +979,31 @@ pub fn solve(q: &str, timeout_ms: u64) -> Smt {
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(q.as_bytes());
     }
-    let Ok(out) = child.wait_with_output() else { return Smt::Unknown("solver died".into()) };
+    // z3's own limit is soft: past it (and a grace second) the solver is
+    // killed, and a killed or crashed solver is no answer, never a proof
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms + 1000);
+    let mut stdout = child.stdout.take();
+    let reader = std::thread::spawn(move || {
+        let mut s = String::new();
+        if let Some(o) = stdout.as_mut() {
+            let _ = std::io::Read::read_to_string(o, &mut s);
+        }
+        s
+    });
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return Smt::Unknown("solver killed at the time limit".into());
+            }
+        }
+    }
+    let text = reader.join().unwrap_or_default();
+    let out = std::process::Output { status: child.wait().unwrap_or_else(|_| std::process::ExitStatus::default()), stdout: text.into_bytes(), stderr: Vec::new() };
     let text = String::from_utf8_lossy(&out.stdout);
     match text.lines().next().unwrap_or("").trim() {
         "unsat" => Smt::Equal,
