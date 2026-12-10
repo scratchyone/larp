@@ -1262,4 +1262,11 @@ mod tests {
             assert_eq!(mode(Some(bogus)), Mode::On, "{bogus:?}");
         }
     }
+
+    #[test]
+    fn manifest_affecting_names_affect_blobs() {
+        for name in MANIFEST_AFFECTING {
+            assert!(affects_blobs(OsStr::new(name)), "{name} is listed as manifest-affecting but affects_blobs skips it");
+        }
+    }
 }
