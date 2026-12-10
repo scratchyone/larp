@@ -15,7 +15,11 @@ use windows::Win32::Graphics::Direct3D12::{
     ID3D12QueryHeap, ID3D12Resource,
 };
 
-/// Which backend the host device was made on.
+/// Which backend the host device was made on. Only with the `vulkan`
+/// feature: in the shipping build there is one backend and nothing to ask
+/// (P5's pesec bisect: any of these items ungated moves larp_engine.dll's
+/// masked sections), so call sites of it sit under the feature too.
+#[cfg(feature = "vulkan")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backend {
     D3d12,
@@ -23,6 +27,7 @@ pub enum Backend {
     Vulkan,
 }
 
+#[cfg(feature = "vulkan")]
 impl Backend {
     /// `LARP_BACKEND=vulkan` in a build with the `vulkan` feature; D3D12 otherwise.
     pub fn from_env() -> Self {
@@ -42,15 +47,18 @@ pub trait AsD3d12 {
     fn d3d12(&self) -> &Self::Raw;
 }
 
+#[cfg(feature = "vulkan")]
 static BACKEND: std::sync::OnceLock<Backend> = std::sync::OnceLock::new();
 
 /// The backend the host device was made on; set once by whoever makes it
 /// ([`set_backend`]), D3D12 until then.
+#[cfg(feature = "vulkan")]
 pub fn backend() -> Backend {
     *BACKEND.get().unwrap_or(&Backend::D3d12)
 }
 
 /// Fixes the backend. Called once, where the host device is made.
+#[cfg(feature = "vulkan")]
 pub fn set_backend(b: Backend) {
     let _ = BACKEND.set(b);
 }
