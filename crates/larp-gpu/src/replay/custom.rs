@@ -324,9 +324,13 @@ pub(super) fn post_execute_x(_: &mut Rec, _: (), _: This, _: u32, _: *const u8, 
     super::gate::submission_ends();
 }
 
-pub(super) fn play_post_execute(_: &mut Rd<'_>, _: (), _: This, _: u32, _: *const u8) {}
+pub(super) fn play_post_execute(_: &mut Rd<'_>, _: (), _: This, _: u32, _: *const u8) {
+    super::probe::after_submission();
+}
 
-pub(super) fn play_post_execute_x(_: &mut Rd<'_>, _: (), _: This, _: u32, _: *const u8, _: u64, _: u32) {}
+pub(super) fn play_post_execute_x(_: &mut Rd<'_>, _: (), _: This, _: u32, _: *const u8, _: u64, _: u32) {
+    super::probe::after_submission();
+}
 
 /// Before the CPU signals a fence the card may wait on.
 pub(super) fn pre_fence_signal(_: This, _: u64) {
