@@ -15,6 +15,8 @@ pub(crate) mod interp;
 #[cfg(test)]
 pub(crate) mod ll;
 #[cfg(test)]
+pub(crate) mod pgo;
+#[cfg(test)]
 mod cfg_tests;
 #[cfg(test)]
 mod hoist_tests;
