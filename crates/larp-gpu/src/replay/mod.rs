@@ -174,6 +174,9 @@ struct Config {
     /// state and the fences' values are taken, so a player can start there
     /// (`play::Options::trim`).
     window: Option<u64>,
+    after: Option<u64>,
+    /// The frame the window opened at (0: not yet).
+    opened: std::sync::atomic::AtomicU64,
 }
 
 static FENCES: std::sync::Mutex<std::collections::BTreeSet<u64>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
@@ -190,7 +193,7 @@ pub(crate) fn fences_gone(fence: u64) {
 /// value, after a drain.
 fn open_window(config: &Config, frame: u64) {
     let started = std::time::Instant::now();
-    mem::before_submission(&[]);
+    mem::window_opens();
     let tally = card::Pack::create(&config.dir.join("card.pack")).and_then(|mut pack| card::snapshot_counted(&mut pack));
     for &f in FENCES.lock().unwrap_or_else(|e| e.into_inner()).iter() {
         let mut r = rec::Rec::event(rec::Ev::Fence);
@@ -245,8 +248,17 @@ pub(crate) fn init() {
             tracing::error!(%e, "replay capture: no golden oracle");
         }
         tracing::info!(dir = %dir.display(), last, methods = methods::METHODS.len(), "replay capture: recording from here");
-        let window = std::env::var("LARP_REPLAY_WINDOW").ok().and_then(|v| v.parse().ok());
-        Some(Config { dir, last, window })
+        // `LARP_REPLAY_WINDOW=<frame>`, or `arm`: the first present after a
+        // file `<dir>/arm` appears. `LARP_REPLAY_AFTER=<frames>`: the capture
+        // ends that many frames after the window (else at `last`).
+        let window = match std::env::var("LARP_REPLAY_WINDOW").ok().as_deref() {
+            Some("arm") => Some(u64::MAX),
+            Some(v) => v.parse().ok(),
+            None => None,
+        };
+        let after = std::env::var("LARP_REPLAY_AFTER").ok().and_then(|v| v.parse().ok());
+        mem::LEAN.store(std::env::var("LARP_REPLAY_LEAN").is_ok_and(|v| v == "1"), Ordering::Relaxed);
+        Some(Config { dir, last, window, after, opened: std::sync::atomic::AtomicU64::new(0) })
     });
 }
 
@@ -292,10 +304,20 @@ pub(crate) fn frame_presented() {
     r.v(frame);
     r.finish();
     let Some(Some(config)) = CONFIG.get() else { return };
-    if config.window == Some(frame) {
+    let opened = config.opened.load(Ordering::Relaxed);
+    if opened == 0
+        && (config.window == Some(frame) || (config.window == Some(u64::MAX) && config.dir.join("arm").exists()))
+    {
+        config.opened.store(frame, Ordering::Relaxed);
         open_window(config, frame);
     }
-    if frame >= config.last {
+    let opened = config.opened.load(Ordering::Relaxed);
+    let ends = match config.after {
+        Some(after) if opened != 0 => frame >= opened + after,
+        Some(_) => false,
+        None => frame >= config.last,
+    };
+    if ends {
         finish(config);
     }
 }

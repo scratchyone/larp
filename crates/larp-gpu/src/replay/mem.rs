@@ -124,7 +124,7 @@ fn send(at: usize, bytes: &[u8]) {
 /// Before a submission of `lists` (8-byte object pointers): every page the
 /// title wrote since the last, then the lists' upload blocks.
 pub(crate) fn before_submission(lists: &[u8]) {
-    if !super::capturing() {
+    if !super::capturing() || (LEAN.load(std::sync::atomic::Ordering::Relaxed) && !OPEN.load(std::sync::atomic::Ordering::Relaxed)) {
         return;
     }
     let mut guard = state();
@@ -257,4 +257,45 @@ pub(crate) fn ranges_tsv() -> String {
 /// Written pages found unchanged and not sent: (pages, bytes).
 pub(crate) fn unchanged() -> (u64, u64) {
     state().as_ref().map_or((0, 0), |s| s.unchanged)
+}
+
+/// `LARP_REPLAY_LEAN=1`: before the window, no title memory is recorded;
+/// at the window every tracked range is sent whole ([`window_opens`]). A
+/// trimmed play needs nothing before it (the card's state is seeded), so
+/// the capture's prefix is the calls alone.
+pub(crate) static LEAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The window opens: in a lean capture every committed page of every
+/// tracked range is sent now (and the watch asked, so later sends are what
+/// was written after); else what was written since the last submission.
+pub(crate) fn window_opens() {
+    let lean = LEAN.load(std::sync::atomic::Ordering::Relaxed);
+    OPEN.store(true, std::sync::atomic::Ordering::Relaxed);
+    if !lean {
+        before_submission(&[]);
+        return;
+    }
+    let mut guard = state();
+    let s = guard.get_or_insert_default();
+    for (&at, r) in s.ranges.iter_mut() {
+        if r.watched != Some(false) {
+            match crate::watch::writes(at, at + r.len) {
+                Some((asking, _)) => {
+                    r.watched = Some(true);
+                    r.asked = asking;
+                }
+                None => r.watched = Some(false),
+            }
+        }
+        for (from, to) in committed(at, r.len) {
+            // SAFETY: committed, readable memory of a tracked range.
+            let now = unsafe { std::slice::from_raw_parts(from as *const u8, to - from) };
+            if r.watched == Some(false) {
+                let shadow = r.shadow.get_or_insert_with(|| vec![0; r.len]);
+                shadow[from - at..to - at].copy_from_slice(now);
+            }
+            send(from, now);
+        }
+    }
 }
