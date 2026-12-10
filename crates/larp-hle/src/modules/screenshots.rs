@@ -1,0 +1,544 @@
+//! Screenshots a title takes through the capture area (`XAppCapture*`, the
+//! object `display` hands out): `XAppCaptureTakeScreenshot` saves the next
+//! frame presented (`larp_gpu::screenshot`, full size, an sRGB PNG; HDR
+//! frames tone-mapped) to the screenshots folder, as the system's capture
+//! does on the console and on Windows, and gives its file name as the local
+//! id. `XAppCaptureOpenScreenshotStream`, `...ReadScreenshotStream` and
+//! `...CloseScreenshotStream` give the file's bytes back to the title (the
+//! title keeps a copy in its own gallery that way).
+//!
+//! The folder is `LARP_SCREENSHOT_DIR`, else `Larp\<title>` in the user's
+//! Pictures folder.
+#![allow(clippy::not_unsafe_ptr_arg_deref)]
+
+use std::collections::HashSet;
+use std::ffi::{CStr, c_char, c_void};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use super::xasync::E_INVALIDARG;
+use super::xgameruntime::{HRESULT, Methods, Object, S_OK, add_ref, missing};
+
+/// `APPCAPTURE_MAX_LOCALID_LENGTH` (`XAppCapture.h`).
+pub const MAX_LOCAL_ID: usize = 250;
+/// `XAppCaptureScreenshotFormatFlag::SDR`.
+pub const FORMAT_SDR: u16 = 1;
+/// `XAppCaptureScreenshotFormatFlag::HDR`.
+pub const FORMAT_HDR: u16 = 2;
+/// `E_FAIL`: the screenshot was not taken.
+pub const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;
+/// `HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)`: no screenshot of that id.
+pub const NOT_FOUND: HRESULT = 0x8007_0002_u32 as i32;
+/// How long a shot may take: the next present, its read-back and its PNG.
+const TAKING: Duration = Duration::from_secs(10);
+
+/// `XAppCaptureTakeScreenshotResult`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct TakeScreenshotResult {
+    pub local_id: [u8; MAX_LOCAL_ID],
+    pub available_formats: u16,
+}
+
+/// Where screenshots go: `LARP_SCREENSHOT_DIR`, else `Larp\<title>` in the
+/// user's Pictures folder (the profile's `Pictures` if Windows does not
+/// say).
+pub fn folder() -> PathBuf {
+    if let Some(dir) = std::env::var_os("LARP_SCREENSHOT_DIR").filter(|d| !d.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    let pictures = known_pictures()
+        .or_else(|| std::env::var_os("USERPROFILE").map(|home| PathBuf::from(home).join("Pictures")))
+        .unwrap_or_else(|| PathBuf::from("screenshots"));
+    let title = crate::runtime::title();
+    pictures.join("Larp").join(folder_name(&title.name, title.id))
+}
+
+fn known_pictures() -> Option<PathBuf> {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{FOLDERID_Pictures, KNOWN_FOLDER_FLAG, SHGetKnownFolderPath};
+    // SAFETY: a known folder id; the returned string is freed below.
+    unsafe {
+        let path = SHGetKnownFolderPath(&FOLDERID_Pictures, KNOWN_FOLDER_FLAG(0), None).ok()?;
+        let text = path.to_string().ok();
+        CoTaskMemFree(Some(path.0 as *const c_void));
+        text.map(PathBuf::from)
+    }
+}
+
+/// The title's folder: its display name with what Windows forbids in a
+/// file name left out, else its title id, else `Title`.
+pub fn folder_name(name: &str, id: u32) -> String {
+    let clean: String = name
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'))
+        .collect();
+    let clean = clean.trim().trim_end_matches('.').trim();
+    if !clean.is_empty() {
+        clean.to_owned()
+    } else if id != 0 {
+        format!("{id:08X}")
+    } else {
+        "Title".to_owned()
+    }
+}
+
+/// A local id is a file name of ours in the folder: `<stem>.png`, no path.
+pub fn valid_local_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() < MAX_LOCAL_ID
+        && id.ends_with(".png")
+        && !id.starts_with('.')
+        && !id.contains(['/', '\\', ':'])
+        && !id.contains("..")
+}
+
+/// `Screenshot <date> <time>.png` in local time, `(2)`, `(3)`... after it
+/// if the folder has the name already.
+fn new_local_id(folder: &Path) -> String {
+    // SAFETY: plain query into a local.
+    let t = unsafe {
+        let mut t = std::mem::zeroed();
+        windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut t);
+        t
+    };
+    let stem = format!(
+        "Screenshot {:04}-{:02}-{:02} {:02}-{:02}-{:02}",
+        t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
+    );
+    unique_local_id(folder, &stem)
+}
+
+fn unique_local_id(folder: &Path, stem: &str) -> String {
+    let mut id = format!("{stem}.png");
+    let mut n = 2;
+    while folder.join(&id).exists() {
+        id = format!("{stem} ({n}).png");
+        n += 1;
+    }
+    id
+}
+
+/// Writes `png` as `id` in `folder` (whole or not at all: a partial file
+/// is renamed into place once written).
+pub fn save(folder: &Path, id: &str, png: &[u8]) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(folder)?;
+    let path = folder.join(id);
+    let part = folder.join(format!("{id}.part"));
+    std::fs::write(&part, png)?;
+    std::fs::rename(&part, &path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&part);
+    })?;
+    Ok(path)
+}
+
+/// Takes a shot with `take` (blocking), saves it in `folder` and fills
+/// `result`: the success the title expects, or the error it shows.
+pub fn take_into(
+    take: impl FnOnce() -> Result<Arc<larp_gpu::screenshot::Shot>, String>,
+    folder: &Path,
+    result: &mut TakeScreenshotResult,
+) -> HRESULT {
+    let shot = match take() {
+        Ok(shot) => shot,
+        Err(error) => {
+            tracing::warn!(%error, "screenshot: not taken");
+            return E_FAIL;
+        }
+    };
+    if let Err(error) = std::fs::create_dir_all(folder) {
+        tracing::warn!(%error, folder = %folder.display(), "screenshot: no folder for it");
+        return E_FAIL;
+    }
+    let id = new_local_id(folder);
+    match save(folder, &id, &shot.png) {
+        Ok(path) => {
+            tracing::info!(
+                path = %path.display(),
+                width = shot.width,
+                height = shot.height,
+                hdr = shot.hdr,
+                bytes = shot.png.len(),
+                "screenshot: saved"
+            );
+            write_result(result, &id);
+            S_OK
+        }
+        Err(error) => {
+            tracing::warn!(%error, path = %folder.join(&id).display(), "screenshot: not saved");
+            E_FAIL
+        }
+    }
+}
+
+fn write_result(result: &mut TakeScreenshotResult, id: &str) {
+    result.local_id = [0; MAX_LOCAL_ID];
+    result.local_id[..id.len()].copy_from_slice(id.as_bytes());
+    // One file, SDR (HDR frames are tone-mapped into it).
+    result.available_formats = FORMAT_SDR;
+}
+
+/// `XAppCaptureTakeScreenshot(user, result)`. Blocks until the next frame
+/// is presented and saved. Called on the thread that presents (where that
+/// present cannot come while it waits), the shot is taken and saved after
+/// the call returns, under the id it gives.
+extern "system" fn take_screenshot(_: *const Object, _user: *const c_void, result: *mut TakeScreenshotResult) -> HRESULT {
+    // SAFETY: the title passes room for the result, or null.
+    let Some(result) = (unsafe { result.as_mut() }) else {
+        return E_INVALIDARG;
+    };
+    let folder = folder();
+    let ticket = larp_gpu::screenshot::request();
+    if !larp_gpu::screenshot::on_presenting_thread() {
+        let hr = take_into(|| larp_gpu::screenshot::wait(ticket, TAKING), &folder, result);
+        if hr != S_OK {
+            larp_gpu::screenshot::cancel(ticket);
+        }
+        return hr;
+    }
+    if let Err(error) = std::fs::create_dir_all(&folder) {
+        tracing::warn!(%error, folder = %folder.display(), "screenshot: no folder for it");
+        larp_gpu::screenshot::cancel(ticket);
+        return E_FAIL;
+    }
+    let id = new_local_id(&folder);
+    write_result(result, &id);
+    saving().push(id.clone());
+    let later = {
+        let id = id.clone();
+        move || {
+            let shot = larp_gpu::screenshot::wait(ticket, TAKING);
+            if shot.is_err() {
+                larp_gpu::screenshot::cancel(ticket);
+            }
+            let saved = shot.and_then(|shot| {
+                save(&folder, &id, &shot.png).map_err(|e| e.to_string())?;
+                Ok(shot)
+            });
+            match saved {
+                Ok(_) => tracing::info!(path = %folder.join(&id).display(), "screenshot: saved (after the call)"),
+                Err(error) => tracing::warn!(%error, "screenshot: not taken (after the call)"),
+            }
+            saving().retain(|saving| *saving != id);
+        }
+    };
+    tracing::debug!(%id, "screenshot: asked on the presenting thread; saved at its next present");
+    match std::thread::Builder::new().name("screenshot save".into()).spawn(later) {
+        Ok(_) => S_OK,
+        Err(error) => {
+            tracing::warn!(%error, "screenshot: no thread to save it");
+            saving().retain(|saving| *saving != id);
+            larp_gpu::screenshot::cancel(ticket);
+            E_FAIL
+        }
+    }
+}
+
+/// The bytes of screenshot `id` in `folder`, waiting up to `timeout` for
+/// one still being saved.
+pub fn read_shot(folder: &Path, id: &str, timeout: Duration) -> Result<Vec<u8>, HRESULT> {
+    if !valid_local_id(id) {
+        return Err(E_INVALIDARG);
+    }
+    let path = folder.join(id);
+    let until = Instant::now() + timeout;
+    loop {
+        match std::fs::read(&path) {
+            Ok(bytes) => return Ok(bytes),
+            Err(_) if Instant::now() < until && (saving().iter().any(|s| s == id) || folder.join(format!("{id}.part")).exists()) => {}
+            Err(error) => {
+                tracing::warn!(%error, path = %path.display(), "screenshot: stream not opened");
+                return Err(NOT_FOUND);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Ids of shots asked for on the presenting thread, not yet saved.
+static SAVING: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn saving() -> std::sync::MutexGuard<'static, Vec<String>> {
+    SAVING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Open streams: the boxed bytes each handle points at.
+static STREAMS: Mutex<Option<HashSet<usize>>> = Mutex::new(None);
+
+fn streams() -> std::sync::MutexGuard<'static, Option<HashSet<usize>>> {
+    STREAMS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A stream over `bytes`; its handle.
+pub fn open_bytes(bytes: Vec<u8>) -> *mut c_void {
+    let handle = Box::into_raw(Box::new(bytes)) as *mut c_void;
+    streams().get_or_insert_with(HashSet::new).insert(handle as usize);
+    handle
+}
+
+fn with_stream<R>(handle: *mut c_void, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
+    let open = streams();
+    if !open.as_ref().is_some_and(|s| s.contains(&(handle as usize))) {
+        return None;
+    }
+    // SAFETY: a handle of ours still open (checked under the lock, which
+    // a close takes too).
+    Some(f(unsafe { &*(handle as *const Vec<u8>) }))
+}
+
+/// `XAppCaptureOpenScreenshotStream(localId, format, handle, totalBytes)`.
+extern "system" fn open_stream(
+    _: *const Object,
+    local_id: *const c_char,
+    format: u32,
+    handle: *mut *mut c_void,
+    total: *mut u64,
+) -> HRESULT {
+    if local_id.is_null() || handle.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: the title passes the NUL-terminated id it was given.
+    let id = unsafe { CStr::from_ptr(local_id) }.to_string_lossy().into_owned();
+    open_stream_in(&folder(), &id, format as u16, handle, total, TAKING)
+}
+
+/// [`open_stream`] in `folder`.
+pub fn open_stream_in(
+    folder: &Path,
+    id: &str,
+    format: u16,
+    handle: *mut *mut c_void,
+    total: *mut u64,
+    timeout: Duration,
+) -> HRESULT {
+    if handle.is_null() {
+        return E_INVALIDARG;
+    }
+    if format != FORMAT_SDR {
+        // Only the SDR file is made (`availableScreenshotFormats`).
+        tracing::warn!(format, %id, "screenshot: a stream of a format not taken");
+        return if format & FORMAT_HDR != 0 { NOT_FOUND } else { E_INVALIDARG };
+    }
+    let bytes = match read_shot(folder, id, timeout) {
+        Ok(bytes) => bytes,
+        Err(hr) => return hr,
+    };
+    let len = bytes.len() as u64;
+    // SAFETY: checked non-null; the title passes room for a handle and,
+    // optionally, a count.
+    unsafe {
+        handle.write(open_bytes(bytes));
+        if !total.is_null() {
+            total.write(len);
+        }
+    }
+    tracing::debug!(%id, bytes = len, "screenshot: stream opened");
+    S_OK
+}
+
+/// `XAppCaptureReadScreenshotStream(handle, start, bytesToRead, buffer,
+/// bytesWritten)`.
+pub extern "system" fn read_stream(
+    _: *const Object,
+    handle: *mut c_void,
+    start: u64,
+    count: u32,
+    buffer: *mut u8,
+    written: *mut u32,
+) -> HRESULT {
+    if written.is_null() || (buffer.is_null() && count != 0) {
+        return E_INVALIDARG;
+    }
+    let done = with_stream(handle, |bytes| {
+        let Ok(start) = usize::try_from(start) else { return Err(E_INVALIDARG) };
+        if start > bytes.len() {
+            return Err(E_INVALIDARG);
+        }
+        let n = (bytes.len() - start).min(count as usize);
+        // SAFETY: the title's buffer holds `count` bytes; `n` is no more.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes[start..].as_ptr(), buffer, n);
+            written.write(n as u32);
+        }
+        Ok(())
+    });
+    match done {
+        Some(Ok(())) => S_OK,
+        Some(Err(hr)) => hr,
+        None => E_INVALIDARG,
+    }
+}
+
+/// `XAppCaptureCloseScreenshotStream(handle)`.
+pub extern "system" fn close_stream(_: *const Object, handle: *mut c_void) -> HRESULT {
+    let mut open = streams();
+    if !open.as_mut().is_some_and(|s| s.remove(&(handle as usize))) {
+        return E_INVALIDARG;
+    }
+    // SAFETY: a handle of ours, now forgotten by the set.
+    drop(unsafe { Box::from_raw(handle as *mut Vec<u8>) });
+    S_OK
+}
+
+/// `IXAppCaptureImpl4` (`22e672d7-...`): `IXAppCaptureImpl`'s eight methods,
+/// `...Impl2`'s four, `...Impl3`'s two and `...Impl4`'s one, by slot.
+pub static CAPTURE_VTABLE: Methods<18> = Methods([
+    missing::<0> as *const (),
+    add_ref as *const (),
+    add_ref as *const (),
+    missing::<3> as *const (),    // 0x18 XAppCaptureTakeDiagnosticScreenshot
+    missing::<4> as *const (),    // 0x20 XAppCaptureRecordDiagnosticClip
+    take_screenshot as *const (), // 0x28 XAppCaptureTakeScreenshot
+    open_stream as *const (),     // 0x30 XAppCaptureOpenScreenshotStream
+    read_stream as *const (),     // 0x38 XAppCaptureReadScreenshotStream
+    close_stream as *const (),    // 0x40 XAppCaptureCloseScreenshotStream
+    missing::<9> as *const (),    // 0x48 XAppCaptureEnableRecord
+    missing::<10> as *const (),   // 0x50 XAppCaptureDisableRecord
+    missing::<11> as *const (),   // 0x58 XAppCaptureGetVideoCaptureSettings
+    missing::<12> as *const (),   // 0x60 XAppCaptureRecordTimespan
+    missing::<13> as *const (),   // 0x68 XAppCaptureReadLocalStream
+    missing::<14> as *const (),   // 0x70 XAppCaptureCloseLocalStream
+    missing::<15> as *const (),   // 0x78 XAppCaptureStartUserRecord
+    missing::<16> as *const (),   // 0x80 XAppCaptureStopUserRecord
+    missing::<17> as *const (),   // 0x88 XAppCaptureCancelUserRecord
+]);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use larp_gpu::screenshot::{Shot, encode_png};
+
+    fn temp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("larp-screenshots-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn shot() -> Arc<Shot> {
+        let rgb: Vec<u8> = (0..4 * 3 * 3).map(|i| i as u8 * 7).collect();
+        Arc::new(Shot { width: 4, height: 3, hdr: false, png: encode_png(4, 3, &rgb) })
+    }
+
+    fn empty() -> TakeScreenshotResult {
+        TakeScreenshotResult { local_id: [0xcc; MAX_LOCAL_ID], available_formats: 0xcccc }
+    }
+
+    fn id_of(result: &TakeScreenshotResult) -> String {
+        let end = result.local_id.iter().position(|&b| b == 0).expect("NUL-terminated");
+        String::from_utf8(result.local_id[..end].to_vec()).unwrap()
+    }
+
+    #[test]
+    fn result_layout_matches_the_gdk_header() {
+        // char localId[250]; XAppCaptureScreenshotFormatFlag (uint16_t).
+        assert_eq!(size_of::<TakeScreenshotResult>(), 252);
+        assert_eq!(std::mem::offset_of!(TakeScreenshotResult, available_formats), 250);
+        assert_eq!(align_of::<TakeScreenshotResult>(), 2);
+    }
+
+    #[test]
+    fn take_saves_the_png_and_succeeds_with_its_id() {
+        let folder = temp("take");
+        let mut result = empty();
+        let taken = shot();
+        assert_eq!(take_into(|| Ok(taken.clone()), &folder, &mut result), S_OK);
+        assert_eq!(result.available_formats, FORMAT_SDR);
+        let id = id_of(&result);
+        assert!(valid_local_id(&id), "{id}");
+        assert!(id.starts_with("Screenshot ") && id.ends_with(".png"), "{id}");
+        assert_eq!(std::fs::read(folder.join(&id)).unwrap(), taken.png);
+        assert!(!folder.join(format!("{id}.part")).exists());
+        // A second shot in the same second gets a name of its own.
+        let mut again = empty();
+        assert_eq!(take_into(|| Ok(taken.clone()), &folder, &mut again), S_OK);
+        assert_ne!(id_of(&again), id);
+        assert!(folder.join(id_of(&again)).exists());
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn a_shot_not_taken_fails_and_saves_nothing() {
+        let folder = temp("fail");
+        let mut result = empty();
+        assert_eq!(take_into(|| Err("no present".into()), &folder, &mut result), E_FAIL);
+        assert_eq!(result.available_formats, 0xcccc, "result untouched");
+        assert!(!folder.exists() || std::fs::read_dir(&folder).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn the_title_reads_its_shot_back_through_a_stream() {
+        let folder = temp("stream");
+        let mut result = empty();
+        let taken = shot();
+        assert_eq!(take_into(|| Ok(taken.clone()), &folder, &mut result), S_OK);
+        let id = id_of(&result);
+        let mut handle = std::ptr::null_mut();
+        let mut total = 0u64;
+        assert_eq!(open_stream_in(&folder, &id, FORMAT_SDR, &mut handle, &mut total, Duration::ZERO), S_OK);
+        assert_eq!(total, taken.png.len() as u64);
+        // Read in small pieces, as the GDK sample does.
+        let mut read = Vec::new();
+        let mut buffer = [0u8; 7];
+        while (read.len() as u64) < total {
+            let mut n = 0u32;
+            let hr = read_stream(std::ptr::null(), handle, read.len() as u64, buffer.len() as u32, buffer.as_mut_ptr(), &mut n);
+            assert_eq!(hr, S_OK);
+            assert!(n > 0);
+            read.extend_from_slice(&buffer[..n as usize]);
+        }
+        assert_eq!(read, taken.png);
+        // At the end: nothing more; past it: an error.
+        let mut n = 99u32;
+        assert_eq!(read_stream(std::ptr::null(), handle, total, 7, buffer.as_mut_ptr(), &mut n), S_OK);
+        assert_eq!(n, 0);
+        assert_eq!(read_stream(std::ptr::null(), handle, total + 1, 7, buffer.as_mut_ptr(), &mut n), E_INVALIDARG);
+        assert_eq!(close_stream(std::ptr::null(), handle), S_OK);
+        // Closed: neither read nor closed again.
+        assert_eq!(read_stream(std::ptr::null(), handle, 0, 7, buffer.as_mut_ptr(), &mut n), E_INVALIDARG);
+        assert_eq!(close_stream(std::ptr::null(), handle), E_INVALIDARG);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn streams_refuse_bad_ids_hdr_and_missing_files() {
+        let folder = temp("refuse");
+        let mut handle = std::ptr::null_mut();
+        let mut total = 0;
+        for id in ["", "../secret.png", "a\\b.png", "C:x.png", "shot.jpg", ".png"] {
+            assert_eq!(open_stream_in(&folder, id, FORMAT_SDR, &mut handle, &mut total, Duration::ZERO), E_INVALIDARG, "{id}");
+        }
+        assert_eq!(open_stream_in(&folder, "none.png", FORMAT_SDR, &mut handle, &mut total, Duration::ZERO), NOT_FOUND);
+        assert_eq!(open_stream_in(&folder, "none.png", FORMAT_HDR, &mut handle, &mut total, Duration::ZERO), NOT_FOUND);
+        assert!(handle.is_null());
+    }
+
+    #[test]
+    fn folder_names_are_clean() {
+        assert_eq!(folder_name("Grand Theft Auto VI", 1), "Grand Theft Auto VI");
+        assert_eq!(folder_name("A: B/C?*.", 1), "A BC");
+        assert_eq!(folder_name("", 0x1234), "00001234");
+        assert_eq!(folder_name("  ", 0), "Title");
+    }
+
+    #[test]
+    fn unique_ids_count_up() {
+        let folder = temp("unique");
+        std::fs::create_dir_all(&folder).unwrap();
+        assert_eq!(unique_local_id(&folder, "S"), "S.png");
+        std::fs::write(folder.join("S.png"), b"x").unwrap();
+        std::fs::write(folder.join("S (2).png"), b"x").unwrap();
+        assert_eq!(unique_local_id(&folder, "S"), "S (3).png");
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn the_vtable_reaches_every_capture_method() {
+        // Slot 0x88 (XAppCaptureCancelUserRecord) is the last of Impl4.
+        assert_eq!(CAPTURE_VTABLE.0.len() * 8, 0x90);
+        assert_eq!(CAPTURE_VTABLE.0[5], take_screenshot as *const ());
+        assert_eq!(CAPTURE_VTABLE.0[6], open_stream as *const ());
+        assert_eq!(CAPTURE_VTABLE.0[7], read_stream as *const ());
+        assert_eq!(CAPTURE_VTABLE.0[8], close_stream as *const ());
+    }
+}
