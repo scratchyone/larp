@@ -613,7 +613,7 @@ impl Raster {
     /// Made once per pipeline for the capture's marks.
     fn cached(p: &crate::pipeline::host::HostPipeline) -> std::sync::Arc<Raster> {
         static MADE: Mutex<Option<std::collections::HashMap<usize, std::sync::Arc<Raster>>>> = Mutex::new(None);
-        let key = p.pso.as_raw() as usize;
+        let key = windows::core::Interface::as_raw(&p.pso) as usize;
         let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
         made.get_or_insert_with(Default::default)
             .entry(key)

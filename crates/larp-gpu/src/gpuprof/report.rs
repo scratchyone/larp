@@ -143,9 +143,7 @@ impl Stretch {
 
     fn category(&self) -> Category {
         Category::of(self.kind, &self.name)
-    },
-    stats: None,
-    raster: None,
+    }
 }
 
 /// One host list as the card ran it, or a bracket of the layer's own
