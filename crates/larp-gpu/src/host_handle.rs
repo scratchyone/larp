@@ -24,12 +24,19 @@ pub enum Backend {
 }
 
 impl Backend {
-    /// `LARP_BACKEND=vulkan` in a build with the `vulkan` feature; D3D12 otherwise.
+    /// `LARP_BACKEND=vulkan`; D3D12 otherwise.
+    #[cfg(feature = "vulkan")]
     pub fn from_env() -> Self {
-        #[cfg(feature = "vulkan")]
         if matches!(larp_core::switch::word("LARP_BACKEND", &["vulkan", "vk"]), Some(_)) {
             return Backend::Vulkan;
         }
+        Backend::D3d12
+    }
+
+    /// Without the `vulkan` feature: D3D12, a constant.
+    #[cfg(not(feature = "vulkan"))]
+    #[inline(always)]
+    pub const fn from_env() -> Self {
         Backend::D3d12
     }
 }
@@ -42,18 +49,33 @@ pub trait AsD3d12 {
     fn d3d12(&self) -> &Self::Raw;
 }
 
+#[cfg(feature = "vulkan")]
 static BACKEND: std::sync::OnceLock<Backend> = std::sync::OnceLock::new();
 
 /// The backend the host device was made on; set once by whoever makes it
 /// ([`set_backend`]), D3D12 until then.
+#[cfg(feature = "vulkan")]
 pub fn backend() -> Backend {
     *BACKEND.get().unwrap_or(&Backend::D3d12)
 }
 
+/// Without the `vulkan` feature: always D3D12, a constant (no code, no
+/// static in the shipping build).
+#[cfg(not(feature = "vulkan"))]
+#[inline(always)]
+pub const fn backend() -> Backend {
+    Backend::D3d12
+}
+
 /// Fixes the backend. Called once, where the host device is made.
+#[cfg(feature = "vulkan")]
 pub fn set_backend(b: Backend) {
     let _ = BACKEND.set(b);
 }
+
+#[cfg(not(feature = "vulkan"))]
+#[inline(always)]
+pub const fn set_backend(_: Backend) {}
 
 #[cfg(feature = "vulkan")]
 static VK_DEVICE: std::sync::OnceLock<std::sync::Arc<larp_rhi::vk::VkDevice>> = std::sync::OnceLock::new();
