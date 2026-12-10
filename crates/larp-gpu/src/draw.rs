@@ -7030,6 +7030,8 @@ impl State {
             return;
         }
         if segment.list_id != list.id() {
+            // Never: a segment is recorded before its list is cut or closed.
+            debug_assert!(false, "a segment of split mesh dispatches outlived its host list");
             once!("mesh as vs: split dispatches of another host list dropped");
             return;
         }

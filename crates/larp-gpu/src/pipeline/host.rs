@@ -1143,6 +1143,16 @@ enum OldGenFastResult {
 ///   exact old-gen `Translated`, deferring BOTH new-gen CPU translation and new-gen PSO
 ///   compilation to the post-load `THREAD_PRIORITY_LOWEST` background lane.
 #[allow(clippy::too_many_arguments)]
+/// Whether a mesh pipeline may be served from the old-gen caches (the
+/// zero-translation fast path, the rolling fallback): not under
+/// `LARP_MESH_AS_VS`, where every mesh pipeline is made new-gen so its
+/// program's split, refusal and invariance class are decided
+/// (`crate::meshsplit::mesh_only`), nor under `LARP_MESH_NULL_PS`, whose
+/// pipelines are made without their pixel stage.
+fn mesh_old_gen_allowed(as_vs: bool, null_ps: bool) -> bool {
+    !as_vs && !null_ps
+}
+
 fn try_serve_old_gen_without_new_translation(
     host: &crate::host::Host,
     shaders: &[Arc<Shader>],
@@ -1159,6 +1169,9 @@ fn try_serve_old_gen_without_new_translation(
     let Some(pending_key) = pending_key_str.and_then(super::blobs::parse_hex_key_16) else {
         return OldGenFastResult::Miss;
     };
+    if is_mesh && !mesh_old_gen_allowed(crate::perf_flags::mesh_as_vs(), crate::perf_flags::mesh_null_ps()) {
+        return OldGenFastResult::Miss;
+    }
     let domain_kind = if is_compute {
         "compute"
     } else if is_mesh {
@@ -1847,7 +1860,7 @@ impl HostPipeline {
             && super::rolling::enabled()
             && pending_key.is_some()
             && quad_stage.is_none()
-            && !(mesh.is_some() && (crate::perf_flags::mesh_null_ps() || crate::perf_flags::mesh_as_vs()))
+            && (mesh.is_none() || mesh_old_gen_allowed(crate::perf_flags::mesh_as_vs(), crate::perf_flags::mesh_null_ps()))
             && !stages.iter().all(|&(s, _, sq)| s.is_new_gen_cached(sq))
         {
             match try_serve_old_gen_without_new_translation(
@@ -2364,8 +2377,7 @@ impl HostPipeline {
                     .content_hits
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             } else if rolling_allowed
-                && !null_ps
-                && !crate::perf_flags::mesh_as_vs()
+                && mesh_old_gen_allowed(crate::perf_flags::mesh_as_vs(), null_ps)
                 && let Some(cand) = resolve_old_gen_fallback(
                     pending_key,
                     "mesh triangles",
@@ -4844,6 +4856,14 @@ mod fork_tests {
 #[cfg(test)]
 mod mesh_split_tests {
     use super::*;
+
+    #[test]
+    fn mesh_split_no_mesh_pipeline_comes_from_old_gen_under_as_vs_or_null_ps() {
+        assert!(mesh_old_gen_allowed(false, false));
+        assert!(!mesh_old_gen_allowed(true, false));
+        assert!(!mesh_old_gen_allowed(false, true));
+        assert!(!mesh_old_gen_allowed(true, true));
+    }
 
     const MESH: i32 = D3D12_SHADER_VISIBILITY_MESH.0;
     const PIXEL: i32 = D3D12_SHADER_VISIBILITY_PIXEL.0;
