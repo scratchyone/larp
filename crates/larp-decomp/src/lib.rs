@@ -11,6 +11,7 @@ pub mod dump;
 pub mod eval;
 pub mod emit_dxil;
 pub mod emit_spirv;
+pub mod exact_spirv;
 pub mod dag;
 pub mod dir_dag;
 pub mod facts;
