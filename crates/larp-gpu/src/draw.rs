@@ -6924,21 +6924,31 @@ impl State {
     /// known on the list, the split's graphics binding, which the mesh
     /// pipeline's binding replaces).
     fn dispatch_mesh_split(&mut self, list: &HostList, x: u32) -> Option<Prepare> {
-        if !crate::perf_flags::mesh_as_vs() || list.is_compute() || self.quad_mask.is_some() {
+        if !crate::perf_flags::mesh_as_vs() || list.is_compute() {
             return None;
         }
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return None;
         }
+        self.quad_variant_ahead();
         let p = crate::pipeline::host_pipeline(self.pipeline as This)?;
         if p.compute || !p.mesh {
             return None;
         }
+        if self.is_masked_out(&p) {
+            return Some(Prepare::MaskedOut);
+        }
+        let p = self.quad_pipeline(p);
         let split = p.mesh_split.as_deref()?;
+        // A program is drawn one way in every pipeline (`crate::meshsplit::mesh_only`).
+        if crate::meshsplit::is_mesh_only(split.class) {
+            return None;
+        }
         let (count, bytes) = match split.plan([x, 1, 1]) {
             Ok(plan) => plan,
             Err(why) => {
                 crate::meshsplit::fell_back(why);
+                crate::meshsplit::mesh_only(split.class, "a dispatch of it does not split");
                 return None;
             }
         };
@@ -6976,6 +6986,7 @@ impl State {
         let had = &self.sent.had[0];
         if (0..split.mirrored as usize).any(|i| had.get(i).is_none_or(|h| h.kind == 0)) {
             crate::meshsplit::fell_back(crate::meshsplit::Fallback::Unknown);
+            crate::meshsplit::mesh_only(split.class, "a dispatch of it does not split");
             return None;
         }
         let args = (0..split.params as usize).map(|i| {
@@ -7030,6 +7041,9 @@ impl State {
             for (e, entry) in segment.entries.iter().enumerate() {
                 crate::meshsplit::fell_back(crate::meshsplit::Fallback::NoPlace);
                 let p = &pipelines[e].0;
+                if let Some(split) = p.mesh_split.as_deref() {
+                    crate::meshsplit::mesh_only(split.class, "a dispatch of it does not split");
+                }
                 // SAFETY: as above; the mesh pipeline's root signature has
                 // the split's graphics parameters in the same places.
                 unsafe {
@@ -9616,9 +9630,13 @@ impl State {
             ));
             return Prepare::Dropped;
         }
-        if kind == MESH && p.mesh_split.is_some() && crate::perf_flags::mesh_as_vs() {
+        if kind == MESH
+            && crate::perf_flags::mesh_as_vs()
+            && let Some(split) = p.mesh_split.as_deref()
+        {
             // The groups are on the card: the index place's size is not known here.
             crate::meshsplit::fell_back(crate::meshsplit::Fallback::Indirect);
+            crate::meshsplit::mesh_only(split.class, "it is drawn indirectly");
         }
         let len = u64::from(stride) * u64::from(max.max(1));
         let Some(args) = self.memo.find(arguments, len, Asker::Indirect) else {

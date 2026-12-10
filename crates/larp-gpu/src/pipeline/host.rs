@@ -1847,7 +1847,7 @@ impl HostPipeline {
             && super::rolling::enabled()
             && pending_key.is_some()
             && quad_stage.is_none()
-            && !(mesh.is_some() && crate::perf_flags::mesh_null_ps())
+            && !(mesh.is_some() && (crate::perf_flags::mesh_null_ps() || crate::perf_flags::mesh_as_vs()))
             && !stages.iter().all(|&(s, _, sq)| s.is_new_gen_cached(sq))
         {
             match try_serve_old_gen_without_new_translation(
@@ -2365,6 +2365,7 @@ impl HostPipeline {
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             } else if rolling_allowed
                 && !null_ps
+                && !crate::perf_flags::mesh_as_vs()
                 && let Some(cand) = resolve_old_gen_fallback(
                     pending_key,
                     "mesh triangles",
@@ -2492,7 +2493,7 @@ impl HostPipeline {
             crate::host::name(&pso, || format!("{shaders:?}"));
             HOST_PIPELINES_ALIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let mesh_split = match mesh {
-                Some(ms) if crate::perf_flags::mesh_as_vs() && quad_stage.is_none() && !quad => mesh_split(
+                Some(ms) if crate::perf_flags::mesh_as_vs() => mesh_split(
                     &host.device,
                     ms,
                     stages.get(1).and_then(|&(s, _, q)| translation(s, q)).map(|t| t.host.dxil.as_slice()),
@@ -2508,6 +2509,12 @@ impl HostPipeline {
                 ),
                 _ => None,
             };
+            if let Some(ms) = mesh
+                && crate::perf_flags::mesh_as_vs()
+                && mesh_split.is_none()
+            {
+                crate::meshsplit::mesh_only(crate::meshsplit::class_of(&ms.hash), "a pipeline of it does not split");
+            }
             return Some(BuiltPipeline {
                 host: HostPipeline {
                     compute: false,
@@ -3288,6 +3295,7 @@ fn mesh_split(
         out_param,
         params: params.len() as u32,
         max_prims: split.max_prims,
+        class: crate::meshsplit::class_of(&ms.hash),
     }))
 }
 
