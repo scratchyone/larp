@@ -203,6 +203,10 @@ FACTS, LOADS, FIXED), `hoist`, `licm`, the retyping passes and
 
 ### 3. Mid-level typed SSA IR (NIR-style)
 
+A prototype is in `crates/larp-midir` (`docs/midir.md`): it lifts the
+lowered module through a feature-gated bridge, structures it, and lowers it
+to DXIL and SPIR-V.
+
 The DXIL module is the wrong level for several passes. Types are DXIL's.
 Everything is a `dx.op` call identified by name, so pattern matching goes
 through function-name strings. Handles and resource access are opaque. The
