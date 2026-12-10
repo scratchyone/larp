@@ -1312,13 +1312,40 @@ pub(crate) fn region_query(r: &Module, x: &Module, regions: &[Region], den: Deno
             }
         }
     }
+    region_formula(r, x, regions, &sets, den)
+}
+
+/// The closures of each region's roots down to its leaves, reference then
+/// candidate.
+fn region_sets(r: &Module, x: &Module, regions: &[Region]) -> Result<Vec<(Vec<u32>, Vec<u32>)>, String> {
+    let mut sets = Vec::new();
+    for g in regions {
+        let lr: Vec<u32> = g.leaves.iter().map(|l| l.0).collect();
+        let lx: Vec<u32> = g.leaves.iter().map(|l| l.1).collect();
+        let sr = closure(r, &g.roots.iter().map(|p| p.0).collect::<Vec<_>>(), &lr)?;
+        let sx = closure(x, &g.roots.iter().map(|p| p.1).collect::<Vec<_>>(), &lx)?;
+        sets.push((sr, sx));
+    }
+    Ok(sets)
+}
+
+/// [`region_query`] for a caller that has itself shown the two modules
+/// alike outside the regions, with each leaf pair standing for one value
+/// (`cert`'s replay): only that each region's roots are equal for all
+/// values of its leaves.
+pub(crate) fn region_query_aligned(r: &Module, x: &Module, regions: &[Region], den: Denorm) -> Result<String, String> {
+    let sets = region_sets(r, x, regions)?;
+    region_formula(r, x, regions, &sets, den)
+}
+
+fn region_formula(r: &Module, x: &Module, regions: &[Region], sets: &[(Vec<u32>, Vec<u32>)], den: Denorm) -> Result<String, String> {
     let mut out = String::from("(set-logic QF_FPBV)\n");
     let mut ufs = HashMap::new();
     let mut fresh = 0;
     let mut undefs = Vec::new();
     let mut memo = HashMap::new();
     let mut ok = Vec::new();
-    for (g, (sr, sx)) in regions.iter().zip(&sets) {
+    for (g, (sr, sx)) in regions.iter().zip(sets) {
         let mut leaves = Vec::new();
         for &(p, q) in &g.leaves {
             let (tp, tq) = (r.insts[p as usize].ty, x.insts[q as usize].ty);

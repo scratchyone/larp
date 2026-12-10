@@ -47,6 +47,8 @@ pub struct Replayed {
     pub bdd_nodes: usize,
     /// Effect guards written differently, proven equal by the solver.
     pub guards: usize,
+    /// Effect arguments written differently, proven equal as regions.
+    pub regions: usize,
     /// Solver queries that took.
     pub queries: usize,
 }
@@ -450,6 +452,8 @@ struct Ev {
     what: String,
     args: Vec<u32>,
     guard: u32,
+    /// The operands as written (region roots for arguments that differ).
+    ops: Vec<V>,
 }
 
 struct Side<'a> {
@@ -466,6 +470,7 @@ struct Side<'a> {
     /// reference's guard, and the two guards are left to prove equal.
     expect: Option<&'a [Ev]>,
     obligations: Vec<(u32, u32)>,
+    regions: Vec<(V, V)>,
 }
 
 fn is_i1(m: &Module, t: super::Ty) -> bool {
@@ -581,7 +586,7 @@ impl Side<'_> {
         Ok(c)
     }
 
-    fn effect(&mut self, g: &mut Graph, what: String, args: Vec<u32>, ty: u32, guard: u32) -> Result<u32, String> {
+    fn effect(&mut self, g: &mut Graph, what: String, args: Vec<u32>, ops: Vec<V>, ty: u32, guard: u32) -> Result<u32, String> {
         let c = self.count(g)?;
         let mut a = args.clone();
         a.push(c);
@@ -596,7 +601,23 @@ impl Side<'_> {
                 self.obligations.push((e.guard, guard));
                 guard = e.guard;
             }
-            self.events.push(Ev { what, args, guard });
+            let mut args = args;
+            // an argument written differently: the reference's stands for it,
+            // and the two are left to prove equal as a region
+            if let Some(e) = self.expect.and_then(|x| x.get(self.events.len()))
+                && e.what == what
+                && e.args.len() == args.len()
+                && e.ops.len() == ops.len()
+                && e.args != args
+            {
+                for j in 0..args.len() {
+                    if e.args[j] != args[j] {
+                        self.regions.push((e.ops[j], ops[j]));
+                    }
+                }
+                args = e.args.clone();
+            }
+            self.events.push(Ev { what, args, guard, ops });
             self.count = None;
         }
         Ok(r)
@@ -747,7 +768,7 @@ impl Side<'_> {
                         self.lanes.push((func.name.clone(), a.clone()));
                         g.node(Key::Op(format!("lanes {}", func.name), ty, a))?
                     }
-                    Effect::Writes => self.effect(g, func.name.clone(), a, ty, reach)?,
+                    Effect::Writes => self.effect(g, func.name.clone(), a, args.clone(), ty, reach)?,
                 }
             }
             Op::Gep(t, base, idx) => {
@@ -769,15 +790,15 @@ impl Side<'_> {
             }
             Op::Store(ptr, v) => {
                 let a = vec![self.get(g, *ptr)?, self.get(g, *v)?];
-                self.effect(g, "groupshared.store".into(), a, ty, reach)?
+                self.effect(g, "groupshared.store".into(), a, vec![*ptr, *v], ty, reach)?
             }
             Op::AtomicRmw(op, ptr, v) => {
                 let a = vec![self.get(g, *ptr)?, self.get(g, *v)?];
-                self.effect(g, format!("groupshared.atomic.{op:?}"), a, ty, reach)?
+                self.effect(g, format!("groupshared.atomic.{op:?}"), a, vec![*ptr, *v], ty, reach)?
             }
             Op::CmpXchg(ptr, x, y) => {
                 let a = vec![self.get(g, *ptr)?, self.get(g, *x)?, self.get(g, *y)?];
-                self.effect(g, "groupshared.cmpxchg".into(), a, ty, reach)?
+                self.effect(g, "groupshared.cmpxchg".into(), a, vec![*ptr, *x, *y], ty, reach)?
             }
             Op::Phi(_) => return Err("phi in a block body".into()),
         };
@@ -823,7 +844,13 @@ fn topo(m: &Module) -> Result<Vec<usize>, String> {
     Ok(post)
 }
 
-type Trace = (Vec<Ev>, Vec<(String, Vec<u32>)>, Vec<(u32, u32)>);
+struct Trace {
+    events: Vec<Ev>,
+    lanes: Vec<(String, Vec<u32>)>,
+    guards: Vec<(u32, u32)>,
+    regions: Vec<(V, V)>,
+    vals: HashMap<u32, u32>,
+}
 
 fn run(g: &mut Graph, m: &Module, expect: Option<&[Ev]>) -> Result<Trace, String> {
     let order = topo(m)?;
@@ -837,6 +864,7 @@ fn run(g: &mut Graph, m: &Module, expect: Option<&[Ev]>) -> Result<Trace, String
         undefs: HashMap::new(),
         expect,
         obligations: Vec::new(),
+        regions: Vec::new(),
         discards: m.funcs.iter().any(|f| f.name.starts_with("dx.op.discard")),
     };
     let mut edge: HashMap<(usize, usize), u32> = HashMap::new();
@@ -896,7 +924,60 @@ fn run(g: &mut Graph, m: &Module, expect: Option<&[Ev]>) -> Result<Trace, String
             _ => {}
         }
     }
-    Ok((s.events, s.lanes, s.obligations))
+    Ok(Trace { events: s.events, lanes: s.lanes, guards: s.obligations, regions: s.regions, vals: s.vals })
+}
+
+fn operands(m: &Module, i: u32) -> Vec<V> {
+    match &m.insts[i as usize].op {
+        Op::Bin(_, a, b) | Op::Cmp(_, a, b) => vec![*a, *b],
+        Op::Cast(_, a) | Op::Extract(a, _) => vec![*a],
+        Op::Select(a, b, c) => vec![*a, *b, *c],
+        Op::Call(_, xs) => xs.clone(),
+        _ => Vec::new(),
+    }
+}
+
+/// The regions of arguments written differently: each root pair's
+/// instructions down to the first values the replay already showed equal
+/// (the same node on both sides), which become the leaves.
+fn regions(r: &Module, rt: &Trace, x: &Module, xt: &Trace) -> Result<Vec<super::smt::Region>, String> {
+    let rep = |vals: &HashMap<u32, u32>| -> HashMap<u32, u32> {
+        let mut out: HashMap<u32, u32> = HashMap::new();
+        for (&i, &n) in vals {
+            let e = out.entry(n).or_insert(i);
+            *e = (*e).min(i);
+        }
+        out
+    };
+    let (rep_r, rep_x) = (rep(&rt.vals), rep(&xt.vals));
+    let mut out = Vec::new();
+    for &(a, b) in &xt.regions {
+        let (V::Inst(p), V::Inst(q)) = (a, b) else { return Err("an argument written differently is a constant".into()) };
+        let mut leaves = std::collections::BTreeSet::new();
+        for (m, root, vals, other, side) in [(r, p, &rt.vals, &rep_x, 0), (x, q, &xt.vals, &rep_r, 1)] {
+            let mut seen = std::collections::HashSet::new();
+            let mut st = vec![root];
+            while let Some(i) = st.pop() {
+                if !seen.insert(i) {
+                    continue;
+                }
+                if seen.len() > 4096 {
+                    return Err("region too large".into());
+                }
+                for v in operands(m, i) {
+                    let V::Inst(k) = v else { continue };
+                    match vals.get(&k).and_then(|n| other.get(n)) {
+                        Some(&o) => {
+                            leaves.insert(if side == 0 { (k, o) } else { (o, k) });
+                        }
+                        None => st.push(k),
+                    }
+                }
+            }
+        }
+        out.push(super::smt::Region { roots: vec![(p, q)], leaves: leaves.into_iter().collect() });
+    }
+    Ok(out)
 }
 
 /// Replays `candidate` against `reference` (module notes): `Ok` when both
@@ -904,13 +985,14 @@ fn run(g: &mut Graph, m: &Module, expect: Option<&[Ev]>) -> Result<Trace, String
 /// difference or what is outside the replay.
 pub(crate) fn replay(reference: &Module, candidate: &Module, timeout_ms: u64) -> Result<Replayed, String> {
     let mut g = Graph { keys: HashMap::new(), defs: Vec::new(), bdd: Bdd::new(), atoms: HashMap::new(), tys: HashMap::new(), fresh: 0 };
-    let (re, rl, _) = run(&mut g, reference, None).map_err(|e| format!("reference: {e}"))?;
-    let (xe, xl, obligations) = run(&mut g, candidate, Some(&re)).map_err(|e| format!("candidate: {e}"))?;
+    let rt = run(&mut g, reference, None).map_err(|e| format!("reference: {e}"))?;
+    let xt = run(&mut g, candidate, Some(&rt.events)).map_err(|e| format!("candidate: {e}"))?;
+    let (re, rl, xe, xl, obligations) = (&rt.events, &rt.lanes, &xt.events, &xt.lanes, &xt.guards);
     if rl != xl {
         let k = rl.iter().zip(&xl).take_while(|(a, b)| a == b).count();
         return Err(format!("wave operations differ at {k} ({} against {})", rl.len(), xl.len()));
     }
-    for (k, (a, b)) in re.iter().zip(&xe).enumerate() {
+    for (k, (a, b)) in re.iter().zip(xe.iter()).enumerate() {
         if a.what != b.what {
             return Err(format!("effect {k}: {} against {}", a.what, b.what));
         }
@@ -925,9 +1007,27 @@ pub(crate) fn replay(reference: &Module, candidate: &Module, timeout_ms: u64) ->
     if re.len() != xe.len() {
         return Err(format!("{} effects against {}", re.len(), xe.len()));
     }
-    let mut out = Replayed { effects: re.len(), nodes: g.defs.len(), bdd_nodes: g.bdd.nodes.len(), guards: obligations.len(), queries: 0 };
+    let mut out = Replayed {
+        effects: re.len(),
+        nodes: g.defs.len(),
+        bdd_nodes: g.bdd.nodes.len(),
+        guards: obligations.len(),
+        regions: xt.regions.len(),
+        queries: 0,
+    };
     if !obligations.is_empty() {
-        out.queries = g.prove_guards(&obligations, timeout_ms)?;
+        out.queries = g.prove_guards(obligations, timeout_ms)?;
+    }
+    if !xt.regions.is_empty() {
+        let regions = regions(reference, &rt, candidate, &xt)?;
+        for den in super::smt::DENORMS {
+            let q = super::smt::region_query_aligned(reference, candidate, &regions, den).map_err(|e| format!("regions: {e}"))?;
+            out.queries += 1;
+            match super::smt::solve(&q, timeout_ms) {
+                super::smt::Smt::Equal => {}
+                other => return Err(format!("arguments written differently not proven equal ({den:?}): {other:?}")),
+            }
+        }
     }
     Ok(out)
 }

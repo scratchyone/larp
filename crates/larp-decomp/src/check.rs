@@ -25,6 +25,15 @@
 //!    proven alone, and a disagreement with (2) fails the shader as a
 //!    checker bug.
 //!
+//! 2a. **Tier B replay (DESIGN.md 1.2, `larp_shader::emit::bitcode::cert`)**
+//!    runs before (2): both modules become one hash-consed value graph with
+//!    branch conditions as BDDs, and the candidate's effect trace must be
+//!    the reference's, node for node. Effect guards written differently are
+//!    proven equal by small solver queries. Equal there stands for (2) in all
+//!    three readings (no arithmetic is interpreted, so nothing depends on the
+//!    denormal mode). When the replay cannot show it, (2) runs as before
+//!    (Tier B'), after the differential when [`Policy::diff_first`] is set.
+//!
 //! A shader whose module is outside what (2) encodes (loops, memory read
 //! after a write, LLVM memory instructions, size) or whose query times out
 //! is at most [`Verdict::Tested`]: shipped only when [`Policy::ship_tested`]
@@ -82,11 +91,16 @@ pub struct Policy {
     /// Per-query SMT limit, per denormal mode.
     pub smt_ms: u64,
     pub plan: Plan,
+    /// Per-query limit of the small guard queries a replay may make.
+    pub replay_smt_ms: u64,
+    /// When the replay cannot show the candidate equal, run the differential
+    /// before the solver, so a candidate a run already refutes costs no query.
+    pub diff_first: bool,
 }
 
 impl Default for Policy {
     fn default() -> Self {
-        Policy { ship_tested: false, smt_ms: 20_000, plan: Plan::default() }
+        Policy { ship_tested: false, smt_ms: 20_000, plan: Plan::default(), replay_smt_ms: 5_000, diff_first: true }
     }
 }
 
@@ -115,6 +129,11 @@ pub struct Report {
     pub rules: Vec<String>,
     pub ms_smt: f64,
     pub ms_diff: f64,
+    /// How the candidate was shown equal (or why the replay could not):
+    /// `replay (...)` or `smt (replay: why)`.
+    pub how: String,
+    /// Milliseconds of the replay within `ms_smt`.
+    pub ms_replay: f64,
 }
 
 /// The container parts that may differ: the code, its hash, debug info.
@@ -202,6 +221,8 @@ pub fn validate(e: &Evidence<'_>, policy: &Policy) -> Report {
         rules: e.rules.to_vec(),
         ms_smt: 0.0,
         ms_diff: 0.0,
+        how: String::new(),
+        ms_replay: 0.0,
     };
     report.interface = interface_diff(e.reference, e.candidate).and_then(|()| {
         let (r, c) = (e.reference_module.shader_flags(), e.candidate_module.shader_flags());
@@ -225,33 +246,45 @@ pub fn validate(e: &Evidence<'_>, policy: &Policy) -> Report {
         report.verdict = Verdict::Failed("invariant slice (position/depth/clip/cull) not instruction-identical".into());
         return report;
     }
+    // Tier B (DESIGN.md 1.2): replay the candidate against the reference
+    // (`cert`). Equal stands for the whole-module query in every denormal
+    // reading; anything it cannot show falls through to Tier B' below.
     let t = Instant::now();
-    report.smt = prove_kept(e.reference_module, e.candidate_module, policy.smt_ms);
-    if let Some(Smt::Differ(model)) = report.smt.iter().find(|s| matches!(s, Smt::Differ(_))) {
-        // a counterexample in any reading fails the shader; no certificate overrides it
-        report.verdict = Verdict::Failed(format!("smt counterexample: {}", model.replace('\n', " ")));
-        return report;
-    }
-    if !e.regions.is_empty() && report.smt.iter().any(|s| matches!(s, Smt::Unsupported(_) | Smt::Unknown(_))) {
-        // the certificate stands in for the whole-module query, re-checked here
-        let by_regions = prove_regions_kept(e.reference_module, e.candidate_module, e.regions, policy.smt_ms);
-        if by_regions.iter().all(|s| *s == Smt::Equal) || by_regions.iter().any(|s| matches!(s, Smt::Differ(_))) {
-            report.smt = by_regions;
-        } else {
-            report.smt.extend(by_regions.into_iter().map(|s| match s {
-                Smt::Unsupported(w) => Smt::Unsupported(format!("regions: {w}")),
-                other => other,
-            }));
+    match e.reference_module.replay(e.candidate_module, policy.replay_smt_ms) {
+        Ok(r) => {
+            report.how = if r.guards == 0 {
+                format!("replay ({} effects)", r.effects)
+            } else {
+                format!("replay ({} effects, {} guards by {} solver queries)", r.effects, r.guards, r.queries)
+            };
+            report.smt = vec![Smt::Equal; 3];
+            report.ms_replay = t.elapsed().as_secs_f64() * 1e3;
+        }
+        Err(why) => {
+            report.ms_replay = t.elapsed().as_secs_f64() * 1e3;
+            report.how = format!("smt (replay: {why})");
+            // Tier B': a run that already shows a difference needs no solver
+            if policy.diff_first {
+                let t = Instant::now();
+                let diff = differential_kept(e.reference_module, e.candidate_module, policy.plan);
+                report.ms_diff = t.elapsed().as_secs_f64() * 1e3;
+                if let Diff::Differ { seed, mode, what } = &diff {
+                    report.verdict = Verdict::Failed(format!("run differs (seed {seed}, {mode}): {what}"));
+                    report.diff = Some(diff);
+                    return report;
+                }
+            }
+            prove_whole(e, policy, &mut report);
         }
     }
-    report.ms_smt = t.elapsed().as_secs_f64() * 1e3;
+    report.ms_smt = t.elapsed().as_secs_f64() * 1e3 - report.ms_diff;
     if let Some(Smt::Differ(model)) = report.smt.iter().find(|s| matches!(s, Smt::Differ(_))) {
         report.verdict = Verdict::Failed(format!("smt counterexample: {}", model.replace('\n', " ")));
         return report;
     }
     let t = Instant::now();
     let diff = differential_kept(e.reference_module, e.candidate_module, policy.plan);
-    report.ms_diff = t.elapsed().as_secs_f64() * 1e3;
+    report.ms_diff += t.elapsed().as_secs_f64() * 1e3;
     report.diff = Some(diff.clone());
     let smt_equal = report.smt.iter().all(|s| *s == Smt::Equal);
     report.verdict = match diff {
@@ -283,6 +316,28 @@ pub fn validate(e: &Evidence<'_>, policy: &Policy) -> Report {
         }
     };
     report
+}
+
+/// Tier B': the whole-module query of `smt` (and region certificates where
+/// it cannot run), each reading limited to `policy.smt_ms`.
+fn prove_whole(e: &Evidence<'_>, policy: &Policy, report: &mut Report) {
+    report.smt = prove_kept(e.reference_module, e.candidate_module, policy.smt_ms);
+    if report.smt.iter().any(|s| matches!(s, Smt::Differ(_))) {
+        // a counterexample in any reading fails the shader; no certificate overrides it
+        return;
+    }
+    if !e.regions.is_empty() && report.smt.iter().any(|s| matches!(s, Smt::Unsupported(_) | Smt::Unknown(_))) {
+        // the certificate stands in for the whole-module query, re-checked here
+        let by_regions = prove_regions_kept(e.reference_module, e.candidate_module, e.regions, policy.smt_ms);
+        if by_regions.iter().all(|s| *s == Smt::Equal) || by_regions.iter().any(|s| matches!(s, Smt::Differ(_))) {
+            report.smt = by_regions;
+        } else {
+            report.smt.extend(by_regions.into_iter().map(|s| match s {
+                Smt::Unsupported(w) => Smt::Unsupported(format!("regions: {w}")),
+                other => other,
+            }));
+        }
+    }
 }
 
 /// What the translation cache keeps for a shader: the bytes, and why.
@@ -446,6 +501,9 @@ pub struct Measured {
     pub ms_smt: f64,
     pub ms_diff: f64,
     pub rules: Vec<String>,
+    /// [`Report::how`], and the replay's milliseconds within `ms_smt`.
+    pub how: String,
+    pub ms_replay: f64,
 }
 
 /// [`translate_measured_with`] with the pipeline the environment names:
@@ -473,6 +531,8 @@ pub fn translate_measured_with(container: &[u8], pipeline: &mut dyn Pipeline, po
         ms_smt: 0.0,
         ms_diff: 0.0,
         rules: Vec::new(),
+        how: String::new(),
+        ms_replay: 0.0,
     };
     let Ok(reference) = &m.reference else {
         m.verdict = Verdict::Fallback("reference translation failed".into());
@@ -503,6 +563,9 @@ pub fn translate_measured_with(container: &[u8], pipeline: &mut dyn Pipeline, po
     m.ms_smt = report.ms_smt;
     m.ms_diff = report.ms_diff;
     m.rules = report.rules;
+    m.rules.push(format!("how:{}", report.how.split(' ').next().unwrap_or("")));
+    m.how = report.how;
+    m.ms_replay = report.ms_replay;
     m.verdict = report.verdict;
     m.lifted_dxil = Some(made.shader.dxil);
     m
