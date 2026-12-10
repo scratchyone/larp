@@ -87,8 +87,11 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
 mod guarded_facts;
+mod mesh_counts;
 mod mesh_pso;
 mod msps;
+
+pub(crate) use mesh_counts::MeshCounts;
 
 use super::{
     Attr, Bin, Cast, Const, Func, FxHashMap, FxHasher, Inst, MdDef, Module, Op, Term, Ty, TypeDef,
@@ -206,6 +209,13 @@ pub const MS_PS_UNIFORM: u32 = 16_777_216;
 /// read's mask, where [`CS_HOT`]'s forwarding needs it to cover the place
 /// already ([`Module::forward_overlapping_raw_loads`]).
 pub const WIDEN_LOADS: u32 = 33_554_432;
+/// Mesh output counts: a mesh program declares the vertex and primitive
+/// counts its allocation request asks for (`s_sendmsg` GS_ALLOC_REQ) instead
+/// of its maxima, where every thread of the group computes that request the
+/// same; output writes past the counts are skipped and the prologue culls
+/// only the primitives declared (`mesh_counts`). Runs on the module as the
+/// lowering made it, before the other passes.
+pub const MESH_COUNTS: u32 = 67_108_864;
 /// The passes over the module.
 pub const MODULE: u32 = DEAD
     | FOLD
@@ -228,7 +238,8 @@ pub const MODULE: u32 = DEAD
     | MESH_PSO_OPT
     | MS_PS_REMAT
     | MS_PS_UNIFORM
-    | WIDEN_LOADS;
+    | WIDEN_LOADS
+    | MESH_COUNTS;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST | F16_HW_NEAREST | NATIVE_BFE | NATIVE_16BIT;
 
