@@ -226,6 +226,7 @@ fn a_chain_through_tables_defers_and_merges_its_barriers() {
     assert_eq!(g.defer(1, &[2], COMPUTE), None, "merged with the one owed");
     assert_eq!(g.dispatch(1, &c, None), Some(vec![1, 2]), "C reads what A wrote: both barriers first");
     assert_eq!(g.stats.moved, 1);
+    assert_eq!((g.stats.known, g.stats.not_known), (3, 0));
 }
 
 /// A program whose entries are not known has accesses that meet everything.
@@ -237,4 +238,5 @@ fn a_refused_program_keeps_every_barrier() {
     g.dispatch(1, &a, None);
     assert_eq!(g.defer(1, &[1], COMPUTE), None);
     assert_eq!(g.dispatch(1, &Access::unknown(), None), Some(vec![1]));
+    assert_eq!((g.stats.known, g.stats.not_known), (1, 1));
 }

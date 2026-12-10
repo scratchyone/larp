@@ -194,7 +194,19 @@ impl Shader {
         &self,
     ) -> Result<&crate::render_graph::reach::Reach, crate::render_graph::reach::Refusal> {
         self.table_reach
-            .get_or_init(|| crate::render_graph::reach::container_reach(&self.container))
+            .get_or_init(|| {
+                let reach = crate::render_graph::reach::container_reach(&self.container);
+                if let Err(why) = reach {
+                    tracing::info!(
+                        "pass fusion (LARP_OPT_PASS_FUSION): {} {}: its table entries are not known ({}): its \
+                         dispatches keep every barrier",
+                        self.stage,
+                        self.hash,
+                        why.name()
+                    );
+                }
+                reach
+            })
             .as_ref()
             .map_err(|&e| e)
     }

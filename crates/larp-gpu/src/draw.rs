@@ -5718,7 +5718,11 @@ impl State {
                     stage.is_some_and(|s| crate::render_graph::fusion::container_pointwise(s.shader.container()))
                 }),
             };
-            if let Some(owed) = self.graph.dispatch(list.id(), &access, Some(grid)) {
+            let owed = self.graph.dispatch(list.id(), &access, Some(grid));
+            if !access.unknown && stage.is_some_and(|s| s.plan.lists) {
+                self.graph.stats.listed += 1;
+            }
+            if let Some(owed) = owed {
                 self.flush_batch(list);
                 crate::barriers::record_owed(list, &owed);
             }

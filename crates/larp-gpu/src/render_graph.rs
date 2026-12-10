@@ -188,6 +188,11 @@ pub(crate) struct Stats {
     /// pairs a fusion could join ([`fusion::fusable`]).
     pub(crate) pointwise: u64,
     pub(crate) pointwise_bytes: u64,
+    /// Dispatches whose accesses were known, and of them those of stages
+    /// that read their tables through lists ([`reach`]); those not known.
+    pub(crate) known: u64,
+    pub(crate) listed: u64,
+    pub(crate) not_known: u64,
 }
 
 impl Stats {
@@ -205,6 +210,9 @@ impl Stats {
         self.fusable_bytes += o.fusable_bytes;
         self.pointwise += o.pointwise;
         self.pointwise_bytes += o.pointwise_bytes;
+        self.known += o.known;
+        self.listed += o.listed;
+        self.not_known += o.not_known;
     }
 }
 
@@ -324,6 +332,11 @@ impl<T: Clone> Graph<T> {
     /// the work before them, to be recorded first.
     pub(crate) fn dispatch(&mut self, list: u64, access: &Access, grid: Option<Grid>) -> Option<Vec<T>> {
         self.on(list);
+        if access.unknown {
+            self.stats.not_known += 1;
+        } else {
+            self.stats.known += 1;
+        }
         let mut out = None;
         if let Some(owed) = &self.owed {
             match owed.before.hazard(access) {
@@ -425,6 +438,9 @@ static TOTAL: std::sync::Mutex<(Stats, Option<std::time::Instant>)> = std::sync:
         fusable_bytes: 0,
         pointwise: 0,
         pointwise_bytes: 0,
+        known: 0,
+        listed: 0,
+        not_known: 0,
     },
     None,
 ));
@@ -464,7 +480,8 @@ pub(crate) fn report(t: &Stats, secs: f64) -> String {
          {:.0} recorded for them ({:.0} calls saved); {:.0} dispatches moved ahead of an owed barrier; dispatches that \
          took one: {:.0} read after write, {:.0} write after write, {:.0} write after read, {:.0} unknown; {:.0} settled \
          by other commands; same-grid producer and consumer pairs: {:.1}, reading {:.1} MB of what the producer wrote; \
-         of them with both programs pointwise (fusable): {:.1}, reading {:.1} MB",
+         of them with both programs pointwise (fusable): {:.1}, reading {:.1} MB; dispatches with known accesses {:.0} \
+         (through table lists {:.0}), not known {:.0}",
         per(t.offered),
         per(t.deferred),
         per(t.recorded),
@@ -479,6 +496,9 @@ pub(crate) fn report(t: &Stats, secs: f64) -> String {
         per(t.fusable_bytes) / 1e6,
         per(t.pointwise),
         per(t.pointwise_bytes) / 1e6,
+        per(t.known),
+        per(t.listed),
+        per(t.not_known),
     )
 }
 
