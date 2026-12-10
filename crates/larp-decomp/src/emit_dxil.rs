@@ -548,10 +548,12 @@ impl<'b, 'm> Emitter<'b, 'm> {
             Region::Return => self.terminate(TermDef::Ret),
             Region::Discard => {
                 self.rule(Rule::DiscardOp);
+                // DXIL's discard does not end the lane: it goes on as a helper (its
+                // derivatives still serve its quad, its writes are dropped), as the
+                // reference's does; so the code goes on too.
                 let t = self.konst(Scalar::I1, 1);
                 let void = self.void_ty();
                 self.dx_op("discard", 2, void, 82, &[t])?;
-                self.terminate(TermDef::Ret);
             }
         }
         Ok(())
