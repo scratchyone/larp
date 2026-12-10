@@ -5,7 +5,8 @@
 //! outcome (`split` or why not) and the bytes of the mesh, vertex and index
 //! programs. With a directory, writes `<hash>.{ms,vs,cs}.dxil` there.
 //! `SPLIT_PAIRS=<ms hash>:<ps hash>,...` also splits those mesh programs for
-//! their pixel stage (the rows say `pair <ps hash>`).
+//! their pixel stage (the rows say `pair <ps hash>`). `SPLIT_ONLY=<file>`: only the
+//! container indices listed there (comma separated).
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -50,8 +51,13 @@ fn main() {
             Some((*by_hash.get(m)?, *by_hash.get(s)?))
         })
         .collect();
+    // `SPLIT_ONLY=<file>`: the container indices (comma separated) to try, in place of all.
+    let only: Option<Vec<usize>> = std::env::var("SPLIT_ONLY")
+        .ok()
+        .map(|f| std::fs::read_to_string(f).unwrap().split(',').filter_map(|x| x.trim().parse().ok()).collect());
+    let all: Vec<usize> = only.unwrap_or_else(|| (0..cs.len()).collect());
     let jobs: Vec<(usize, Option<usize>)> =
-        (0..cs.len()).map(|i| (i, None)).chain(pairs.iter().map(|&(m, p)| (m, Some(p)))).collect();
+        pairs.iter().map(|&(m, p)| (m, Some(p))).chain(all.into_iter().map(|i| (i, None))).collect();
     let next = AtomicUsize::new(0);
     let rows = Mutex::new(Vec::new());
     std::thread::scope(|s| {
