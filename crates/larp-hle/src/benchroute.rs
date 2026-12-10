@@ -1336,8 +1336,9 @@ mod tests {
     #[test]
     fn a_fault_in_a_guarded_call_is_caught() {
         unsafe extern "system" fn fault(_: usize, _: usize) -> u64 {
-            // SAFETY: deliberately unmapped; the guard is what is tested.
-            unsafe { std::ptr::read_volatile(1 as *const u64) }
+            // SAFETY: deliberately unmapped (the null page, aligned so the
+            // debug precondition check does not abort first); the guard is what is tested.
+            unsafe { std::ptr::read_volatile(0x10 as *const u64) }
         }
         // SAFETY: deliberately faults; the guard catches it.
         let caught = unsafe { guarded(fault as *const () as usize, 0, 0) };
