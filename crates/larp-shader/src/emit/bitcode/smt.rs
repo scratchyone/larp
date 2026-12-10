@@ -309,7 +309,7 @@ impl Enc<'_> {
         let rounded = ["(fp.add RNE ", "(fp.sub RNE ", "(fp.mul RNE "];
         if w == 32 && self.den == Denorm::FlushBeforeRounding && rounded.iter().any(|p| r.starts_with(p)) {
             let rtz = self.def_fp(r.replacen(" RNE ", " RTZ ", 1), e, s);
-            let tiny = format!("(and (not (fp.isZero {rtz})) (fp.lt (fp.abs {rtz}) ((_ to_fp 8 24) #x00800000)))");
+            let tiny = format!("(fp.lt (fp.abs {rtz}) ((_ to_fp 8 24) #x00800000))");
             let zero = format!("(concat ((_ extract 31 31) {b}) (_ bv0 31))");
             let flushed = format!("(ite {tiny} {zero} {raw})");
             return Ok(self.def(self.den_bits(&flushed, w), w));
