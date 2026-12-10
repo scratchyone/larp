@@ -212,7 +212,12 @@ def load_capture(path: str) -> Capture:
         notes.append("no QPC/UTC clock pair: frame identity in the counter stream rests on cross-correlation alone")
 
     out = []
+    probe_ms = 0.0
     for q, lst, s, a, b in pts:
+        if s.get("name", "").startswith("gpuprof:"):
+            # the profiler's own work (e.g. indirect-argument read-back copies)
+            probe_ms += (b - a) / 1e6
+            continue
         out.append(
             Stretch(
                 queue=q,
@@ -229,6 +234,8 @@ def load_capture(path: str) -> Capture:
                 counters={k: float(v) for k, v in (s.get("counters") or {}).items() if isinstance(v, (int, float))},
             )
         )
+    if probe_ms:
+        notes.append(f"{probe_ms:.3f} ms of the profiler's own stretches (gpuprof: ...) left out of the rows")
     out.sort(key=lambda s: (s.start_ns, s.queue))
     return Capture(frame=int(d.get("frame", 0)), stretches=out, utc_ns_of_first=utc0, notes=notes)
 
