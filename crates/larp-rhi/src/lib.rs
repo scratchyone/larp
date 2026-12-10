@@ -500,11 +500,10 @@ pub enum DescriptorHeapKind {
     /// Images and buffer views, one slot each.
     Resource,
     Sampler,
-    /// The title's view heap mirrored for translated programs (V1-abi v2 §3a/§6,
-    /// Vulkan only): one set, an array per image class (bindings 0-9; +16
-    /// unsigned, +32 signed integer views) and samplers (binding 10), all
-    /// indexed by title slot. A view is written into every array it may be
-    /// read through. Static samplers are per pipeline
+    /// The title's view heap mirrored for translated programs (V1-abi v3 §3c,
+    /// Vulkan only): one set, sampled images (binding 0, every image type
+    /// aliased), storage images (1) and samplers (2), all indexed by title
+    /// slot; UAV textures get both descriptors. Static samplers are per pipeline
     /// ([`Device::create_title_compute_pipeline`]).
     Title,
 }
@@ -932,6 +931,8 @@ pub struct Caps {
     pub timestamp_bits: [u32; 3],
     /// Variable rate shading, when the device has tier 2 (image and combiners).
     pub vrs: Option<VrsCaps>,
+    /// Driver limits worth printing (descriptor counts and the like), by name.
+    pub limits: Vec<(&'static str, u64)>,
 }
 
 /// How a reserved texture is tiled ([`Device::texture_tiles`]).
@@ -1114,7 +1115,7 @@ pub trait Device: Sized + Send + Sync + 'static {
     }
 
     /// A compute pipeline over the title layout ([`DescriptorHeapKind::Title`],
-    /// V1-abi v2): set 0 the title heap, set 1 the program's static samplers
+    /// V1-abi v3): set 0 the title heap, set 1 the program's static samplers
     /// (embedded, binding 0, in order), push data [`PUSH_BYTES`]. Vulkan only.
     fn create_title_compute_pipeline(&self, desc: &ComputeDesc<'_>, static_samplers: &[SamplerDesc]) -> Result<Self::Pipeline> {
         let _ = (desc, static_samplers);

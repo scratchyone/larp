@@ -623,6 +623,7 @@ impl D3d12Device {
                 sparse_textures: (o.TiledResourcesTier.0 >= D3D12_TILED_RESOURCES_TIER_2.0, o.TiledResourcesTier.0 >= D3D12_TILED_RESOURCES_TIER_3.0),
                 timestamp_bits: [64; 3],
                 vrs,
+                limits: Vec::new(),
             };
             let idle = device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE)?;
             Ok(D3d12Device {

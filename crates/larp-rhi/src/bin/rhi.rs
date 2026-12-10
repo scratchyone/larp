@@ -10,6 +10,9 @@ fn conform<D: Device>(dev: D, filter: Option<&str>) -> i32 {
     println!("# backend {} adapter {} driver {}", dev.backend(), caps.adapter, caps.driver);
     println!("# descriptors {:?} sizes {:?} sparse {} granule {:#x} subgroups {:?} ts_hz {:?} queues {:?}",
         caps.descriptors, caps.descriptor_sizes, caps.sparse_buffers, caps.sparse_granule, caps.subgroup_sizes, caps.timestamp_hz, caps.queues);
+    for (n, v) in &caps.limits {
+        println!("# limit {n} {v}");
+    }
     let h = match Harness::new(dev) {
         Ok(h) => h,
         Err(e) => { println!("harness FAIL {e:#}"); return 2; }

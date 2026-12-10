@@ -913,7 +913,8 @@ impl VkDevice {
         need(f12.buffer_device_address, "bufferDeviceAddress")?;
         // Asked for and missing (lavapipe): buffers land where they land, and
         // a tape replay says so (`tape::Report::relocated`).
-        let capture_replay = options.capture_replay && f12.buffer_device_address_capture_replay == vk::TRUE;
+        let capture_replay_supported = f12.buffer_device_address_capture_replay == vk::TRUE;
+        let capture_replay = options.capture_replay && capture_replay_supported;
         need(f12.timeline_semaphore, "timelineSemaphore")?;
         need(f12.runtime_descriptor_array, "runtimeDescriptorArray")?;
         need(f13.dynamic_rendering, "dynamicRendering")?;
@@ -1289,6 +1290,27 @@ impl VkDevice {
             ),
             timestamp_bits: [0, 1, 2].map(|k| families[picks[k].0 as usize].timestamp_valid_bits),
             vrs: vrs_caps,
+            limits: {
+                let l = &props.limits;
+                vec![
+                    ("maxPerStageDescriptorSampledImages", l.max_per_stage_descriptor_sampled_images as u64),
+                    ("maxPerStageDescriptorStorageImages", l.max_per_stage_descriptor_storage_images as u64),
+                    ("maxPerStageDescriptorSamplers", l.max_per_stage_descriptor_samplers as u64),
+                    ("maxPerStageDescriptorStorageBuffers", l.max_per_stage_descriptor_storage_buffers as u64),
+                    ("maxPerStageResources", l.max_per_stage_resources as u64),
+                    ("maxDescriptorSetSampledImages", l.max_descriptor_set_sampled_images as u64),
+                    ("maxDescriptorSetStorageImages", l.max_descriptor_set_storage_images as u64),
+                    ("maxDescriptorSetSamplers", l.max_descriptor_set_samplers as u64),
+                    ("maxPushConstantsSize", l.max_push_constants_size as u64),
+                    ("descriptorBufferOffsetAlignment", db_props.descriptor_buffer_offset_alignment),
+                    ("maxResourceDescriptorBufferRange", db_props.max_resource_descriptor_buffer_range),
+                    ("resourceDescriptorBufferAddressSpaceSize", db_props.resource_descriptor_buffer_address_space_size),
+                    ("sampledImageDescriptorSize", db_props.sampled_image_descriptor_size as u64),
+                    ("storageImageDescriptorSize", db_props.storage_image_descriptor_size as u64),
+                    ("samplerDescriptorSize", db_props.sampler_descriptor_size as u64),
+                    ("bufferDeviceAddressCaptureReplay", capture_replay_supported as u64),
+                ]
+            },
         };
         let inner = Arc::new(Inner {
             _entry: entry,
