@@ -230,6 +230,9 @@ pub fn loop_report() -> bool {
 ///   non-speculative anticipable read-only SRV load hoisting, `select` branch
 ///   fact learning, `legacy_mul` constant-factor guard narrowing, and
 ///   dominator-tree late sinking).
+///   33554432 mesh output counts: a mesh program declares the counts its
+///   allocation request asks for instead of its maxima, where every thread
+///   computes the request the same (writes past them are skipped).
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).

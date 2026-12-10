@@ -7253,7 +7253,8 @@ impl<'a> Lower<'a> {
             self.s.m.i32(mesh.max_vertices),
             self.s.m.i32(mesh.max_primitives),
         );
-        self.s
+        let counts = self
+            .s
             .op(e, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
         let flat = self.mesh_thread();
         let z = self.s.m.i32(0);
@@ -7272,8 +7273,9 @@ impl<'a> Lower<'a> {
             };
             let guard = ((pass + 1) * threads > mesh.max_primitives)
                 .then(|| self.s.m.cmp(self.cur, pred::IULT, index, p));
+            let unguarded = guard.is_none();
             let at = self.begin_guarded(guard);
-            self.s.op(
+            let cull = self.s.op(
                 self.cur,
                 "emitIndices",
                 Attr::NoUnwind,
@@ -7282,6 +7284,9 @@ impl<'a> Lower<'a> {
                 &[index, z, z, z],
             );
             self.end_guarded(at, &[]);
+            if passes == 1 && unguarded {
+                self.s.mesh_counts.prologue = Some((counts, cull, flat));
+            }
         }
         Ok(())
     }
@@ -8357,6 +8362,15 @@ impl<'a> Lower<'a> {
                 let void = self.s.t.void;
                 self.s
                     .op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+                Ok(())
+            }
+            Fields::Sopp { imm }
+                if name == "s_sendmsg" && imm & 0xF == GS_ALLOC_REQ && self.s.mesh.is_some() =>
+            {
+                // The counts the program asks for (m0 = vertices | primitives << 12),
+                // for `MESH_COUNTS` to declare in place of the maxima.
+                let m0 = inst.read(Reg::S(crate::ir::M0)).map(|v| self.i32_of(v));
+                self.s.mesh_counts.requests.push(m0.and_then(Result::ok));
                 Ok(())
             }
             Fields::Sopp { .. } => Ok(()),
@@ -15900,6 +15914,7 @@ impl<'a> Lower<'a> {
             if let Some(n) = written {
                 let n = self.s.m.i32(n);
                 let past = self.s.m.cmp(c, pred::IUGE, i, n);
+                self.s.mesh_counts.vertex_bounds.push(past);
                 culled = self.s.m.bin(c, Bin::Or, culled, past);
             }
             *slot = i;
