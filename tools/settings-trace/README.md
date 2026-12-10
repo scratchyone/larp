@@ -16,3 +16,9 @@ list and the frame-reset callback list are all derived from the exe at run time.
 pointers, memory accesses through them, uses of loaded values: table lookups,
 compares/clamps, stores to globals, call arguments; interprocedural with a call
 depth bound). Outputs contain game data and stay private.
+
+Most render code reads the block through the manager's getter (often devirtualized:
+compare the vtable slot against the getter, then call it, plus +0x450 for the system
+part). `getter_trace.py --exe <exe> --trace trace.pkl` finds those getters and
+traces their callers. `EXE=<exe> python window.py <func>@<addr> ...` prints an
+annotated window around a reader (rdata constants are shown inline).
