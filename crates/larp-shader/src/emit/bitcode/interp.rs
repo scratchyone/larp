@@ -186,6 +186,9 @@ pub(crate) struct Thread {
     pub threads: [u32; 3],
     /// User-data dwords by index: what a read of them gives.
     pub user: Vec<(u32, u32)>,
+    /// A vertex program's `SV_VertexID` (input element 0): what an
+    /// integer input read gives.
+    pub vertex: Option<u32>,
 }
 
 /// The handle of the user-data buffer while a [`Thread`] runs.
@@ -667,6 +670,7 @@ impl Machine<'_> {
         let arg = |s: &mut Self, k: usize| s.get(args[k]).s();
         let [x, y, _] = t.threads;
         match short {
+            "loadInput.i32" if t.vertex.is_some() => return Val::S(u64::from(t.vertex.unwrap_or(0))),
             "groupId.i32" => return Val::S(u64::from(t.group[arg(self, 1) as usize])),
             "flattenedThreadIdInGroup.i32" => return Val::S(u64::from(t.flat)),
             "waveGetLaneIndex" => return Val::S(u64::from(t.flat & 31)),
@@ -992,6 +996,11 @@ pub(crate) fn run_narrow(m: &Module, seed: u64, limit: usize, narrow: u64) -> Re
 /// [`run`] as compute thread `thread`: its ids and user-data dwords are what `thread` says.
 pub(crate) fn run_thread(m: &Module, seed: u64, limit: usize, thread: Thread) -> Record {
     run_with(m, seed, limit, !0, Some(thread))
+}
+
+/// [`run_thread`] with made-up values cut to the bits of `narrow` ([`run_narrow`]).
+pub(crate) fn run_thread_narrow(m: &Module, seed: u64, limit: usize, narrow: u64, thread: Thread) -> Record {
+    run_with(m, seed, limit, narrow, Some(thread))
 }
 
 fn run_with(m: &Module, seed: u64, limit: usize, narrow: u64, thread: Option<Thread>) -> Record {

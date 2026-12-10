@@ -44,7 +44,7 @@ const MAX_DEPTH: u32 = 96;
 const GROUP_SHARED_BARRIER: u32 = 1 | 8;
 
 /// What the lowering of a mesh program leaves for [`Module::exact_mesh_counts`].
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(crate) struct MeshCounts {
     /// Each output allocation request lowered.
     pub requests: Vec<Request>,

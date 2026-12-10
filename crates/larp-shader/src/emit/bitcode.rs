@@ -30,6 +30,8 @@ mod native16_tests;
 #[cfg(test)]
 mod mesh_counts_tests;
 #[cfg(test)]
+mod mesh_split_tests;
+#[cfg(test)]
 mod scev_tests;
 #[cfg(test)]
 mod dxc_tests;
