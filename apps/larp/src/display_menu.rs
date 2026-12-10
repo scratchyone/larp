@@ -26,6 +26,7 @@ const SYNTH_HASH_END: u32 = SYNTH_HASH_BASE + 0x0100;
 /// The PC tab's groups, in order: group `i`'s header is text hash
 /// `SYNTH_HASH_BASE + i`.
 const GROUPS: &[&str] = &[
+    "AUTO QUALITY",
     "UPSCALING",
     "FRAME GENERATION",
     "OUTPUT",
@@ -75,24 +76,27 @@ const fn step(key: &'static str, group: u8) -> DisplayEntry {
 /// Every row of the PC tab, by group: larp's tested options, then the
 /// title's own quality fields whose effect HOME-3013 read in the code.
 const DISPLAY_ENTRIES: &[DisplayEntry] = &[
-    step("upscaler", 0),
-    step("upscaler_mode", 0),
-    step("upscaler_sharpening", 0),
-    step("ray_reconstruction", 0),
-    step("scaling_mode", 0),
-    step("frame_generation", 1),
-    step("frame_generation_mode", 1),
-    step("frame_generation_target", 1),
-    step("frame_generator", 1),
-    step("reflex", 1),
-    step("frame_rate", 2),
-    step("sync_interval", 2),
-    step("resolution", 2),
-    step("exposure", 2),
-    step("hud_placement", 2),
-    step("hud_scale", 2),
-    step("taa", 3),
-    step("texture_detail", 3),
+    // HOME-3099's rows: shown once its `Setting`s are in the build.
+    step("auto_quality", 0),
+    step("auto_quality_target", 0),
+    step("upscaler", 1),
+    step("upscaler_mode", 1),
+    step("upscaler_sharpening", 1),
+    step("ray_reconstruction", 1),
+    step("scaling_mode", 1),
+    step("frame_generation", 2),
+    step("frame_generation_mode", 2),
+    step("frame_generation_target", 2),
+    step("frame_generator", 2),
+    step("reflex", 2),
+    step("frame_rate", 3),
+    step("sync_interval", 3),
+    step("resolution", 3),
+    step("exposure", 3),
+    step("hud_placement", 3),
+    step("hud_scale", 3),
+    step("taa", 4),
+    step("texture_detail", 4),
     DisplayEntry {
         key: "motion_blur",
         kind: WidgetKind::Toggle {
@@ -100,23 +104,23 @@ const DISPLAY_ENTRIES: &[DisplayEntry] = &[
             on_idx: 2,
             default_on: true,
         },
-        group: 3,
+        group: 4,
     },
-    step("motion_blur_limit", 3),
-    step("motion_blur_scale", 3),
-    step("directional_shadow_quality", 4),
-    step("local_shadow_quality", 4),
-    step("rt_directional_shadows", 4),
-    step("rt_local_shadows", 4),
-    step("global_illumination_quality", 4),
-    step("bvh_quality", 4),
-    step("reflection_quality", 4),
-    step("volumetrics_lighting_quality", 4),
-    step("tree_quality", 4),
-    step("texture_level_bias", 4),
-    step("first_person", 5),
-    step("nvapi_cvv", 5),
-    step("language", 5),
+    step("motion_blur_limit", 4),
+    step("motion_blur_scale", 4),
+    step("directional_shadow_quality", 5),
+    step("local_shadow_quality", 5),
+    step("rt_directional_shadows", 5),
+    step("rt_local_shadows", 5),
+    step("global_illumination_quality", 5),
+    step("bvh_quality", 5),
+    step("reflection_quality", 5),
+    step("volumetrics_lighting_quality", 5),
+    step("tree_quality", 5),
+    step("texture_level_bias", 5),
+    step("first_person", 6),
+    step("nvapi_cvv", 6),
+    step("language", 6),
 ];
 
 struct ItemSpec {
@@ -848,6 +852,9 @@ unsafe extern "C" fn hook_load_category(list: *mut c_void, tab_id: *const u32) {
             std::mem::transmute(st.base + st.meta.find_or_create_group);
         let mut added = 0u32;
         for g in 0..GROUPS.len() {
+            if !st.items.iter().any(|it| usize::from(it.group) == g) {
+                continue;
+            }
             let desc = [SYNTH_HASH_BASE + g as u32, 0u32];
             let grp = find_or_create(list, &desc);
             if grp.is_null() {
@@ -899,7 +906,9 @@ mod tests {
         larp_core::i18n::set_language(Some("en"));
         let (texts, items) = build_catalog();
         larp_core::i18n::set_language(Some(prev));
-        assert_eq!(items.len(), DISPLAY_ENTRIES.len());
+        let present = DISPLAY_ENTRIES.iter().filter(|e| SETTINGS.iter().any(|s| s.key == e.key)).count();
+        assert_eq!(items.len(), present);
+        assert!(present + 2 >= DISPLAY_ENTRIES.len(), "only the auto-quality rows may be absent");
         assert!(texts.contains_key(&GROUP_HASH));
         for item in &items {
             let label = texts.get(&item.label_hash).expect("label registered");
