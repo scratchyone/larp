@@ -279,7 +279,7 @@ pub(crate) fn init() {
         r.finish();
         // `LARP_REPLAY_ORACLE=<first>:<end>`: the golden oracle of those
         // frames (as `larp replay` writes it), into `<dir>/golden`;
-        // `LARP_REPLAY_ORACLE=window`: of the window's frames, once it opens.
+        // `LARP_REPLAY_ORACLE=window[:<n>]`: of the window's (first n) frames.
         if let Some(frames) = std::env::var("LARP_REPLAY_ORACLE").ok().and_then(|v| oracle_frames(&v))
             && let Err(e) = bench::start_live(&dir.join("golden"), frames)
         {
@@ -443,14 +443,19 @@ fn route_window_taken() {
     *ROUTE_STARTED.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
-/// `LARP_REPLAY_ORACLE`'s frames: `<first>:<end>`, or `window` (the
-/// window's frames, set when it opens: [`bench::window_opens`]).
-fn oracle_frames(text: &str) -> Option<Option<(u64, u64)>> {
-    if text.trim() == "window" {
-        return Some(None);
+/// `LARP_REPLAY_ORACLE`'s frames: `<first>:<end>`, `window` (the window's
+/// frames, set when it opens: [`bench::window_opens`]) or `window:<n>` (its
+/// first n frames only: each costs a drain and a full read back).
+fn oracle_frames(text: &str) -> Option<bench::LiveFrames> {
+    let text = text.trim();
+    if text == "window" {
+        return Some(bench::LiveFrames::Window { most: None });
+    }
+    if let Some(n) = text.strip_prefix("window:") {
+        return Some(bench::LiveFrames::Window { most: Some(n.trim().parse().ok().filter(|&n| n > 0)?) });
     }
     let (a, b) = text.split_once(':')?;
-    Some(Some((a.trim().parse().ok()?, b.trim().parse().ok()?)))
+    Some(bench::LiveFrames::Range(a.trim().parse().ok()?, b.trim().parse().ok()?))
 }
 
 /// Ends recording at once (the stream failed).

@@ -16296,7 +16296,11 @@ pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
     if crate::regions::touches_taken(src as usize, dst.len()) {
         crate::regions::stale_read(src as usize, dst.len(), std::panic::Location::caller());
     }
-    read_title(src, dst)
+    let read = read_title(src, dst);
+    if read {
+        crate::replay::side::journal_read(src, dst);
+    }
+    read
 }
 
 /// [`read_into`] with no count of reads inside buffers the GPU owns: for
