@@ -11599,11 +11599,17 @@ impl Host {
     /// What host queue `queue`'s clock reads now, the clock its lists'
     /// timestamps are taken from, and its ticks a second.
     pub(crate) fn queue_clock(&self, queue: usize) -> Option<(u64, u64)> {
+        self.queue_calibration(queue).map(|(card, _, hz)| (card, hz))
+    }
+
+    /// [`Host::queue_clock`] with the CPU's clock (QPC) read at the same
+    /// moment: the card's ticks, QPC, and the card's ticks a second.
+    pub(crate) fn queue_calibration(&self, queue: usize) -> Option<(u64, u64, u64)> {
         let (mut card, mut ours) = (0, 0);
         // SAFETY: plain queries of our queue.
         unsafe {
             self.queues[queue].GetClockCalibration(&mut card, &mut ours).ok()?;
-            Some((card, self.queues[queue].GetTimestampFrequency().ok()?))
+            Some((card, ours, self.queues[queue].GetTimestampFrequency().ok()?))
         }
     }
 
@@ -16723,11 +16729,13 @@ impl Meter {
         crate::overlay::perf::frame();
         crate::cardzones::frame();
         crate::gpuprof::frame();
+        crate::gpuprof::export::presented(now);
         crate::shader_reload::frame();
         let elapsed = now.saturating_duration_since(self.since);
         if elapsed < std::time::Duration::from_secs(1) {
             return;
         }
+        crate::gpuprof::second(now);
         let drawn = crate::draw::drawn();
         let frames = f64::from(self.frames);
         let fps = frames / elapsed.as_secs_f64();

@@ -198,6 +198,8 @@ struct Mark {
     info: Option<Box<crate::gpuprof::Info>>,
     /// Of `calls`: those through fallback (old-gen) pipelines, by programs.
     fallback: Vec<(String, u32)>,
+    /// For the capture: the work recorded under it.
+    work: crate::gpuprof::export::Work,
 }
 
 #[derive(Default)]
@@ -373,6 +375,26 @@ fn fallback_call(list: &HostList, p: &crate::pipeline::host::HostPipeline) {
     }
 }
 
+/// After a draw or dispatch was recorded into `list` (its mark taken): the
+/// work it asks for, added to the mark's in a captured recording only.
+#[inline(always)]
+pub(crate) fn work(list: &HostList, work: impl FnOnce() -> crate::gpuprof::export::Work) {
+    if list.zones.capturing.load(Ordering::Relaxed) {
+        add_work(list, work());
+    }
+}
+
+#[cold]
+fn add_work(list: &HostList, work: crate::gpuprof::export::Work) {
+    let mut m = list.zones.marks();
+    if m.capture.is_none() {
+        return;
+    }
+    if let Some(last) = m.marks.last_mut() {
+        last.work.add(&work);
+    }
+}
+
 /// Before title work of kind `name` that no draw or dispatch is (a copy,
 /// a clear, a resolve) is recorded into `list`: a mark of its own, in a
 /// captured recording only.
@@ -434,7 +456,14 @@ fn marked(
         if let Some(last) = m.marks.last_mut() {
             last.calls += calls;
         }
-        m.marks.push(Mark { scope, name, calls: 0, info: info().map(Box::new), fallback: Vec::new() });
+        m.marks.push(Mark {
+            scope,
+            name,
+            calls: 0,
+            info: info().map(Box::new),
+            fallback: Vec::new(),
+            work: Default::default(),
+        });
         return;
     }
     if m.marks.len() == limit() {
@@ -445,7 +474,7 @@ fn marked(
         // SAFETY: an open list and its own heap.
         unsafe { list.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
     }
-    m.marks.push(Mark { scope, name, calls: 0, info: None, fallback: Vec::new() });
+    m.marks.push(Mark { scope, name, calls: 0, info: None, fallback: Vec::new(), work: Default::default() });
 }
 
 /// At the close of `list`, behind everything recorded into it: the last
@@ -907,6 +936,7 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending, what: &'static str) {
                     start: captured[k],
                     end: captured[k + 1],
                     fallback: std::mem::take(&mut mark.fallback),
+                    work: mark.work,
                 }
             })
             .collect();

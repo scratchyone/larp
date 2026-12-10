@@ -511,6 +511,7 @@ mod tests {
             end,
             generation: Some(generation),
             fallback,
+            ..Default::default()
         }
     }
 

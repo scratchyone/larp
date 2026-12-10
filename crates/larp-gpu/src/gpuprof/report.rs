@@ -116,6 +116,8 @@ pub(crate) struct Stretch {
     /// Of `calls`: those through a fallback (old-gen) pipeline, by its
     /// programs (the mark's own, or another's recorded under it).
     pub(crate) fallback: Vec<(String, u32)>,
+    /// The work recorded under the mark (`super::export::Work`).
+    pub(crate) work: super::export::Work,
 }
 
 impl Stretch {
