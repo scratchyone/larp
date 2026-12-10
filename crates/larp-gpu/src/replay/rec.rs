@@ -71,8 +71,14 @@ pub enum Ev {
     Fence = 12,
 }
 
+enum Sink {
+    File(std::io::BufWriter<std::fs::File>),
+    /// `LARP_REPLAY_PACK`: packed as it is written (`super::pack`).
+    Pack(super::pack::Background),
+}
+
 struct Out {
-    file: std::io::BufWriter<std::fs::File>,
+    sink: Sink,
     seq: u64,
     bytes: u64,
 }
@@ -84,21 +90,35 @@ thread_local! {
     static THREAD: u32 = THREADS.fetch_add(1, Ordering::Relaxed) as u32;
 }
 
-/// Opens the stream at `path`.
+/// Opens the stream at `path` (with `LARP_REPLAY_PACK`, packed into
+/// `calls.pack` beside it instead).
 pub fn open(path: &std::path::Path) -> std::io::Result<()> {
-    let mut file = std::io::BufWriter::with_capacity(8 << 20, std::fs::File::create(path)?);
-    file.write_all(MAGIC)?;
-    *OUT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Out { file, seq: 0, bytes: 8 });
+    let sink = if larp_core::switch::on("LARP_REPLAY_PACK") {
+        let file = std::io::BufWriter::with_capacity(8 << 20, std::fs::File::create(path.with_file_name("calls.pack"))?);
+        Sink::Pack(super::pack::Background::new(file, &super::pack::Options::default())?)
+    } else {
+        let mut file = std::io::BufWriter::with_capacity(8 << 20, std::fs::File::create(path)?);
+        file.write_all(MAGIC)?;
+        Sink::File(file)
+    };
+    *OUT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Out { sink, seq: 0, bytes: 8 });
     Ok(())
 }
 
-/// Flushes and closes the stream; the bytes written.
+/// Flushes and closes the stream; the bytes written (as `calls.bin`).
 pub fn close() -> u64 {
     let mut out = OUT.lock().unwrap_or_else(|e| e.into_inner());
     match out.take() {
-        Some(mut o) => {
-            let _ = o.file.flush();
-            o.bytes
+        Some(Out { sink: Sink::File(mut f), bytes, .. }) => {
+            let _ = f.flush();
+            bytes
+        }
+        Some(Out { sink: Sink::Pack(p), bytes, .. }) => {
+            match p.finish() {
+                Ok(stats) => tracing::info!(stats = %stats.text(), "replay capture: packed"),
+                Err(e) => tracing::error!(%e, "replay capture: calls.pack could not be finished"),
+            }
+            bytes
         }
         None => 0,
     }
@@ -178,7 +198,11 @@ impl Rec {
         self.buf[4..12].copy_from_slice(&o.seq.to_le_bytes());
         o.seq += 1;
         o.bytes += self.buf.len() as u64;
-        if let Err(e) = o.file.write_all(&self.buf) {
+        let written = match &mut o.sink {
+            Sink::File(f) => f.write_all(&self.buf),
+            Sink::Pack(p) => p.record(std::mem::take(&mut self.buf)),
+        };
+        if let Err(e) = written {
             tracing::error!(%e, "replay capture: the stream could not be written; the capture ends");
             *out = None;
             super::stop_capturing();

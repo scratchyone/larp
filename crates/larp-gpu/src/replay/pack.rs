@@ -16,8 +16,9 @@
 //! `cache` cells, the least recently sent given up first. The packer looks
 //! things up; the unpacker only follows. Other records are kept as they are.
 //!
-//! The transformed records are cut into blocks (at record boundaries, about
-//! `block` bytes each), and each block is one zstd frame (with its
+//! The transformed records are cut into blocks (at record boundaries, at
+//! about `block` bytes of `calls.bin` or of transformed records, whichever
+//! comes first, so the unpacker's buffers stay small), and each block is one zstd frame (with its
 //! checksum), compressed on worker threads. The unpacker reads ahead:
 //! worker threads decompress blocks, one thread undoes the cells in order,
 //! and the player takes whole blocks of records.
@@ -57,7 +58,8 @@ pub struct Options {
     pub level: i32,
     /// Compressing threads.
     pub threads: usize,
-    /// Bytes of transformed records per block (about).
+    /// Bytes of records per block (about; `calls.bin`'s or transformed,
+    /// whichever fills first).
     pub block: usize,
     /// Cells the shadow keeps (4 KiB each).
     pub cache: u64,
@@ -406,8 +408,6 @@ impl Decoder {
             let n = u32::from_le_bytes(head[8..12].try_into().unwrap()) as usize;
             out.extend_from_slice(&((HEADER + MEM_HEAD + n) as u32).to_le_bytes());
             out.extend_from_slice(&body[..HEADER + MEM_HEAD]);
-            let start = out.len();
-            out.resize(start + n, 0);
             let cells = if n == 0 { 0 } else { (((addr + n as u64 - 1) >> CELL_SHIFT) - (addr >> CELL_SHIFT) + 1) as usize };
             let ops = body.get(HEADER + MEM_HEAD..HEADER + MEM_HEAD + cells).ok_or_else(|| bad("a memory record's ops are cut"))?;
             let copies = ops.iter().filter(|&&o| o == OP_COPY).count();
@@ -415,40 +415,39 @@ impl Decoder {
             let refs = body.get(refs_at..refs_at + copies * 8).ok_or_else(|| bad("a memory record's copies are cut"))?;
             let mut rest = &body[refs_at + copies * 8..];
             let mut refs = refs.chunks_exact(8);
-            let mut k = 0;
+            let mut ops = ops.iter();
             let mut err = None;
-            let dst = &mut out[start..];
             let shadow = &mut self.shadow;
-            pieces(addr, n, |cell, off, len, done| {
+            pieces(addr, n, |cell, off, len, _| {
                 if err.is_some() {
                     return;
                 }
-                let d = &mut dst[done..done + len];
-                match ops[k] {
+                let op = *ops.next().unwrap_or(&u8::MAX);
+                let start = out.len();
+                match op {
                     OP_RAW | OP_XOR => {
-                        if rest.len() < len {
+                        let Some(bytes) = rest.get(..len) else {
                             err = Some("a memory record's bytes are cut");
                             return;
-                        }
-                        d.copy_from_slice(&rest[..len]);
+                        };
+                        out.extend_from_slice(bytes);
                         rest = &rest[len..];
-                        if ops[k] == OP_XOR {
-                            if let Some(c) = shadow.get(cell) {
-                                for (x, y) in d.iter_mut().zip(&c[off..off + len]) {
-                                    *x ^= y;
-                                }
+                        if op == OP_XOR
+                            && let Some(c) = shadow.get(cell)
+                        {
+                            for (x, y) in out[start..].iter_mut().zip(&c[off..off + len]) {
+                                *x ^= y;
                             }
                         }
                     }
-                    OP_SAME => {
-                        if let Some(c) = shadow.get(cell) {
-                            d.copy_from_slice(&c[off..off + len]);
-                        }
-                    }
+                    OP_SAME => match shadow.get(cell) {
+                        Some(c) => out.extend_from_slice(&c[off..off + len]),
+                        None => out.resize(start + len, 0),
+                    },
                     OP_COPY => {
-                        let src = u64::from_le_bytes(refs.next().unwrap().try_into().unwrap());
+                        let src = refs.next().map_or(u64::MAX, |r| u64::from_le_bytes(r.try_into().unwrap()));
                         match shadow.get(src) {
-                            Some(c) => d.copy_from_slice(&c[off..off + len]),
+                            Some(c) => out.extend_from_slice(&c[off..off + len]),
                             None => {
                                 err = Some("a copy names a cell the shadow does not hold");
                                 return;
@@ -460,11 +459,9 @@ impl Decoder {
                         return;
                     }
                 }
-                let op = ops[k];
-                k += 1;
                 let (slot, _) = shadow.write(cell);
                 if op != OP_SAME {
-                    shadow.bytes_mut(slot)[off..off + len].copy_from_slice(d);
+                    shadow.bytes_mut(slot)[off..off + len].copy_from_slice(&out[start..]);
                 }
             });
             if let Some(e) = err {
@@ -587,7 +584,7 @@ impl Packer {
         self.out_bytes += rec.len() as u64;
         self.block_out += rec.len() as u64;
         self.enc.record(rec, &mut self.block);
-        if self.block.len() >= self.opts.block {
+        if self.block_out >= self.opts.block as u64 || self.block.len() >= self.opts.block {
             self.send()?;
         }
         Ok(())
@@ -623,6 +620,39 @@ impl Packer {
         stats.blocks = blocks;
         stats.file_bytes = file_bytes + 4 + 48;
         Ok(stats)
+    }
+}
+
+/// A [`Packer`] on a thread of its own, for the recorder: records are
+/// handed over (at most 64 waiting) and transformed there, so a recording
+/// thread only waits when packing falls behind.
+pub struct Background {
+    tx: Option<SyncSender<Vec<u8>>>,
+    thread: Option<JoinHandle<io::Result<Stats>>>,
+}
+
+impl Background {
+    pub fn new(out: impl Write + Send + 'static, opts: &Options) -> io::Result<Background> {
+        let mut packer = Packer::new(out, opts)?;
+        let (tx, rx) = sync_channel::<Vec<u8>>(64);
+        let thread = std::thread::Builder::new().name("larp-pack-cells".into()).spawn(move || {
+            for rec in rx {
+                packer.record(&rec)?;
+            }
+            packer.finish()
+        })?;
+        Ok(Background { tx: Some(tx), thread: Some(thread) })
+    }
+
+    /// One record of `calls.bin`: its `len` and what follows.
+    pub fn record(&self, rec: Vec<u8>) -> io::Result<()> {
+        self.tx.as_ref().and_then(|t| t.send(rec).ok()).ok_or_else(|| io::Error::other("calls.pack: the packing thread stopped"))
+    }
+
+    /// Packs what is left and writes the trailer.
+    pub fn finish(mut self) -> io::Result<Stats> {
+        drop(self.tx.take());
+        self.thread.take().map_or_else(|| Err(io::Error::other("calls.pack: finished twice")), |t| t.join().map_err(|_| io::Error::other("calls.pack: the packing thread panicked"))?)
     }
 }
 
@@ -666,11 +696,31 @@ fn bad(what: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, format!("calls.pack: {}", what.into()))
 }
 
+/// A block of whole records from [`Unpacker`]; its buffer goes back to the
+/// unpacker when dropped.
+pub struct Block {
+    bytes: Vec<u8>,
+    back: SyncSender<Vec<u8>>,
+}
+
+impl std::ops::Deref for Block {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl Drop for Block {
+    fn drop(&mut self) {
+        let _ = self.back.try_send(std::mem::take(&mut self.bytes));
+    }
+}
+
 /// Reads a packed stream ahead on threads: yields `calls.bin`'s records
 /// (without its magic) in blocks of whole records, in order. With `verify`,
 /// the last item is an error if the bytes' hash is not the packer's.
 pub struct Unpacker {
-    rx: Receiver<io::Result<Vec<u8>>>,
+    rx: Receiver<io::Result<Block>>,
     threads: Vec<JoinHandle<()>>,
 }
 
@@ -698,7 +748,8 @@ impl Unpacker {
         let job_rx = Arc::new(Mutex::new(job_rx));
         let (raw_tx, raw_rx) = sync_channel::<io::Result<(u64, Vec<u8>, u32)>>(depth);
         let (trailer_tx, trailer_rx) = sync_channel::<io::Result<(u64, Trailer)>>(1);
-        let (out_tx, rx) = sync_channel::<io::Result<Vec<u8>>>(2);
+        let (out_tx, rx) = sync_channel::<io::Result<Block>>(2);
+        let (free_tx, free_rx) = sync_channel::<Vec<u8>>(depth);
         let mut handles = Vec::new();
         let feed_raw = raw_tx.clone();
         handles.push(std::thread::Builder::new().name("larp-unpack-read".into()).spawn(move || {
@@ -773,7 +824,9 @@ impl Unpacker {
             let mut held = BTreeMap::new();
             let run = |held: &mut BTreeMap<u64, (Vec<u8>, u32)>, next: &mut u64, records: &mut u64, bytes: &mut u64, hash: &mut Option<blake3::Hasher>, dec: &mut Decoder| -> io::Result<bool> {
                 while let Some((packed, out_len)) = held.remove(next) {
-                    let mut out = Vec::with_capacity(out_len as usize);
+                    let mut out = free_rx.try_recv().unwrap_or_default();
+                    out.clear();
+                    out.reserve(out_len as usize);
                     *records += dec.block(&packed, &mut out)?;
                     if out.len() != out_len as usize {
                         return Err(bad(format!("block {next} unpacked to {} bytes, not {out_len}", out.len())));
@@ -783,7 +836,7 @@ impl Unpacker {
                         h.update(&out);
                     }
                     *next += 1;
-                    if out_tx.send(Ok(out)).is_err() {
+                    if out_tx.send(Ok(Block { bytes: out, back: free_tx.clone() })).is_err() {
                         return Ok(false);
                     }
                     let _ = ticket_tx.send(());
@@ -832,8 +885,8 @@ impl Unpacker {
 }
 
 impl Iterator for Unpacker {
-    type Item = io::Result<Vec<u8>>;
-    fn next(&mut self) -> Option<io::Result<Vec<u8>>> {
+    type Item = io::Result<Block>;
+    fn next(&mut self) -> Option<io::Result<Block>> {
         self.rx.recv().ok()
     }
 }
@@ -936,7 +989,7 @@ mod tests {
         assert_eq!(stats.file_bytes, std::fs::metadata(dir.join("calls.pack")).unwrap().len());
         let mut back = STREAM_MAGIC.to_vec();
         for b in Unpacker::open(&dir.join("calls.pack"), threads, true).unwrap() {
-            back.extend(b.unwrap());
+            back.extend_from_slice(&b.unwrap());
         }
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(back == s, "unpacked stream differs");
@@ -952,6 +1005,27 @@ mod tests {
         // A shadow too small for the pages: cells are given up and sent again.
         roundtrip(&Options { level: 1, threads: 1, block: 1 << 20, cache: 5 }, 1);
         roundtrip(&Options { level: 1, threads: 2, block: 1, cache: 17 }, 4);
+    }
+
+    #[test]
+    fn the_recorders_packer_packs_the_same() {
+        let path = std::env::temp_dir().join(format!("larp-pack-bg-{}.pack", std::process::id()));
+        let s = stream();
+        let bg = Background::new(io::BufWriter::new(std::fs::File::create(&path).unwrap()), &Options { block: 70_000, threads: 2, ..Options::default() }).unwrap();
+        let mut at = STREAM_MAGIC.len();
+        while at < s.len() {
+            let n = 4 + u32::from_le_bytes(s[at..at + 4].try_into().unwrap()) as usize;
+            bg.record(s[at..at + n].to_vec()).unwrap();
+            at += n;
+        }
+        let stats = bg.finish().unwrap();
+        let mut back = STREAM_MAGIC.to_vec();
+        for b in Unpacker::open(&path, 2, true).unwrap() {
+            back.extend_from_slice(&b.unwrap());
+        }
+        assert_eq!(stats.file_bytes, std::fs::metadata(&path).unwrap().len());
+        std::fs::remove_file(&path).unwrap();
+        assert!(back == s, "unpacked stream differs");
     }
 
     #[test]

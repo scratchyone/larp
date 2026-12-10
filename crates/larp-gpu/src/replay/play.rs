@@ -615,7 +615,7 @@ pub fn apply_run_settings(dir: &std::path::Path) -> anyhow::Result<Vec<String>> 
     use std::io::Read;
     let path = super::pack::stream_path(dir);
     let head = if super::pack::is_packed(&path) {
-        let first = super::pack::Unpacker::open(&path, 1, false)?.next().transpose()?.unwrap_or_default();
+        let first = super::pack::Unpacker::open(&path, 1, false)?.next().transpose()?.map(|b| b.to_vec()).unwrap_or_default();
         [rec::MAGIC.as_slice(), &first].concat()
     } else {
         let mut head = vec![0u8; 1 << 20];
