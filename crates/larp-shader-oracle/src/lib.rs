@@ -55,6 +55,8 @@ pub const FLOAT_MODE: u8 = 0xc0;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Config {
+    /// MODE[7:0] at entry ([`FLOAT_MODE`] on the console).
+    pub float_mode: u8,
     pub dx10_clamp: bool,
     pub ieee: bool,
     /// Instructions one wave may run before the world is given up.
@@ -64,7 +66,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         // DX10_CLAMP = 1, IEEE = 0: HOME-2982's stated (unmeasured) assumption.
-        Config { dx10_clamp: true, ieee: false, max_steps: 20_000_000 }
+        Config { float_mode: FLOAT_MODE, dx10_clamp: true, ieee: false, max_steps: 20_000_000 }
     }
 }
 
@@ -472,7 +474,7 @@ pub fn run(p: &NativeProgram, world: &WorldFiles, cfg: &Config) -> Result<Outcom
     }
     let waves_per_group = flat.div_ceil(lanes);
     let nvgpr = (p.vgprs as usize).max(tid_comps).max(1);
-    let mode = rdna2_sem::mode::initial(FLOAT_MODE, cfg.dx10_clamp, cfg.ieee);
+    let mode = rdna2_sem::mode::initial(cfg.float_mode, cfg.dx10_clamp, cfg.ieee);
 
     init.inexact.clear();
     INIT.with(|i| *i.borrow_mut() = init);

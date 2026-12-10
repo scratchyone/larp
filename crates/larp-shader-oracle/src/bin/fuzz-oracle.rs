@@ -1,4 +1,4 @@
-//! `fuzz-oracle DIR --corpus C [--jobs N] [--only NAME]`
+//! `fuzz-oracle DIR --corpus C [--jobs N] [--only NAME] [--float-mode HEX] [--ieee 0|1] [--dx10-clamp 0|1]`
 //!
 //! The console-semantics oracle for `fuzz-diff exec --oracle DIR`: for each
 //! world `DIR/<program>/s<seed>/` (written by `fuzz-diff world`), runs the
@@ -124,6 +124,11 @@ fn main() {
             "--jobs" => jobs = v().parse().unwrap_or_else(|_| die("--jobs N")),
             "--only" => only = Some(v()),
             "--ieee" => cfg.ieee = v() == "1",
+            // A host's float rules instead of the console's (0xf0 keeps every denormal),
+            // to tell a host-model difference from a wrong oracle setup.
+            "--float-mode" => {
+                cfg.float_mode = u8::from_str_radix(v().trim_start_matches("0x"), 16).unwrap_or_else(|_| die("--float-mode HEX"))
+            }
             "--dx10-clamp" => cfg.dx10_clamp = v() == "1",
             "--max-steps" => cfg.max_steps = v().parse().unwrap_or_else(|_| die("--max-steps N")),
             a if !a.starts_with("--") && dir.is_none() => {
