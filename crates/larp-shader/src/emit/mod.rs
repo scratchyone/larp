@@ -233,6 +233,9 @@ pub fn loop_report() -> bool {
 ///   67108864 mesh output counts: a mesh program declares the counts its
 ///   allocation request asks for instead of its maxima, where every thread
 ///   computes the request the same (writes past them are skipped).
+///   134217728 title memory read field by field: page lookups of the fields
+///   of an aligned node as one lookup, the paths of reads that cannot cross
+///   a page left out, and a page fault noted again noted once.
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).

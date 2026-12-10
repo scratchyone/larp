@@ -90,6 +90,7 @@ mod guarded_facts;
 mod mesh_counts;
 mod mesh_pso;
 mod msps;
+mod pages;
 
 pub(crate) use mesh_counts::MeshCounts;
 
@@ -216,6 +217,13 @@ pub const WIDEN_LOADS: u32 = 33_554_432;
 /// only the primitives declared (`mesh_counts`). Runs on the module as the
 /// lowering made it, before the other passes.
 pub const MESH_COUNTS: u32 = 67_108_864;
+/// Title memory read field by field (`pages`): with low bits of an address
+/// known zero (an aligned node), the page numbers and carries of its fields'
+/// addresses are those of one address, so their directory lookups and
+/// handles are one value, reads that cannot cross a page skip the crossing
+/// paths, and a page fault noted again under the same condition is noted
+/// once.
+pub const PAGES: u32 = 134_217_728;
 /// The passes over the module.
 pub const MODULE: u32 = DEAD
     | FOLD
@@ -239,7 +247,8 @@ pub const MODULE: u32 = DEAD
     | MS_PS_REMAT
     | MS_PS_UNIFORM
     | WIDEN_LOADS
-    | MESH_COUNTS;
+    | MESH_COUNTS
+    | PAGES;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST | F16_HW_NEAREST | NATIVE_BFE | NATIVE_16BIT;
 
@@ -735,6 +744,10 @@ impl Module {
             let cfg = passes & CFG != 0 && passes & FOLD != 0;
             for _ in 0..if cfg { 6 } else { 4 } {
                 let mut changed = self.merge(passes & !WRAP);
+                if passes & PAGES != 0 && passes & FOLD != 0 {
+                    changed |= self.fold_aligned_pages();
+                    changed |= self.drop_repeated_fault_stores();
+                }
                 if mesh_pso_opt {
                     changed |= self.narrow_packed_i64_eq();
                     changed |= self.eliminate_zombie_waterfall_loops();
