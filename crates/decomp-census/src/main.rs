@@ -39,7 +39,7 @@ struct Row {
     error: String,
     attr: Vec<(String, &'static str, String, u32)>,
     lifted: String,
-    slice: u64,
+    slice: [u64; 256],
     ops: HashMap<&'static str, u32>,
 }
 
@@ -166,7 +166,7 @@ fn main() {
                     #[cfg(feature = "attrib")]
                     let slice = larp_shader::emit::attrib::take_slice();
                     #[cfg(not(feature = "attrib"))]
-                    let slice = 0u64;
+                    let slice = [0u64; 256];
                     #[cfg(not(feature = "attrib"))]
                     let attr: Vec<(String, &'static str, String, u32)> = Vec::new();
                     let (dxil_bytes, error) = match r {
@@ -233,7 +233,7 @@ fn main() {
             r.ms,
             (r.dxil_ins as f64).powf(1.12),
             r.error,
-            r.slice
+            r.slice.iter().sum::<u64>()
         )
         .unwrap();
         for role in roles {
@@ -262,6 +262,20 @@ fn main() {
         writeln!(f, "stage,console_op,role,dxil_kind,dxil_ins").unwrap();
         for ((s, op, role, kind), n) in v {
             writeln!(f, "{s},{op},{role},{kind},{n}").unwrap();
+        }
+        let mut sl: HashMap<(&str, &str), u64> = HashMap::new();
+        for r in rows.iter().filter(|r| r.error.is_empty()) {
+            for (k, &n) in r.slice.iter().enumerate().filter(|x| *x.1 > 0) {
+                let role = if k == 255 { "opt_created" } else { roles[k] };
+                *sl.entry((&r.stage, role)).or_default() += n;
+            }
+        }
+        let mut v: Vec<_> = sl.into_iter().collect();
+        v.sort();
+        let mut f = std::fs::File::create(out.join("invariant_slice_roles.csv")).unwrap();
+        writeln!(f, "stage,role,dxil_ins_in_invariant_slice").unwrap();
+        for ((s, role), n) in v {
+            writeln!(f, "{s},{role},{n}").unwrap();
         }
         let mut v: Vec<_> = opc.into_iter().collect();
         v.sort();

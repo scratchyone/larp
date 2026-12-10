@@ -1176,12 +1176,13 @@ impl Module {
                 }
             }
         }
-        let mut slice = 0u64;
+        let mut slice = [0u64; 256];
         while let Some(i) = stack.pop() {
             if std::mem::replace(&mut seen[i as usize], true) {
                 continue;
             }
-            slice += 1;
+            let tag = self.tags.get(i as usize).copied().unwrap_or(super::attrib::UNTAGGED);
+            slice[if tag == super::attrib::UNTAGGED { 255 } else { (tag & 0xFF) as usize }] += 1;
             let mut push = |v: &V| {
                 if let V::Inst(j) = v {
                     stack.push(*j);
