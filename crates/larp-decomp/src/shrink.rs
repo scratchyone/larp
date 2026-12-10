@@ -566,7 +566,7 @@ pub fn branch_facts(br: &mut Bridge<'_>) -> usize {
                     Some(true) => Some(a),
                     Some(false) => Some(d),
                     None if a == d => Some(a),
-                    None => None,
+                    None => nan_select(&s.funcs, &s.consts, &insts, c, a, d),
                 },
                 _ => None,
             };
@@ -763,4 +763,68 @@ pub fn if_convert(br: &mut Bridge<'_>) -> usize {
         br.replace_code(insts, blocks);
     }
     done
+}
+
+/// `select(x is NaN, p, q)` is `q` when `p` and `q` are the same number for a NaN `x`:
+/// both are made of `x`, constants and DXIL FMin/FMax (IEEE minNum/maxNum: a NaN operand
+/// gives the other), and evaluating them with `x` NaN gives the same non-NaN bits without
+/// ever comparing two zeros of different signs (FMin/FMax leave that order to the driver).
+/// Today's med3 with two constant bounds is such a select: its NaN path is the bound the
+/// clamp itself gives a NaN.
+fn nan_select(funcs: &[larp_shader::emit::decomp_bridge::FuncDef], consts: &[(u32, ConstDef)], insts: &[InstDef], c: Val, p: Val, q: Val) -> Option<Val> {
+    let Val::Inst(ci) = c else { return None };
+    // fcmp uno x, x (8) or fcmp une x, x (14)
+    let x = match insts[ci as usize].op {
+        OpDef::Cmp(8 | 14, a, b) if a == b => a,
+        _ => return None,
+    };
+    fn eval(funcs: &[larp_shader::emit::decomp_bridge::FuncDef], consts: &[(u32, ConstDef)], insts: &[InstDef], x: Val, v: Val, depth: u32) -> Option<Option<u32>> {
+        // Some(None) = NaN, Some(Some(bits)) = a number, None = unknown
+        if v == x {
+            return Some(None);
+        }
+        match v {
+            Val::Const(k) => match consts.get(k as usize) {
+                Some((_, ConstDef::Float(b))) if f32::from_bits(*b).is_subnormal() => None,
+                Some((_, ConstDef::Float(b))) => Some(if f32::from_bits(*b).is_nan() { None } else { Some(*b) }),
+                _ => None,
+            },
+            Val::Inst(i) if depth > 0 => {
+                let OpDef::Call(f, args) = &insts[i as usize].op else { return None };
+                if !funcs.get(*f as usize).is_some_and(|f| f.name == "dx.op.binary.f32") || args.len() != 3 {
+                    return None;
+                }
+                let op = match args[0] {
+                    Val::Const(k) => match consts.get(k as usize) {
+                        Some((_, ConstDef::Int(o))) => *o,
+                        _ => return None,
+                    },
+                    _ => return None,
+                };
+                if op != 35 && op != 36 {
+                    return None;
+                }
+                let a = eval(funcs, consts, insts, x, args[1], depth - 1)?;
+                let b = eval(funcs, consts, insts, x, args[2], depth - 1)?;
+                Some(match (a, b) {
+                    (None, None) => None,
+                    (None, Some(y)) | (Some(y), None) => Some(y),
+                    (Some(y), Some(z)) => {
+                        let (fy, fz) = (f32::from_bits(y), f32::from_bits(z));
+                        if fy == 0.0 && fz == 0.0 && y != z {
+                            return None;
+                        }
+                        Some(if (op == 35) == (fy >= fz) { y } else { z })
+                    }
+                })
+            }
+            _ => None,
+        }
+    }
+    let a = eval(funcs, consts, insts, x, p, 6)?;
+    let b = eval(funcs, consts, insts, x, q, 6)?;
+    match (a, b) {
+        (Some(y), Some(z)) if y == z => Some(q),
+        _ => None,
+    }
 }
