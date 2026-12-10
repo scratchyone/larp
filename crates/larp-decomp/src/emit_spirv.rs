@@ -2704,6 +2704,7 @@ pub fn emit_compute(f: &Function, setup: ComputeSetup, opts: Options) -> Result<
     let mut m = Builder::new();
     m.capability(1); // Shader
     m.capability(5347); // PhysicalStorageBufferAddresses (the memory model names it)
+    m.capability(61); // GroupNonUniform (the SubgroupLocalInvocationId builtin is declared)
     m.memory_model(5348, 1); // PhysicalStorageBuffer64, GLSL450
     let glsl = m.glsl();
     let void = m.type_void();
