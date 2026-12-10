@@ -114,6 +114,8 @@ pub(crate) struct SplitHost {
     pub(crate) cs_root_unk: Option<windows::core::IUnknown>,
     pub(crate) mirrored: u32,
     pub(crate) out_param: u32,
+    /// The graphics root signature's parameters.
+    pub(crate) params: u32,
     /// The triangle slots a group writes.
     pub(crate) max_prims: u32,
 }
@@ -162,56 +164,6 @@ pub(crate) enum Mirror<'a> {
     Table(u64),
 }
 
-/// Records a split mesh dispatch of `x` groups into `l`, whose graphics
-/// bind point has the split's graphics pipeline, root signature and
-/// arguments set: the index program (`cs` under `cs_root`) with `args` at
-/// its parameters `0..`, the index place at `gpu` as its root UAV
-/// `out_param`, `Dispatch(x, 1, 1)`; `between` (the barrier from its
-/// writes to the index fetch); then `gfx` set again and `count` 32-bit
-/// indices drawn from the place as a triangle list.
-///
-/// # Safety
-/// An open direct list; live pipelines and root signatures whose
-/// parameters `args` fit; `gpu` a place of `count` indices (rounded to
-/// 256 bytes) the list owns.
-#[allow(clippy::too_many_arguments)]
-pub(crate) unsafe fn record<'a>(
-    l: &ID3D12GraphicsCommandList,
-    cs_root: &ID3D12RootSignature,
-    cs: &ID3D12PipelineState,
-    gfx: &ID3D12PipelineState,
-    args: impl Iterator<Item = Mirror<'a>>,
-    out_param: u32,
-    (x, count, gpu): (u32, u32, u64),
-    between: impl FnOnce(),
-) {
-    // SAFETY: the caller's.
-    unsafe {
-        l.SetComputeRootSignature(cs_root);
-        l.SetPipelineState(cs);
-        for (i, a) in args.enumerate() {
-            let i = i as u32;
-            match a {
-                Mirror::Constants(words) => l.SetComputeRoot32BitConstants(i, words.len() as u32, words.as_ptr().cast(), 0),
-                Mirror::Srv(v) => l.SetComputeRootShaderResourceView(i, v),
-                Mirror::Cbv(v) => l.SetComputeRootConstantBufferView(i, v),
-                Mirror::Uav(v) => l.SetComputeRootUnorderedAccessView(i, v),
-                Mirror::Table(v) => l.SetComputeRootDescriptorTable(i, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: v }),
-            }
-        }
-        l.SetComputeRootUnorderedAccessView(out_param, gpu);
-        l.Dispatch(x, 1, 1);
-    }
-    between();
-    // SAFETY: the caller's.
-    unsafe {
-        l.SetPipelineState(gfx);
-        l.IASetIndexBuffer(Some(&index_view(gpu, count)));
-        l.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        l.DrawIndexedInstanced(count, 1, 0, 0, 0);
-    }
-}
-
 /// The root parameter visibility a mesh program's parameter takes in the
 /// split's graphics root signature: the vertex stage's for the mesh
 /// stage's, others as they were.
@@ -226,6 +178,352 @@ pub(crate) fn null_blend(mut blend: D3D12_BLEND_DESC) -> D3D12_BLEND_DESC {
         rt.RenderTargetWriteMask = 0;
     }
     blend
+}
+
+/// A mesh pipeline with a split, held by a segment entry until the segment
+/// is recorded.
+pub(crate) struct Held(pub(crate) std::sync::Arc<crate::pipeline::host::HostPipeline>);
+
+// SAFETY: a host pipeline is not changed after it is made, and its D3D12
+// objects (pipelines, root signatures and their `IUnknown`s) are
+// free-threaded; the segment that holds it is used under its list's lock.
+unsafe impl Send for Held {}
+// SAFETY: as above.
+unsafe impl Sync for Held {}
+
+/// Split dispatches a segment holds at most before it is recorded.
+pub(crate) const SEGMENT_DRAWS: usize = 1024;
+/// Index bytes a segment holds at most before it is recorded.
+pub(crate) const SEGMENT_BYTES: u64 = 64 << 20;
+
+/// What a split mesh dispatch does with the open segment
+/// ([`boundary`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Boundary {
+    /// Joins the segment.
+    Defer,
+    /// The segment is recorded first, then the dispatch opens a new one.
+    FlushThenDefer,
+    /// The segment is recorded first, then the dispatch is recorded alone
+    /// (a segment of one).
+    Alone,
+}
+
+/// What [`boundary`] looks at for a split mesh dispatch.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct DrawFacts {
+    /// The open segment is another host list's (a cut list's).
+    pub(crate) other_list: bool,
+    /// The descriptor heaps change at this dispatch: the segment's tables
+    /// are the heaps the list has now.
+    pub(crate) heaps_change: bool,
+    /// Work of the layer's own left the list with state of its own.
+    pub(crate) pass_state_left: bool,
+    /// A query is open: its draws stay where the title put them.
+    pub(crate) queries_open: bool,
+    /// A stage of the split's graphics pipeline can store to memory: the
+    /// index programs of the dispatches after it, recorded ahead of it,
+    /// would not see its writes.
+    pub(crate) stores: bool,
+    /// Diagnostics, which note each draw where it is recorded.
+    pub(crate) diagnostics: bool,
+    pub(crate) segment_draws: usize,
+    pub(crate) segment_bytes: u64,
+    /// The dispatch's own index bytes.
+    pub(crate) bytes: u64,
+}
+
+/// The segment rule: a split mesh dispatch joins the open segment unless
+/// something between the segment's dispatches and it, or it itself, makes
+/// recording its index program ahead of the dispatches before it (or theirs
+/// ahead of their draws) change what the card does. Everything that is not
+/// a split mesh dispatch (barriers, copies, clears, resolves, dispatches,
+/// other draws, indirect executions, state setters, the list's close or
+/// cut) records the segment first ([`crate::draw::State::flush_batch`]).
+pub(crate) fn boundary(f: DrawFacts) -> Boundary {
+    if f.queries_open || f.stores || f.diagnostics {
+        return Boundary::Alone;
+    }
+    let full = f.segment_draws >= SEGMENT_DRAWS || f.segment_bytes.saturating_add(f.bytes) > SEGMENT_BYTES;
+    if f.segment_draws > 0 && (f.other_list || f.heaps_change || f.pass_state_left || full) {
+        return Boundary::FlushThenDefer;
+    }
+    Boundary::Defer
+}
+
+/// A root argument a split dispatch's graphics bind point had, kept for
+/// its draw (and, for the mesh program's parameters, its index program).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Saved {
+    Unknown,
+    /// Words `start..start + len` of the segment's words.
+    Constants { start: u32, len: u32 },
+    Srv(u64),
+    Cbv(u64),
+    Uav(u64),
+    Table(u64),
+}
+
+/// One split mesh dispatch of a segment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Entry {
+    /// Identities (addresses) of its split's objects, to set each only when
+    /// it changes.
+    pub(crate) gfx_root: usize,
+    pub(crate) gfx: usize,
+    pub(crate) cs_root: usize,
+    pub(crate) cs: usize,
+    pub(crate) mirrored: u32,
+    pub(crate) out_param: u32,
+    pub(crate) x: u32,
+    pub(crate) count: u32,
+    /// Its index place: bytes from the segment's place's start.
+    pub(crate) at: u64,
+    /// Its arguments: the segment's saved `args`.
+    pub(crate) args: std::ops::Range<usize>,
+}
+
+/// Split mesh dispatches whose index programs are recorded together,
+/// behind one barrier, before their draws.
+#[derive(Debug, Default)]
+pub(crate) struct Segment {
+    pub(crate) list_id: u64,
+    pub(crate) entries: Vec<Entry>,
+    pub(crate) saved: Vec<Saved>,
+    pub(crate) words: Vec<u32>,
+    /// Index bytes of its places, each a multiple of 256.
+    pub(crate) bytes: u64,
+}
+
+/// One call of a segment's recording ([`Segment::plan`]); `e` is the entry
+/// whose objects or arguments it sets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Cmd {
+    ComputeRoot(usize),
+    ComputePipeline(usize),
+    ComputeArg { e: usize, param: u32, arg: Saved },
+    /// The entry's index place as its root UAV `param`.
+    ComputeOut { e: usize, param: u32, at: u64 },
+    Dispatch { x: u32 },
+    /// From the index programs' writes to the index fetch.
+    Barrier,
+    /// The segment's place as the index buffer, 32-bit indices, triangle list.
+    Indices { bytes: u64 },
+    GraphicsRoot(usize),
+    GraphicsPipeline(usize),
+    GraphicsArg { e: usize, param: u32, arg: Saved },
+    Draw { count: u32, start: u32 },
+}
+
+impl Segment {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.list_id = 0;
+        self.entries.clear();
+        self.saved.clear();
+        self.words.clear();
+        self.bytes = 0;
+    }
+
+    /// Adds a dispatch whose arguments are `args` (each the kind, value
+    /// and words as `crate::draw`'s `Sent` has them; `None` not known).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn push<'a>(
+        &mut self,
+        list_id: u64,
+        ids: [usize; 4],
+        (mirrored, out_param): (u32, u32),
+        (x, count, bytes): (u32, u32, u64),
+        args: impl Iterator<Item = Option<Mirror<'a>>>,
+    ) {
+        self.list_id = list_id;
+        let start = self.saved.len();
+        for a in args {
+            let saved = match a {
+                None => Saved::Unknown,
+                Some(Mirror::Constants(w)) => {
+                    let at = self.words.len() as u32;
+                    self.words.extend_from_slice(w);
+                    Saved::Constants { start: at, len: w.len() as u32 }
+                }
+                Some(Mirror::Srv(v)) => Saved::Srv(v),
+                Some(Mirror::Cbv(v)) => Saved::Cbv(v),
+                Some(Mirror::Uav(v)) => Saved::Uav(v),
+                Some(Mirror::Table(v)) => Saved::Table(v),
+            };
+            self.saved.push(saved);
+        }
+        let [gfx_root, gfx, cs_root, cs] = ids;
+        self.entries.push(Entry {
+            gfx_root,
+            gfx,
+            cs_root,
+            cs,
+            mirrored,
+            out_param,
+            x,
+            count,
+            at: self.bytes,
+            args: start..self.saved.len(),
+        });
+        self.bytes += bytes;
+    }
+
+    /// The words of a saved argument (empty for others).
+    pub(crate) fn words(&self, arg: Saved) -> &[u32] {
+        match arg {
+            Saved::Constants { start, len } => &self.words[start as usize..(start + len) as usize],
+            _ => &[],
+        }
+    }
+
+    fn same(&self, a: Saved, b: Saved) -> bool {
+        match (a, b) {
+            (Saved::Constants { .. }, Saved::Constants { .. }) => self.words(a) == self.words(b),
+            _ => a == b,
+        }
+    }
+
+    /// The segment's recording: every index program in the title's order
+    /// (each root signature and pipeline set where it changes, the mesh
+    /// program's arguments of each dispatch, its place), one barrier, the
+    /// index buffer, then every draw in the title's order (root signature
+    /// and pipeline where they change; all known arguments at the first
+    /// draw and after a root signature change, else those that differ from
+    /// the draw before).
+    pub(crate) fn plan(&self) -> Vec<Cmd> {
+        let mut out = Vec::with_capacity(self.entries.len() * 6 + 2);
+        let (mut root, mut pso) = (usize::MAX, usize::MAX);
+        for (i, e) in self.entries.iter().enumerate() {
+            if e.cs_root != root {
+                out.push(Cmd::ComputeRoot(i));
+                root = e.cs_root;
+            }
+            if e.cs != pso {
+                out.push(Cmd::ComputePipeline(i));
+                pso = e.cs;
+            }
+            for (param, &arg) in self.saved[e.args.clone()].iter().enumerate().take(e.mirrored as usize) {
+                if arg != Saved::Unknown {
+                    out.push(Cmd::ComputeArg { e: i, param: param as u32, arg });
+                }
+            }
+            out.push(Cmd::ComputeOut { e: i, param: e.out_param, at: e.at });
+            out.push(Cmd::Dispatch { x: e.x });
+        }
+        if self.entries.is_empty() {
+            return out;
+        }
+        out.push(Cmd::Barrier);
+        out.push(Cmd::Indices { bytes: self.bytes });
+        let (mut root, mut pso) = (usize::MAX, usize::MAX);
+        let mut before: Option<&Entry> = None;
+        for (i, e) in self.entries.iter().enumerate() {
+            let new_root = e.gfx_root != root;
+            if new_root {
+                out.push(Cmd::GraphicsRoot(i));
+                root = e.gfx_root;
+            }
+            if e.gfx != pso {
+                out.push(Cmd::GraphicsPipeline(i));
+                pso = e.gfx;
+            }
+            let prev = before.filter(|_| !new_root).map(|b| &self.saved[b.args.clone()]);
+            for (param, &arg) in self.saved[e.args.clone()].iter().enumerate() {
+                if arg == Saved::Unknown {
+                    continue;
+                }
+                if let Some(prev) = prev
+                    && prev.get(param).is_some_and(|&p| self.same(p, arg))
+                {
+                    continue;
+                }
+                out.push(Cmd::GraphicsArg { e: i, param: param as u32, arg });
+            }
+            out.push(Cmd::Draw { count: e.count, start: (e.at / 4) as u32 });
+            before = Some(e);
+        }
+        out
+    }
+}
+
+/// Sets the saved argument `arg` of `segment` at root parameter `param` of
+/// the compute or graphics bind point of `l`.
+///
+/// # Safety
+/// An open list whose root signature at that bind point has `param` of the
+/// argument's kind; a view's address or a table's handle that is live.
+pub(crate) unsafe fn set_arg(l: &ID3D12GraphicsCommandList, segment: &Segment, compute: bool, param: u32, arg: Saved) {
+    // SAFETY: the caller's.
+    unsafe {
+        match (arg, compute) {
+            (Saved::Unknown, _) => {}
+            (Saved::Constants { .. }, _) => {
+                let w = segment.words(arg);
+                if compute {
+                    l.SetComputeRoot32BitConstants(param, w.len() as u32, w.as_ptr().cast(), 0);
+                } else {
+                    l.SetGraphicsRoot32BitConstants(param, w.len() as u32, w.as_ptr().cast(), 0);
+                }
+            }
+            (Saved::Srv(v), true) => l.SetComputeRootShaderResourceView(param, v),
+            (Saved::Srv(v), false) => l.SetGraphicsRootShaderResourceView(param, v),
+            (Saved::Cbv(v), true) => l.SetComputeRootConstantBufferView(param, v),
+            (Saved::Cbv(v), false) => l.SetGraphicsRootConstantBufferView(param, v),
+            (Saved::Uav(v), true) => l.SetComputeRootUnorderedAccessView(param, v),
+            (Saved::Uav(v), false) => l.SetGraphicsRootUnorderedAccessView(param, v),
+            (Saved::Table(v), true) => l.SetComputeRootDescriptorTable(param, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: v }),
+            (Saved::Table(v), false) => l.SetGraphicsRootDescriptorTable(param, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: v }),
+        }
+    }
+}
+
+/// The objects of a segment entry's split.
+pub(crate) struct Objects<'a> {
+    pub(crate) cs_root: &'a ID3D12RootSignature,
+    pub(crate) cs: &'a ID3D12PipelineState,
+    pub(crate) gfx_root: &'a ID3D12RootSignature,
+    pub(crate) gfx: &'a ID3D12PipelineState,
+}
+
+/// Records `segment` into `l` ([`Segment::plan`]): entry `e`'s objects are
+/// `objects(e)`, the segment's index place starts at `base`, and `barrier`
+/// records the barrier from the index programs' writes to the index fetch.
+///
+/// # Safety
+/// An open direct list; live objects whose root signatures fit the saved
+/// arguments; `base` a place of the segment's bytes the list owns.
+pub(crate) unsafe fn execute<'a>(
+    l: &ID3D12GraphicsCommandList,
+    segment: &Segment,
+    objects: impl Fn(usize) -> Objects<'a>,
+    base: u64,
+    mut barrier: impl FnMut(),
+) {
+    for cmd in segment.plan() {
+        // SAFETY: the caller's.
+        unsafe {
+            match cmd {
+                Cmd::ComputeRoot(e) => l.SetComputeRootSignature(objects(e).cs_root),
+                Cmd::ComputePipeline(e) => l.SetPipelineState(objects(e).cs),
+                Cmd::ComputeArg { param, arg, .. } => set_arg(l, segment, true, param, arg),
+                Cmd::ComputeOut { param, at, .. } => l.SetComputeRootUnorderedAccessView(param, base + at),
+                Cmd::Dispatch { x } => l.Dispatch(x, 1, 1),
+                Cmd::Barrier => barrier(),
+                Cmd::Indices { bytes } => {
+                    l.IASetIndexBuffer(Some(&index_view(base, (bytes / 4) as u32)));
+                    l.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                }
+                Cmd::GraphicsRoot(e) => l.SetGraphicsRootSignature(objects(e).gfx_root),
+                Cmd::GraphicsPipeline(e) => l.SetPipelineState(objects(e).gfx),
+                Cmd::GraphicsArg { param, arg, .. } => set_arg(l, segment, false, param, arg),
+                Cmd::Draw { count, start } => l.DrawIndexedInstanced(count, 1, start, 0, 0),
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -264,5 +562,144 @@ mod tests {
         let n = null_blend(b);
         assert!(n.RenderTarget.iter().all(|rt| rt.RenderTargetWriteMask == 0));
         assert!(n.RenderTarget.iter().all(|rt| rt.BlendEnable.as_bool()));
+    }
+
+    fn facts() -> DrawFacts {
+        DrawFacts { bytes: 1536, ..Default::default() }
+    }
+
+    #[test]
+    fn mesh_split_segment_opens_and_joins_by_default() {
+        assert_eq!(boundary(facts()), Boundary::Defer);
+        let open = DrawFacts { segment_draws: 5, segment_bytes: 5 * 1536, ..facts() };
+        assert_eq!(boundary(open), Boundary::Defer);
+    }
+
+    #[test]
+    fn mesh_split_segment_closes_before_heaps_list_pass_state_and_when_full() {
+        let open = DrawFacts { segment_draws: 3, segment_bytes: 4608, ..facts() };
+        for f in [
+            DrawFacts { heaps_change: true, ..open },
+            DrawFacts { other_list: true, ..open },
+            DrawFacts { pass_state_left: true, ..open },
+            DrawFacts { segment_draws: SEGMENT_DRAWS, ..open },
+            DrawFacts { segment_bytes: SEGMENT_BYTES - 1535, ..open },
+        ] {
+            assert_eq!(boundary(f), Boundary::FlushThenDefer, "{f:?}");
+        }
+        assert_eq!(boundary(DrawFacts { segment_bytes: SEGMENT_BYTES - 1536, ..open }), Boundary::Defer);
+        // Nothing open: nothing to close.
+        for f in [
+            DrawFacts { heaps_change: true, ..facts() },
+            DrawFacts { other_list: true, ..facts() },
+            DrawFacts { pass_state_left: true, ..facts() },
+        ] {
+            assert_eq!(boundary(f), Boundary::Defer, "{f:?}");
+        }
+    }
+
+    #[test]
+    fn mesh_split_segment_records_queries_stores_and_diagnostics_alone() {
+        for open in [0, 7] {
+            let base = DrawFacts { segment_draws: open, segment_bytes: open as u64 * 1536, ..facts() };
+            for f in [
+                DrawFacts { queries_open: true, ..base },
+                DrawFacts { stores: true, ..base },
+                DrawFacts { diagnostics: true, ..base },
+            ] {
+                assert_eq!(boundary(f), Boundary::Alone, "{f:?}");
+            }
+        }
+    }
+
+    const IDS: [usize; 4] = [0x10, 0x20, 0x30, 0x40];
+
+    fn two(second: [usize; 4], second_user: &[u32]) -> Segment {
+        let mut s = Segment::default();
+        let a = [Some(Mirror::Constants(&[4, 3, 0])), Some(Mirror::Constants(&[1])), Some(Mirror::Uav(0x9000)), None];
+        s.push(7, IDS, (1, 1), (2, 18, 256), a.into_iter());
+        let b = [Some(Mirror::Constants(second_user)), Some(Mirror::Constants(&[1])), Some(Mirror::Uav(0x9000)), None];
+        s.push(7, second, (1, 1), (1, 9, 256), b.into_iter());
+        s
+    }
+
+    #[test]
+    fn mesh_split_segment_plan_is_index_programs_one_barrier_then_draws_in_order() {
+        let s = two(IDS, &[4, 3, 2]);
+        assert_eq!(s.bytes, 512);
+        assert_eq!(s.entries[1].at, 256);
+        let c = |start, len| Saved::Constants { start, len };
+        assert_eq!(
+            s.plan(),
+            vec![
+                Cmd::ComputeRoot(0),
+                Cmd::ComputePipeline(0),
+                Cmd::ComputeArg { e: 0, param: 0, arg: c(0, 3) },
+                Cmd::ComputeOut { e: 0, param: 1, at: 0 },
+                Cmd::Dispatch { x: 2 },
+                Cmd::ComputeArg { e: 1, param: 0, arg: c(4, 3) },
+                Cmd::ComputeOut { e: 1, param: 1, at: 256 },
+                Cmd::Dispatch { x: 1 },
+                Cmd::Barrier,
+                Cmd::Indices { bytes: 512 },
+                Cmd::GraphicsRoot(0),
+                Cmd::GraphicsPipeline(0),
+                Cmd::GraphicsArg { e: 0, param: 0, arg: c(0, 3) },
+                Cmd::GraphicsArg { e: 0, param: 1, arg: c(3, 1) },
+                Cmd::GraphicsArg { e: 0, param: 2, arg: Saved::Uav(0x9000) },
+                Cmd::Draw { count: 18, start: 0 },
+                Cmd::GraphicsArg { e: 1, param: 0, arg: c(4, 3) },
+                Cmd::Draw { count: 9, start: 64 },
+            ]
+        );
+    }
+
+    #[test]
+    fn mesh_split_segment_plan_sets_everything_again_after_a_root_change() {
+        let s = two([0x11, 0x21, 0x31, 0x41], &[4, 3, 0]);
+        let plan = s.plan();
+        let c = |start, len| Saved::Constants { start, len };
+        let after_barrier = &plan[plan.iter().position(|c| *c == Cmd::Barrier).unwrap()..];
+        assert_eq!(
+            &after_barrier[after_barrier.iter().position(|c| *c == Cmd::Draw { count: 18, start: 0 }).unwrap() + 1..],
+            &[
+                Cmd::GraphicsRoot(1),
+                Cmd::GraphicsPipeline(1),
+                Cmd::GraphicsArg { e: 1, param: 0, arg: c(4, 3) },
+                Cmd::GraphicsArg { e: 1, param: 1, arg: c(7, 1) },
+                Cmd::GraphicsArg { e: 1, param: 2, arg: Saved::Uav(0x9000) },
+                Cmd::Draw { count: 9, start: 64 },
+            ]
+        );
+        assert!(plan.contains(&Cmd::ComputeRoot(1)) && plan.contains(&Cmd::ComputePipeline(1)));
+    }
+
+    #[test]
+    fn mesh_split_segment_plan_changes_only_the_pipeline_and_differing_arguments() {
+        let s = two([0x10, 0x21, 0x30, 0x41], &[4, 3, 0]);
+        let plan = s.plan();
+        let tail = &plan[plan.iter().position(|c| *c == Cmd::Draw { count: 18, start: 0 }).unwrap() + 1..];
+        assert_eq!(tail, &[Cmd::GraphicsPipeline(1), Cmd::Draw { count: 9, start: 64 }]);
+        assert!(!plan.contains(&Cmd::ComputeRoot(1)));
+        assert!(plan.contains(&Cmd::ComputePipeline(1)));
+    }
+
+    #[test]
+    fn mesh_split_segment_plan_mirrors_only_the_mesh_programs_known_arguments() {
+        let mut s = Segment::default();
+        let a = [None, Some(Mirror::Srv(0x100)), Some(Mirror::Table(0x200))];
+        s.push(1, IDS, (2, 2), (3, 27, 256), a.into_iter());
+        let plan = s.plan();
+        let compute: Vec<_> = plan.iter().filter(|c| matches!(c, Cmd::ComputeArg { .. })).copied().collect();
+        assert_eq!(compute, vec![Cmd::ComputeArg { e: 0, param: 1, arg: Saved::Srv(0x100) }]);
+        let graphics: Vec<_> = plan.iter().filter(|c| matches!(c, Cmd::GraphicsArg { .. })).copied().collect();
+        assert_eq!(
+            graphics,
+            vec![
+                Cmd::GraphicsArg { e: 0, param: 1, arg: Saved::Srv(0x100) },
+                Cmd::GraphicsArg { e: 0, param: 2, arg: Saved::Table(0x200) },
+            ]
+        );
+        assert!(Segment::default().plan().is_empty());
     }
 }
