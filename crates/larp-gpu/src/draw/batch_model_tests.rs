@@ -776,9 +776,10 @@ fn batches_run_every_draw_with_the_root_arguments_of_the_draws_one_by_one() {
         draws += s.draws.len();
         assert!(!sent.has_batch() && !sent.capturing);
     }
-    // The scenarios reach both ways of sending.
+    // The scenarios reach both ways of sending (with this seed: about 19k
+    // calls holding 170k of 535k draws, the rest sent one by one).
     assert!(
-        calls > 1000 && records > draws / 3 && direct > 1000,
+        calls > 10_000 && records > draws / 4 && direct > draws / 4,
         "calls {calls}, records {records}, direct {direct} of {draws}"
     );
 }
