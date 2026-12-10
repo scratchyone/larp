@@ -113,6 +113,11 @@ pub(crate) fn frame_presented() {
     FRAMES.fetch_add(1, Ordering::Relaxed);
 }
 
+/// Frames presented so far in this play.
+pub(crate) fn frames() -> u64 {
+    FRAMES.load(Ordering::Relaxed)
+}
+
 /// Commits `[at, at + len)` (reserved by the player before anything else,
 /// else reserved here): the run's address. Null if it can't be had.
 pub(crate) fn commit(at: usize, len: usize) -> *mut u8 {
@@ -150,6 +155,9 @@ pub fn play(dir: &std::path::Path, options: &Options) -> anyhow::Result<Report> 
     let data = std::fs::read(dir.join("calls.bin"))?;
     let records = rec::records(&data)?;
     super::set_mode(super::Mode::Replay);
+    if std::env::var_os("LARP_REPLAY_OUT").is_none() {
+        super::card::set_oracle_out(dir);
+    }
     *REPORT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Report::default());
     FRAMES.store(0, Ordering::Relaxed);
     let mut pending: HashMap<u32, VecDeque<(usize, usize)>> = HashMap::new();
