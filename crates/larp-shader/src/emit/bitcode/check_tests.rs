@@ -635,3 +635,59 @@ fn probe_condbr_to_one_block() {
     eprintln!("PROBE condbr: {got:?} diff {:?}", differential(&r, &k.m, Plan::default()));
     assert!(got.iter().all(|s| *s != Smt::Equal), "condbr hole: {got:?}");
 }
+
+/// A discarding PS: the branch that guards the discard is invariant; a branch
+/// that only steers a colour output is not (§4.1, control dependence).
+#[test]
+fn invariant_slice_follows_control_dependence_only() {
+    use super::check_bridge::invariant_slice;
+    let build = |colour_cond_order: bool| {
+        let mut k = kit();
+        let (vt, bt) = (k.m.void(), k.m.int(1));
+        let dty = k.m.func_ty(vt, vec![k.i32t, bt]);
+        let discard = k.m.function("dx.op.discard", dty, Some(Attr::NoUnwind), false);
+        let e = k.m.new_block();
+        let t = k.m.new_block();
+        let f = k.m.new_block();
+        let j = k.m.new_block();
+        let (x, y) = (k.load(e, 0), k.load(e, 1));
+        let zero = k.m.f32(0);
+        let op = k.m.i32(82);
+        let alpha = k.m.cmp(e, pred::OLT, x, zero);
+        k.m.call(e, discard, vec![op, alpha]);
+        // colour-only branch: its condition may be written either way
+        let c = if colour_cond_order { k.m.cmp(e, pred::OGT, y, zero) } else { k.m.cmp(e, pred::OLT, zero, y) };
+        k.m.terminate(e, Term::CondBr(c, t, f));
+        k.store(t, 0, y);
+        k.m.terminate(t, Term::Br(j));
+        k.store(f, 0, zero);
+        k.m.terminate(f, Term::Br(j));
+        k.m.terminate(j, Term::Ret);
+        with_output_kind(k.m, 0)
+    };
+    let (a, b) = (invariant_slice(&build(true)), invariant_slice(&build(false)));
+    assert!(!a.is_empty());
+    assert_eq!(a, b, "a colour-only branch condition is outside the invariant slice");
+    // a branch that guards the discard is inside
+    let guarded = |flip: bool| {
+        let mut k = kit();
+        let (vt, bt) = (k.m.void(), k.m.int(1));
+        let dty = k.m.func_ty(vt, vec![k.i32t, bt]);
+        let discard = k.m.function("dx.op.discard", dty, Some(Attr::NoUnwind), false);
+        let e = k.m.new_block();
+        let t = k.m.new_block();
+        let j = k.m.new_block();
+        let (x, y) = (k.load(e, 0), k.load(e, 1));
+        let zero = k.m.f32(0);
+        let c = if flip { k.m.cmp(e, pred::OGT, y, zero) } else { k.m.cmp(e, pred::OLT, zero, y) };
+        k.m.terminate(e, Term::CondBr(c, t, j));
+        let op = k.m.i32(82);
+        let alpha = k.m.cmp(t, pred::OLT, x, zero);
+        k.m.call(t, discard, vec![op, alpha]);
+        k.m.terminate(t, Term::Br(j));
+        k.store(j, 0, y);
+        k.m.terminate(j, Term::Ret);
+        with_output_kind(k.m, 0)
+    };
+    assert_ne!(invariant_slice(&guarded(true)), invariant_slice(&guarded(false)));
+}
