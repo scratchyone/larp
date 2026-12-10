@@ -708,8 +708,9 @@ fn u24(a: IFact) -> IFact {
 /// constraint, so a fact derived from their results (and every rewrite relying on it)
 /// cannot be proven there. `LARP_T2_AXIOMS` (comma list) turns them on for measurement
 /// or once the checker asserts the same axioms:
-/// - `uf`: results of `rcp`/`rsq`/`sqrt`/`exp2`/`log2`/`sin`/`cos`/`frc`/f32 `fma` (dx.op
-///   FMad) are bounded as the hardware computes them (relative slack [`APPROX`]).
+/// - `uf` (any of `sqrt`, `rsq`, `exp`, `trig`, `frc`, `fmad`): class facts of those ops'
+///   results as the D3D11.3 / DXIL.rst tables state them ([`uf_class`]); names and
+///   citations in `larp_shader::emit::bitcode::smt::axiom`.
 /// - `zpair`: DXIL FMax/FMin of a +0/−0 pair returns one of the two zeros.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Axioms {
@@ -718,18 +719,43 @@ pub struct Axioms {
 }
 
 pub fn axioms() -> Axioms {
-    static A: std::sync::OnceLock<Axioms> = std::sync::OnceLock::new();
-    *A.get_or_init(|| {
-        let v = std::env::var("LARP_T2_AXIOMS").unwrap_or_default();
-        let has = |k: &str| v.split(',').any(|x| x.trim() == k);
-        Axioms { uf: has("uf"), zpair: has("zpair") }
-    })
+    use larp_shader::emit::bitcode::smt::axiom;
+    Axioms { uf: ["sqrt", "rsq", "exp", "trig", "frc", "fmad"].iter().any(|a| axiom(a)), zpair: axiom("zpair") }
 }
 
 /// Ops whose DXIL form is driver-defined (an unconstrained UF in the checker).
 pub fn uf_op(op: &Op, ty: Scalar) -> bool {
     matches!(op, Op::Rcp | Op::Rsq | Op::Sqrt | Op::Exp2 | Op::Log2 | Op::Sin | Op::Cos | Op::Frac | Op::RcpVariant(_))
         || (matches!(op, Op::Fma) && ty == Scalar::F32)
+}
+
+/// Facts of a driver-defined op's result from the class axioms alone (the `uf` axioms the
+/// checker asserts; DXIL.rst's special-value tables): no magnitude or ulp bounds.
+fn uf_class(op: &Op, a: FFact, dag: &ExprDag, node: &crate::dag::Node, f: &dyn Fn(NodeId) -> Fact) -> FFact {
+    use larp_shader::emit::bitcode::smt::axiom;
+    let nonneg = !a.nan && a.numeric() && a.lo >= 0.0 && !a.nzero;
+    let pos_range = |pzero: bool| FFact { nan: false, lo: 0.0, hi: f64::INFINITY, nzero: false, pzero, mag: 0.0 };
+    let _ = dag;
+    match op {
+        // sqrt(x), x in [+0, +inf]: sign bit clear, not NaN
+        Op::Sqrt if nonneg && axiom("sqrt") => pos_range(true),
+        // rsqrt(x), x in [+0, +inf]: sign bit clear (+0 → +inf), not NaN
+        Op::Rsq if nonneg && axiom("rsq") => pos_range(true),
+        // exp2(x), x not NaN: sign bit clear, not NaN
+        Op::Exp2 if !a.nan && axiom("exp") => pos_range(true),
+        // sin/cos of a finite x: [-1, 1]
+        Op::Sin | Op::Cos if a.finite() && axiom("trig") => FFact { nan: false, lo: -1.0, hi: 1.0, nzero: true, pzero: true, mag: 0.0 },
+        // frc of a finite x: [+0, 1]
+        Op::Frac if a.finite() && axiom("frc") => FFact { nan: false, lo: 0.0, hi: 1.0, nzero: false, pzero: true, mag: 0.0 },
+        // FMad: fused or not, within the rounded product's ± 1 ulp, plus c
+        Op::Fma if axiom("fmad") => {
+            let g = |k: usize| flush(f(node.args[k]).f());
+            let m = fmul(g(0), g(1));
+            let m = FFact { lo: down(m.lo), hi: up(m.hi), ..m };
+            fadd(m, g(2))
+        }
+        _ => FFact::TOP,
+    }
 }
 
 /// The transfer function: facts of a node from its args' facts. Every arm over-approximates
@@ -751,8 +777,11 @@ pub fn transfer(dag: &ExprDag, n: NodeId, f: &dyn Fn(NodeId) -> Fact) -> Fact {
         }
         NodeOp::Ir(op) => op,
     };
-    if uf_op(op, ty) && !axioms().uf {
-        return Fact::top(ty);
+    if uf_op(op, ty) {
+        if ty != Scalar::F32 {
+            return Fact::top(ty);
+        }
+        return Fact::F(uf_class(op, flush(f(node.args[0]).f()), dag, node, f));
     }
     let r = match (op, ty) {
         (Op::Const(v), Scalar::F32) if v.len() == 1 => Fact::F(FFact::konst(v[0] as u32)),
