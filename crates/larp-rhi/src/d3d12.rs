@@ -22,6 +22,9 @@ use windows::core::Interface;
 
 use crate::*;
 
+mod accel;
+pub use accel::{Accel, Probe};
+
 #[derive(Clone, Debug, Default)]
 pub struct Options {
     /// DXGI adapter index; the first hardware adapter otherwise.
@@ -451,6 +454,8 @@ fn heap_props(mem: MemKind) -> D3D12_HEAP_PROPERTIES {
 
 fn buffer_desc(desc: &BufferDesc) -> D3D12_RESOURCE_DESC {
     let uav = desc.usage.contains(BufferUsage::STORAGE) && !matches!(desc.mem, MemKind::Upload | MemKind::Readback);
+    // Structures need UAV and, under enhanced barriers, the structure flag.
+    let accel = desc.usage.contains(BufferUsage::ACCEL_STORAGE);
     D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
         Alignment: 0,
@@ -461,7 +466,13 @@ fn buffer_desc(desc: &BufferDesc) -> D3D12_RESOURCE_DESC {
         Format: DXGI_FORMAT_UNKNOWN,
         SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
         Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-        Flags: if uav { D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS } else { D3D12_RESOURCE_FLAG_NONE },
+        Flags: if accel {
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE
+        } else if uav {
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+        } else {
+            D3D12_RESOURCE_FLAG_NONE
+        },
     }
 }
 
