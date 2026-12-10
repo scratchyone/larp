@@ -12202,7 +12202,10 @@ mod uav_formats {
         first: u32,
         entries: &[u32],
     ) {
-        let program = super::program_of(pipeline, t).to_ascii_lowercase();
+        let program = crate::pipeline::host_pipeline(pipeline as crate::object::This)
+            .and_then(|p| p.stages.iter().find(|s| std::ptr::eq(s.translated(), t)).map(|s| s.shader.hash.to_string()))
+            .unwrap_or_default()
+            .to_ascii_lowercase();
         if !listed().iter().any(|h| program.contains(h.as_str())) {
             return;
         }
