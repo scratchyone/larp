@@ -791,7 +791,8 @@ mod tests {
         let i = d.input(Scalar::I32, 0, false);
         let x = d.push(NodeOp::Ir(Op::IToF { signed: true }), Scalar::F32, vec![i], false);
         let sq = d.push(NodeOp::Ir(Op::FMul), Scalar::F32, vec![x, x], false);
-        let sq2 = d.push(NodeOp::Ir(Op::FMul), Scalar::F32, vec![sq, sq], false); // up to +Inf
+        let sq1 = d.push(NodeOp::Ir(Op::FMul), Scalar::F32, vec![sq, sq], false);
+        let sq2 = d.push(NodeOp::Ir(Op::FMul), Scalar::F32, vec![sq1, sq1], false); // x^8: up to +Inf
         let ab = d.push(NodeOp::Ir(Op::FAbs), Scalar::F32, vec![x], false); // may be +0
         let m = d.push(NodeOp::Ir(Op::MulLegacy), Scalar::F32, vec![sq2, ab], false);
         d.roots.push(m);
