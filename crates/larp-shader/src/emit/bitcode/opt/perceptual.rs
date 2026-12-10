@@ -145,6 +145,10 @@ pub struct Stats {
     /// With [`CLASSIFY`]: per `SEED_*`, the guards that seed alone makes
     /// exact (a guard can count under several).
     pub guards_exact_by: [u32; SEEDS],
+    /// Float divides (larp makes every `v_rcp_f32` one), and those on
+    /// tolerant values (what `arcp` may turn into a hardware reciprocal).
+    pub fdivs: u32,
+    pub tolerant_fdivs: u32,
 }
 
 thread_local! {
@@ -520,6 +524,10 @@ impl Module {
             if self.is_floaty(ty) {
                 st.float_insts += 1;
                 st.tolerant_float += u32::from(tolerant[i as usize]);
+            }
+            if self.is_floaty(ty) && matches!(self.insts[i as usize].op, Op::Bin(Bin::SDiv, ..)) {
+                st.fdivs += 1;
+                st.tolerant_fdivs += u32::from(tolerant[i as usize]);
             }
             if self.is_legacy_guard(i) {
                 st.guards += 1;
