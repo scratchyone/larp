@@ -10,6 +10,9 @@
 //!   from the view heap keeps its 16 bits (`lower.rs` `integer_view`,
 //!   `shader.rs` `VIEW_INTEGER`; VIctory 4243a96a).
 //!
+//! - `ds_swizzle_b32` reads the lanes the RDNA2 ISA's pseudocode (12.13.1)
+//!   names in all four modes, rotate and FFT included (`lower.rs` `ds`).
+//!
 //! On Windows, synthetic console programs are translated and run on the
 //! host GPU and on WARP, their results compared bit for bit.
 
@@ -107,6 +110,62 @@ fn normalized_quotients_are_nearest_for_every_code() {
                 assert_eq!(got, want, "norm_quotient: {w}-bit code {a}: {got:#010x}, want {want:#010x}");
             }
         }
+    }
+}
+
+/// The lane that lane `i` (0..63) reads through `ds_swizzle_b32` of `offset`, as the RDNA2 ISA's
+/// pseudocode (12.13.1) has it. A rotation wraps within the lane's group of 32, as the ISA's
+/// examples show.
+fn swizzle_source(offset: u32, i: u32) -> u32 {
+    let (i5, mask) = (i & 0x1F, offset & 0x1F);
+    let j = if offset >= 0xE000 {
+        (i5.reverse_bits() >> 27 >> mask.count_ones()) | (i5 & mask)
+    } else if offset >= 0xC000 {
+        let by = offset >> 5 & 0x1F;
+        let by = if offset & 0x400 != 0 {
+            by.wrapping_neg()
+        } else {
+            by
+        };
+        (i5 & mask) | (i5.wrapping_add(by) & !mask & 0x1F)
+    } else if offset & 0x8000 != 0 {
+        i5 & !3 | offset >> (2 * (i & 3)) & 3
+    } else {
+        ((i5 & offset & 0x1F) | (offset >> 5 & 0x1F)) ^ (offset >> 10 & 0x1F)
+    };
+    i & 0x20 | j
+}
+
+/// [`swizzle_source`] gives the ISA's example swizzles (12.13.1) of the input {1, 2, ... 0x20}:
+/// FFT masks 0, 0x10 and 0x1F (no swizzle), and rotations by 1 with mask 0. (Its examples for
+/// mask 1 are not the pseudocode's; RDNA2 hardware follows the pseudocode, as measured on
+/// gfx1036 for every offset 0xC000-0xC7FF in Marvisak/VIctory#606.)
+#[test]
+fn swizzle_model_gives_the_isa_examples() {
+    let swizzled =
+        |offset: u32| -> Vec<u32> { (0..32).map(|i| swizzle_source(offset, i) + 1).collect() };
+    let fft0 = [
+        0x1, 0x11, 0x9, 0x19, 0x5, 0x15, 0xd, 0x1d, 0x3, 0x13, 0xb, 0x1b, 0x7, 0x17, 0xf, 0x1f,
+        0x2, 0x12, 0xa, 0x1a, 0x6, 0x16, 0xe, 0x1e, 0x4, 0x14, 0xc, 0x1c, 0x8, 0x18, 0x10, 0x20,
+    ];
+    let fft10 = [
+        0x1, 0x9, 0x5, 0xd, 0x3, 0xb, 0x7, 0xf, 0x2, 0xa, 0x6, 0xe, 0x4, 0xc, 0x8, 0x10, 0x11,
+        0x19, 0x15, 0x1d, 0x13, 0x1b, 0x17, 0x1f, 0x12, 0x1a, 0x16, 0x1e, 0x14, 0x1c, 0x18, 0x20,
+    ];
+    let left: Vec<u32> = (0..32).map(|i| (i + 1) % 32 + 1).collect();
+    let right: Vec<u32> = (0..32).map(|i| (i + 31) % 32 + 1).collect();
+    let same: Vec<u32> = (1..=32).collect();
+    assert_eq!(swizzled(0xE000), fft0);
+    assert_eq!(swizzled(0xE010), fft10);
+    assert_eq!(swizzled(0xE01F), same);
+    assert_eq!(swizzled(0xC000 | 1 << 5), left);
+    assert_eq!(swizzled(0xC000 | 1 << 10 | 1 << 5), right);
+    // the second group of 32 of a wave of 64 keeps to itself
+    for offset in [0xE000, 0xC000 | 1 << 5, 0xC000 | 1 << 10 | 1 << 5] {
+        assert!(
+            (32..64).all(|i| swizzle_source(offset, i) >= 32),
+            "{offset:#06x}"
+        );
     }
 }
 
@@ -1988,6 +2047,71 @@ mod gpu {
         }
         if gbv {
             assert!(ran.contains(&"hardware"), "LARP_TEST_GBV: the hardware backend did not run ({})", skipped.join("; "));
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// `ds_swizzle_b32` in a group of 32 (a wave of 32): lane i swizzles i + 1 and stores what
+    /// it read, which must be [`super::swizzle_source`]'s lane + 1 for each offset: rotations
+    /// and FFT orders with and without masks, and two of the basic modes beside them.
+    #[test]
+    fn swizzles_read_the_lanes_of_the_isa_pseudocode() {
+        let offsets: [u16; 14] = [
+            0xC020, 0xC420, 0xC021, 0xC421, 0xC023, 0xD821, 0xC0A5, 0xC7FF, 0xE000, 0xE010, 0xE003,
+            0xE01F, 0x8027, 0x041F,
+        ];
+        let shaders: Vec<(u16, HostShader)> = offsets
+            .iter()
+            .map(|&offset| {
+                let body = [
+                    // v_add_nc_u32 v3, 1, v0
+                    0x25 << 25 | 3 << 17 | (128 + 1),
+                    // ds_swizzle_b32 v4, v3 offset:offset
+                    0x36 << 26 | 53 << 18 | u32::from(offset),
+                    4 << 24 | 3,
+                    // v_lshlrev_b32 v1, 2, v0; v_add_nc_u32 v1, 4, v1
+                    0x1A << 25 | 1 << 17 | (128 + 2),
+                    0x25 << 25 | 1 << 17 | 1 << 9 | (128 + 4),
+                    // buffer_store_dword v4, v1, s[8:11], 0 offen
+                    0x38 << 26 | 0x1C << 18 | 1 << 12,
+                    0x80 << 24 | (8 >> 2) << 16 | 4 << 8 | 1,
+                ];
+                (offset, build_two_view_cs(&body))
+            })
+            .collect();
+        let mut wrong = Vec::new();
+        for (backend, warp) in [("hardware", false), ("WARP", true)] {
+            let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+            let host = match device(warp) {
+                Ok(host) => host,
+                Err(e) => {
+                    eprintln!("{backend}: no device: {e}");
+                    continue;
+                }
+            };
+            for (offset, shader) in &shaders {
+                // (WARP's waves are not of 32 lanes: a pipeline that keeps the console's wave of
+                // 32 is refused there)
+                if let Err(e) = host.compute_pipeline(shader) {
+                    eprintln!("{backend}: no pipeline: {e}");
+                    break;
+                }
+                let words =
+                    run_two_views(&host, shader).unwrap_or_else(|e| panic!("{backend}: {e}"));
+                let got: Vec<u32> = (0..32).map(|lane| words[lane + 1]).collect();
+                let want: Vec<u32> = (0..32)
+                    .map(|i| super::swizzle_source(u32::from(*offset), i) + 1)
+                    .collect();
+                eprintln!(
+                    "{backend}: offset {offset:#06x}: {}",
+                    if got == want { "as the ISA" } else { "wrong" }
+                );
+                if got != want {
+                    wrong.push(format!(
+                        "{backend}: offset {offset:#06x}: read {got:?}, want {want:?}"
+                    ));
+                }
+            }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }

@@ -4715,9 +4715,12 @@ fn implicit_derivatives(name: &str) -> bool {
 }
 
 /// Whether a `ds_swizzle_b32` of this offset reads within each quad: its 2-bit selectors, or
-/// and/or/xor masks that keep a lane's quad bits (2..4) and change only the two below.
+/// and/or/xor masks that keep a lane's quad bits (2..4) and change only the two below. From
+/// 0xC000 bit 15 is no quad: those are the rotate and FFT modes (RDNA2 ISA 12.13.1).
 fn quad_swizzle(offset: u32) -> bool {
-    offset & 0x8000 != 0 || offset & 0x1C == 0x1C && offset & 0x380 == 0 && offset >> 10 & 0x1F < 4
+    offset < 0xC000
+        && (offset & 0x8000 != 0
+            || offset & 0x1C == 0x1C && offset & 0x380 == 0 && offset >> 10 & 0x1F < 4)
 }
 
 /// The instructions of `p` (a program of `stage`) that read other lanes as the console's
@@ -9828,7 +9831,8 @@ impl<'a> Lower<'a> {
             _ => None,
         };
         if name == "ds_swizzle_b32" {
-            // Bit 15 set: each lane of a quad picks a lane of it; else lanes
+            // From 0xE000 the FFT mode, from 0xC000 the rotate mode; below,
+            // bit 15 set: each lane of a quad picks a lane of it; else lanes
             // of each group of 32 combine their index with and/or/xor masks.
             let quad = quad_swizzle(offset);
             // Mesh: host quads are threads 4n..4n+3 of a 1D group, as the
@@ -9868,7 +9872,42 @@ impl<'a> Lower<'a> {
             }
             let lane = self.lane_index();
             let k = |l: &mut Self, v: u32| l.s.m.i32(v);
-            let src = if offset & 0x8000 != 0 {
+            let src = if offset >= 0xC000 {
+                // Within the lane's group of 32, lane i reads lane j, which keeps the bits
+                // of i in the mask (offset[4:0]); its other bits are i's 5 bits reversed and
+                // shifted down by the mask's bit count (FFT), or i plus the rotation
+                // (offset[9:5] lanes left, right with offset[10]) modulo 32.
+                let mask = offset & 0x1F;
+                let (low, high) = (k(self, 0x1F), k(self, !0x1F));
+                let i = self.s.m.bin(c, Bin::And, lane, low);
+                let m = k(self, mask);
+                let own = self.s.m.bin(c, Bin::And, i, m);
+                let j = if offset >= 0xE000 {
+                    let down = 27 + mask.count_ones();
+                    if down < 32 {
+                        let i32t = self.s.t.i32;
+                        let rev = self.s.op(c, "unary.i32", Attr::ReadNone, i32t, 30, &[i]);
+                        let down = k(self, down);
+                        let j = self.s.m.bin(c, Bin::LShr, rev, down);
+                        self.s.m.bin(c, Bin::Or, j, own)
+                    } else {
+                        own
+                    }
+                } else {
+                    let by = offset >> 5 & 0x1F;
+                    let by = if offset & 0x400 != 0 {
+                        by.wrapping_neg()
+                    } else {
+                        by
+                    };
+                    let (by, rest) = (k(self, by), k(self, !mask & 0x1F));
+                    let j = self.s.m.bin(c, Bin::Add, i, by);
+                    let j = self.s.m.bin(c, Bin::And, j, rest);
+                    self.s.m.bin(c, Bin::Or, j, own)
+                };
+                let group = self.s.m.bin(c, Bin::And, lane, high);
+                self.s.m.bin(c, Bin::Or, group, j)
+            } else if offset & 0x8000 != 0 {
                 let (three, one) = (k(self, 3), k(self, 1));
                 let sel = self.s.m.bin(c, Bin::And, lane, three);
                 let sh = self.s.m.bin(c, Bin::Shl, sel, one);
@@ -19831,6 +19870,61 @@ mod int_image_load_tests {
         ]));
         assert!(names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
         assert!(!names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
+    }
+
+    /// DS `ds_swizzle_b32 vdst, vaddr offset:offset` (op 53).
+    const fn ds_swizzle(vdst: u8, vaddr: u8, offset: u16) -> [u32; 2] {
+        [
+            0x36 << 26 | 53 << 18 | offset as u32,
+            (vdst as u32) << 24 | vaddr as u32,
+        ]
+    }
+
+    /// RDNA2 ISA 12.13.1, DS_SWIZZLE_B32: offsets 0xC000..0xDFFF are the rotate mode and
+    /// 0xE000..0xFFFF the FFT mode; only offsets below 0xC000 with bit 15 set are the quad
+    /// permutation of offset[7:0]. Rotate left by 1 (0xC020) has lane 3 read lane 4, and FFT
+    /// 0xE000 has lane 1 read lane 16: neither stays in its quad.
+    #[test]
+    fn rotate_and_fft_swizzles_are_not_quad_swizzles() {
+        assert!(super::quad_swizzle(0x8000), "a basic quad permutation");
+        assert!(super::quad_swizzle(0xBFFF), "the last quad permutation");
+        assert!(!super::quad_swizzle(0xC020), "rotate left by 1");
+        assert!(!super::quad_swizzle(0xC420), "rotate right by 1");
+        assert!(!super::quad_swizzle(0xE000), "FFT, mask 0");
+        assert!(!super::quad_swizzle(0xE010), "FFT, mask 0x10");
+    }
+
+    /// The same: a rotate or FFT swizzle must not lower as the quad permutation of its low
+    /// byte (0xC020 rotates left by 1; 0x8020 is quad_perm [0,0,2,0]; 0xE000 is the FFT
+    /// bit-reversal; 0x8000 broadcasts each quad's lane 0). FFT 0xE01F, whose mask keeps
+    /// every bit, reads each lane's own value, with no shift of 32.
+    #[test]
+    fn rotate_and_fft_swizzles_lower_apart_from_quad_permutations() {
+        let swz = |offset: u16| {
+            let mut body = ds_swizzle(6, 5, offset).to_vec();
+            body.push(vop1(0x006, 0, 256 + 6));
+            emit_image_load_cs(&body)
+        };
+        assert_ne!(
+            swz(0xC020),
+            swz(0x8020),
+            "rotate left by 1 lowered as quad_perm [0,0,2,0]"
+        );
+        assert_ne!(
+            swz(0xE000),
+            swz(0x8000),
+            "FFT mask 0 lowered as quad_perm [0,0,0,0]"
+        );
+        assert_ne!(
+            swz(0xC020),
+            swz(0xC420),
+            "rotate left and right by 1 lowered alike"
+        );
+        assert_ne!(
+            swz(0xE000),
+            swz(0xE01F),
+            "FFT masks 0 and 0x1F lowered alike"
+        );
     }
 }
 
