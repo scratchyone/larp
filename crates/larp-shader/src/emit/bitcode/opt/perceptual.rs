@@ -10,8 +10,8 @@
 //!   indices, every output of a vertex, mesh, geometry, hull or domain
 //!   program, depth, coverage and stencil outputs, integer render targets,
 //!   alpha of render target 0), every branch condition, every non-float
-//!   operand of a call (addresses, indices, coordinates of loads, handles,
-//!   descriptor words), every pointer, and what group-shared stores write as
+//!   operand of a read (addresses, indices, coordinates of loads, handles,
+//!   descriptor words of every read), every pointer, and what group-shared stores write as
 //!   soon as one group-shared load is exact.
 //! - Exactness spreads to every operand of an exact value (a `select`'s
 //!   condition only when the `select` itself is exact).
@@ -299,16 +299,20 @@ impl Module {
                             };
                             args.iter().for_each(|&a| push(&mut work, cat, a));
                             push(&mut work, cat, V::Inst(id));
-                        } else {
-                            // Addresses, indices, handles and integer data of
-                            // a read or a pure call stay exact; float operands
-                            // follow the call's own class.
+                        } else if matches!(func.attr, Some(Attr::ReadOnly)) {
+                            // A read: its handle, addresses, indices and
+                            // integer coordinates stay exact; float
+                            // coordinates (a sample's) follow the read's class.
                             for &a in args {
                                 if !self.is_floaty(self.type_of(a)) {
                                     push(&mut work, SEED_ADDRESS, a);
                                 }
                             }
                         }
+                        // Pure arithmetic and lane moves (f16 packing,
+                        // integer ops on float bits): every operand follows
+                        // the call's class. What a handle or an index reaches
+                        // is exact through the read that uses it.
                     }
                     Op::Store(p, v) => {
                         push(&mut work, SEED_ADDRESS, *p);
