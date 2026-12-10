@@ -776,6 +776,7 @@ def model(rows: List[Row], static, probe, args) -> None:
             r.limiter = "latency (warps resident, units idle)"
 
         native_issue = native_issue_ms(r, static, args)
+        r.native_issue_ms = native_issue
         if units:
             hw = max(units.values()) / 100.0 * r.ms
             if "SM issue" in units:
@@ -853,14 +854,14 @@ def render_md(cap: Capture, rows: List[Row], al: Optional[Dict[str, float]], ctr
         o.append(f"- Gap to native speed of light (estimate): {gap_total:.3f} ms = {eff:.3f} efficiency + {tr:.3f} translation.")
     o.append("")
     o.append("Measured: ms, calls, counter %. Estimated: hw SOL, native SOL, gaps, limiter class.\n")
-    o.append("| # | pipeline | kind | calls | ms | limiter | top unit % | occ % | expand | hw SOL | native SOL | gap | eff | transl | conf |")
-    o.append("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
+    o.append("| # | pipeline | kind | calls | ms | limiter | top unit % | occ % | expand | nat ALU | hw SOL | native SOL | gap | eff | transl | conf |")
+    o.append("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
     ranked = sorted(rows, key=lambda r: (-(r.gap_ms if not math.isnan(r.gap_ms) else r.ms)))
     for i, r in enumerate(ranked[:top], 1):
         tu = f"{r.top_unit} {r.top_pct:.0f}" if r.top_unit else "–"
         o.append(
             f"| {i} | `{r.key}` | {r.kind} | {r.calls} | {r.ms:.3f} | {r.limiter} | {tu} | {fmt(r.occupancy_pct, 0)} | "
-            f"{fmt(r.expansion, 2)} | {fmt(r.hw_sol_ms)} | {fmt(r.native_sol_ms)} | {fmt(r.gap_ms)} | "
+            f"{fmt(r.expansion, 2)} | {fmt(r.native_issue_ms)} | {fmt(r.hw_sol_ms)} | {fmt(r.native_sol_ms)} | {fmt(r.gap_ms)} | "
             f"{fmt(r.gap_efficiency_ms)} | {fmt(r.gap_translation_ms)} | {r.confidence} |"
         )
     kinds: Dict[str, List[float]] = {}
