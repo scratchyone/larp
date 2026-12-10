@@ -293,3 +293,61 @@ fn integer_shifts_past_the_width_are_poison() {
     refuted(&build(true), &build(false));
     proven(&build(true), &build(true));
 }
+
+/// `x op y` inside a loop that stores it each time round; `body` picks the op.
+fn looped(body: impl Fn(&mut Kit, usize, V) -> V) -> (Module, u32) {
+    let mut k = kit();
+    let e = k.m.new_block();
+    let l = k.m.new_block();
+    let out = k.m.new_block();
+    let x = k.load(e, 0);
+    k.m.terminate(e, Term::Br(l));
+    let r = body(&mut k, l, x);
+    k.store(l, 0, r);
+    let c = k.m.cmp(l, pred::OLT, r, x);
+    k.m.terminate(l, Term::CondBr(c, l, out));
+    k.m.terminate(out, Term::Ret);
+    let V::Inst(ri) = r else { panic!() };
+    (k.m, ri)
+}
+
+fn inst(v: V) -> u32 {
+    let V::Inst(i) = v else { panic!() };
+    i
+}
+
+#[test]
+fn regions_inside_loops_are_proven_by_certificate() {
+    use super::smt::{Region, prove_regions};
+    let (r, rr) = looped(|k, b, x| {
+        let two = k.m.f32(2f32.to_bits());
+        fmul(k, b, x, two)
+    });
+    let (c, cr) = looped(|k, b, x| k.m.bin(b, Bin::Add, x, x));
+    // the whole module has a loop: outside what the whole-module query covers
+    if !have_solver() {
+        return;
+    }
+    assert!(matches!(prove(&r, &c, Denorm::Preserve, 5000), Smt::Unsupported(_)));
+    let leaf = inst(V::Inst(0));
+    let region = Region { roots: vec![(rr, cr)], leaves: vec![(leaf, leaf)] };
+    for d in [Denorm::Preserve, Denorm::FlushToZero] {
+        assert_eq!(prove_regions(&r, &c, std::slice::from_ref(&region), d, 20_000), Smt::Equal);
+    }
+    // a wrong rewrite in the same place is refuted
+    let (w, wr) = looped(|k, b, x| {
+        let one = k.m.f32(1f32.to_bits());
+        k.m.bin(b, Bin::Add, x, one)
+    });
+    let bad = Region { roots: vec![(rr, wr)], leaves: vec![(leaf, leaf)] };
+    assert!(matches!(prove_regions(&r, &w, &[bad], Denorm::Preserve, 20_000), Smt::Differ(_)));
+    // a certificate that hides a change outside its region is rejected
+    let (o, or) = looped(|k, b, x| {
+        let two = k.m.f32(2f32.to_bits());
+        let y = fmul(k, b, x, two);
+        k.store(b, 1, y);
+        y
+    });
+    let hidden = Region { roots: vec![(rr, or)], leaves: vec![(leaf, leaf)] };
+    assert!(matches!(prove_regions(&r, &o, &[hidden], Denorm::Preserve, 20_000), Smt::Unsupported(_)));
+}

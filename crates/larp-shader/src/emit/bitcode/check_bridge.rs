@@ -244,3 +244,15 @@ impl Kept {
         interface(&self.0)
     }
 }
+
+/// Region certificates (`smt::Region`) of `candidate` against `reference`,
+/// re-checked here: the same code outside the regions, and each region's
+/// roots equal for all values of its leaves, in both f32 denormal modes.
+#[cfg(feature = "decomp")]
+pub fn prove_regions_kept(reference: &Kept, candidate: &Kept, regions: &[super::smt::Region], timeout_ms: u64) -> [super::smt::Smt; 2] {
+    use super::smt::{Denorm, prove_regions};
+    [
+        prove_regions(&reference.0, &candidate.0, regions, Denorm::Preserve, timeout_ms),
+        prove_regions(&reference.0, &candidate.0, regions, Denorm::FlushToZero, timeout_ms),
+    ]
+}

@@ -601,57 +601,8 @@ fn encode(e: &mut Enc) -> Result<(), String> {
             e.vals.insert(i, Val::S(d, w));
         }
         for &i in &blk.body {
-            let inst = m.insts[i as usize].clone();
             let n_events = e.events.len();
-            let v = match &inst.op {
-                Op::Bin(op, x, y) => {
-                    let w = e.width(inst.ty)?;
-                    let (a, b2) = (e.get(*x)?, e.get(*y)?);
-                    let r = e.bin(inst.ty, *op, a.s()?.0, b2.s()?.0, w)?;
-                    Val::S(e.def(r, w), w)
-                }
-                Op::Cmp(p, x, y) => {
-                    let (a, b2) = (e.get(*x)?, e.get(*y)?);
-                    let (at, aw) = a.s()?;
-                    let float = *p < 32;
-                    let ty = match x {
-                        V::Inst(k) => m.insts[*k as usize].ty,
-                        V::Const(k) => m.consts[*k as usize].0,
-                        _ => return Err("compare of a pointer".into()),
-                    };
-                    let _ = ty;
-                    let c = e.cmp(*p, at, b2.s()?.0, aw, float)?;
-                    Val::S(e.def(format!("(ite {c} #b1 #b0)"), 1), 1)
-                }
-                Op::Select(c, x, y) => {
-                    let (c, a, b2) = (e.get(*c)?, e.get(*x)?, e.get(*y)?);
-                    select(e, c.s()?.0, &a, &b2)?
-                }
-                Op::Cast(op, x) => {
-                    let from = match x {
-                        V::Inst(k) => m.insts[*k as usize].ty,
-                        V::Const(k) => m.consts[*k as usize].0,
-                        _ => return Err("cast of a pointer".into()),
-                    };
-                    let a = e.get(*x)?;
-                    let r = e.cast(*op, from, inst.ty, a.s()?.0)?;
-                    let w = e.width(inst.ty)?;
-                    Val::S(e.def(r, w), w)
-                }
-                Op::Extract(x, k) => match e.get(*x)? {
-                    Val::A(xs) => xs.get(*k as usize).cloned().ok_or("extract out of range")?,
-                    Val::S(..) => return Err("extract of a scalar".into()),
-                },
-                Op::Call(f, args) => {
-                    let lane = effect(&m.funcs[*f as usize]) == Effect::Lanes;
-                    if lane && discards {
-                        return Err("wave operation in a module that discards".into());
-                    }
-                    e.call(i, *f, args, inst.ty, always[b])?
-                }
-                Op::Phi(_) => return Err("phi in a block body".into()),
-                other => return Err(format!("{} {other:?}", e.tag)),
-            };
+            let v = eval(e, i, always[b], discards)?;
             if e.events.len() > n_events {
                 e.events.last_mut().unwrap().guard = r.clone();
                 if uses(m, i) {
@@ -676,6 +627,61 @@ fn encode(e: &mut Enc) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// One instruction of a block body.
+fn eval(e: &mut Enc, i: u32, always_block: bool, discards: bool) -> Result<Val, String> {
+    let m = e.m;
+    let inst = m.insts[i as usize].clone();
+    Ok(match &inst.op {
+        Op::Bin(op, x, y) => {
+            let w = e.width(inst.ty)?;
+            let (a, b2) = (e.get(*x)?, e.get(*y)?);
+            let r = e.bin(inst.ty, *op, a.s()?.0, b2.s()?.0, w)?;
+            Val::S(e.def(r, w), w)
+        }
+        Op::Cmp(p, x, y) => {
+            let (a, b2) = (e.get(*x)?, e.get(*y)?);
+            let (at, aw) = a.s()?;
+            let float = *p < 32;
+            let ty = match x {
+                V::Inst(k) => m.insts[*k as usize].ty,
+                V::Const(k) => m.consts[*k as usize].0,
+                _ => return Err("compare of a pointer".into()),
+            };
+            let _ = ty;
+            let c = e.cmp(*p, at, b2.s()?.0, aw, float)?;
+            Val::S(e.def(format!("(ite {c} #b1 #b0)"), 1), 1)
+        }
+        Op::Select(c, x, y) => {
+            let (c, a, b2) = (e.get(*c)?, e.get(*x)?, e.get(*y)?);
+            select(e, c.s()?.0, &a, &b2)?
+        }
+        Op::Cast(op, x) => {
+            let from = match x {
+                V::Inst(k) => m.insts[*k as usize].ty,
+                V::Const(k) => m.consts[*k as usize].0,
+                _ => return Err("cast of a pointer".into()),
+            };
+            let a = e.get(*x)?;
+            let r = e.cast(*op, from, inst.ty, a.s()?.0)?;
+            let w = e.width(inst.ty)?;
+            Val::S(e.def(r, w), w)
+        }
+        Op::Extract(x, k) => match e.get(*x)? {
+            Val::A(xs) => xs.get(*k as usize).cloned().ok_or("extract out of range")?,
+            Val::S(..) => return Err("extract of a scalar".into()),
+        },
+        Op::Call(f, args) => {
+            let lane = effect(&m.funcs[*f as usize]) == Effect::Lanes;
+            if lane && discards {
+                return Err("wave operation in a module that discards".into());
+            }
+            e.call(i, *f, args, inst.ty, always_block)?
+        }
+        Op::Phi(_) => return Err("phi in a block body".into()),
+        other => return Err(format!("{} {other:?}", e.tag)),
+    })
 }
 
 fn select(e: &mut Enc, c: &str, a: &Val, b: &Val) -> Result<Val, String> {
@@ -841,5 +847,305 @@ pub fn solve(q: &str, timeout_ms: u64) -> Smt {
         "unsat" => Smt::Equal,
         "sat" => Smt::Differ(text.chars().take(400).collect()),
         other => Smt::Unknown(format!("{other} {}", String::from_utf8_lossy(&out.stderr).chars().take(200).collect::<String>())),
+    }
+}
+
+/// One rewritten region: the candidate computes `roots` (reference
+/// instruction, candidate instruction) from the same `leaves` (reference
+/// instruction, candidate instruction) with pure dataflow only; everything
+/// else in the two modules is the same code.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Region {
+    pub roots: Vec<(u32, u32)>,
+    pub leaves: Vec<(u32, u32)>,
+}
+
+/// The instructions `roots` compute from `leaves`: every one pure.
+fn closure(m: &Module, roots: &[u32], leaves: &[u32]) -> Result<Vec<u32>, String> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut stack: Vec<u32> = roots.to_vec();
+    while let Some(i) = stack.pop() {
+        if leaves.contains(&i) || !seen.insert(i) {
+            continue;
+        }
+        let inst = &m.insts[i as usize];
+        let ops: Vec<V> = match &inst.op {
+            Op::Bin(_, a, b) | Op::Cmp(_, a, b) => vec![*a, *b],
+            Op::Cast(_, a) | Op::Extract(a, _) => vec![*a],
+            Op::Select(a, b, c) => vec![*a, *b, *c],
+            Op::Call(f, xs) => {
+                let name = &m.funcs[*f as usize].name;
+                if effect(&m.funcs[*f as usize]) != Effect::Pure || name == "dx.op.annotateHandle" {
+                    return Err(format!("region holds {name}, which is not pure"));
+                }
+                xs.clone()
+            }
+            other => return Err(format!("region holds {other:?}")),
+        };
+        stack.extend(ops.into_iter().filter_map(|v| if let V::Inst(k) = v { Some(k) } else { None }));
+    }
+    Ok(seen.into_iter().collect())
+}
+
+fn const_eq(r: &Module, a: u32, x: &Module, b: u32) -> bool {
+    let (ta, ka) = &r.consts[a as usize];
+    let (tb, kb) = &x.consts[b as usize];
+    if !ty_eq(r, *ta, x, *tb) {
+        return false;
+    }
+    match (ka, kb) {
+        (Const::Aggregate(p), Const::Aggregate(q)) => {
+            p.len() == q.len() && p.iter().zip(q).all(|(&p, &q)| const_eq(r, p, x, q))
+        }
+        (Const::Undef, _) | (_, Const::Undef) => false,
+        (p, q) => p == q,
+    }
+}
+
+fn ty_eq(r: &Module, a: super::Ty, x: &Module, b: super::Ty) -> bool {
+    match (&r.types[a.0 as usize], &x.types[b.0 as usize]) {
+        (TypeDef::Ptr(p, s), TypeDef::Ptr(q, t)) => s == t && ty_eq(r, *p, x, *q),
+        (TypeDef::Struct(n, f), TypeDef::Struct(o, g)) => {
+            n == o && f.len() == g.len() && f.iter().zip(g).all(|(&f, &g)| ty_eq(r, f, x, g))
+        }
+        (TypeDef::Array(n, e), TypeDef::Array(o, f)) => n == o && ty_eq(r, *e, x, *f),
+        (TypeDef::Func(p, a), TypeDef::Func(q, b)) => {
+            ty_eq(r, *p, x, *q) && a.len() == b.len() && a.iter().zip(b).all(|(&a, &b)| ty_eq(r, a, x, b))
+        }
+        (p, q) => p == q,
+    }
+}
+
+/// Whether `r` and `x` are the same code outside the regions' instructions,
+/// with the regions' roots standing for each other.
+fn same_outside(r: &Module, x: &Module, out_r: &[u32], out_x: &[u32], roots: &[(u32, u32)]) -> Result<Vec<(u32, u32)>, String> {
+    if r.blocks.len() != x.blocks.len() {
+        return Err("block counts differ".into());
+    }
+    let mut map: HashMap<u32, u32> = roots.iter().copied().collect();
+    let mut pending = Vec::new();
+    let operand = |a: V, b: V, map: &HashMap<u32, u32>, pending: &mut Vec<(u32, u32)>| -> Result<(), String> {
+        match (a, b) {
+            (V::Inst(p), V::Inst(q)) => {
+                match map.get(&p) {
+                    Some(&m) if m != q => return Err(format!("%{p} stands for %{m}, used against %{q}")),
+                    Some(_) => {}
+                    None => pending.push((p, q)),
+                }
+                Ok(())
+            }
+            (V::Const(p), V::Const(q)) if const_eq(r, p, x, q) => Ok(()),
+            (V::Func(p), V::Func(q)) if r.funcs[p as usize].name == x.funcs[q as usize].name => Ok(()),
+            (V::Global(p), V::Global(q)) if r.globals[p as usize].name == x.globals[q as usize].name => Ok(()),
+            _ => Err(format!("operands {a:?} and {b:?} differ")),
+        }
+    };
+    for b in 0..r.blocks.len() {
+        let (rb, xb) = (&r.blocks[b], &x.blocks[b]);
+        let keep = |list: &[u32], out: &[u32]| -> Vec<u32> { list.iter().copied().filter(|i| !out.contains(i)).collect() };
+        let ri: Vec<u32> = rb.phis.iter().copied().chain(keep(&rb.body, out_r)).collect();
+        let xi: Vec<u32> = xb.phis.iter().copied().chain(keep(&xb.body, out_x)).collect();
+        if ri.len() != xi.len() || rb.phis.len() != xb.phis.len() {
+            return Err(format!("block {b}: {} instructions against {}", ri.len(), xi.len()));
+        }
+        for (&p, &q) in ri.iter().zip(&xi) {
+            let (a, c) = (&r.insts[p as usize], &x.insts[q as usize]);
+            if !ty_eq(r, a.ty, x, c.ty) {
+                return Err(format!("block {b}: %{p} and %{q} differ in type"));
+            }
+            let pairs: Vec<(V, V)> = match (&a.op, &c.op) {
+                (Op::Bin(o, a1, a2), Op::Bin(p2, b1, b2)) if o == p2 => vec![(*a1, *b1), (*a2, *b2)],
+                (Op::Cmp(o, a1, a2), Op::Cmp(p2, b1, b2)) if o == p2 => vec![(*a1, *b1), (*a2, *b2)],
+                (Op::Cast(o, a1), Op::Cast(p2, b1)) if o == p2 => vec![(*a1, *b1)],
+                (Op::Extract(a1, k), Op::Extract(b1, l)) if k == l => vec![(*a1, *b1)],
+                (Op::Select(a1, a2, a3), Op::Select(b1, b2, b3)) => vec![(*a1, *b1), (*a2, *b2), (*a3, *b3)],
+                (Op::Load(a1), Op::Load(b1)) => vec![(*a1, *b1)],
+                (Op::Store(a1, a2), Op::Store(b1, b2)) => vec![(*a1, *b1), (*a2, *b2)],
+                (Op::AtomicRmw(o, a1, a2), Op::AtomicRmw(p2, b1, b2)) if o == p2 => vec![(*a1, *b1), (*a2, *b2)],
+                (Op::CmpXchg(a1, a2, a3), Op::CmpXchg(b1, b2, b3)) => vec![(*a1, *b1), (*a2, *b2), (*a3, *b3)],
+                (Op::Gep(t, a1, xs), Op::Gep(u, b1, ys)) if ty_eq(r, *t, x, *u) && xs.len() == ys.len() => {
+                    std::iter::once((*a1, *b1)).chain(xs.iter().copied().zip(ys.iter().copied())).collect()
+                }
+                (Op::Call(f, xs), Op::Call(g, ys)) if r.funcs[*f as usize].name == x.funcs[*g as usize].name && xs.len() == ys.len() => {
+                    xs.iter().copied().zip(ys.iter().copied()).collect()
+                }
+                (Op::Phi(xs), Op::Phi(ys)) if xs.len() == ys.len() => {
+                    let mut v = Vec::new();
+                    for ((a1, f1), (b1, f2)) in xs.iter().zip(ys) {
+                        if f1 != f2 {
+                            return Err(format!("block {b}: phi %{p} incoming blocks differ"));
+                        }
+                        v.push((*a1, *b1));
+                    }
+                    v
+                }
+                _ => return Err(format!("block {b}: %{p} and %{q} are different operations")),
+            };
+            if let Some(&m) = map.get(&p)
+                && m != q
+            {
+                return Err(format!("%{p} is a root for %{m}, met against %{q}"));
+            }
+            map.insert(p, q);
+            for (u, v) in pairs {
+                operand(u, v, &map, &mut pending)?;
+            }
+        }
+        match (rb.term, xb.term) {
+            (Some(Term::Br(t)), Some(Term::Br(u))) if t == u => {}
+            (Some(Term::Ret), Some(Term::Ret)) | (None, None) => {}
+            (Some(Term::CondBr(c, t, f)), Some(Term::CondBr(d, u, g))) if t == u && f == g => {
+                operand(c, d, &map, &mut pending)?;
+            }
+            _ => return Err(format!("block {b}: terminators differ")),
+        }
+    }
+    for (p, q) in pending {
+        if map.get(&p) != Some(&q) {
+            return Err(format!("%{p} used against %{q}, which do not correspond"));
+        }
+    }
+    Ok(map.into_iter().collect())
+}
+
+/// The query whose `unsat` proves every region's candidate roots equal to
+/// its reference roots for all values of its leaves, after checking that
+/// the modules are the same code outside the regions.
+pub(crate) fn region_query(r: &Module, x: &Module, regions: &[Region], den: Denorm) -> Result<String, String> {
+    let mut out_r = Vec::new();
+    let mut out_x = Vec::new();
+    let mut sets = Vec::new();
+    for g in regions {
+        let lr: Vec<u32> = g.leaves.iter().map(|l| l.0).collect();
+        let lx: Vec<u32> = g.leaves.iter().map(|l| l.1).collect();
+        let sr = closure(r, &g.roots.iter().map(|p| p.0).collect::<Vec<_>>(), &lr)?;
+        let sx = closure(x, &g.roots.iter().map(|p| p.1).collect::<Vec<_>>(), &lx)?;
+        out_r.extend(&sr);
+        out_x.extend(&sx);
+        sets.push((sr, sx));
+    }
+    let all_roots: Vec<(u32, u32)> = regions.iter().flat_map(|g| g.roots.iter().copied()).collect();
+    let map = same_outside(r, x, &out_r, &out_x, &all_roots)?;
+    for g in regions {
+        for &(p, q) in &g.leaves {
+            if !out_r.contains(&p) && map.iter().find(|m| m.0 == p).map(|m| m.1) != Some(q) {
+                return Err(format!("leaf %{p} does not correspond to %{q}"));
+            }
+        }
+    }
+    let mut out = String::from("(set-logic ALL)\n");
+    let mut ufs = HashMap::new();
+    let mut fresh = 0;
+    let mut ok = Vec::new();
+    for (g, (sr, sx)) in regions.iter().zip(&sets) {
+        let mut leaves = Vec::new();
+        for &(p, q) in &g.leaves {
+            let (tp, tq) = (r.insts[p as usize].ty, x.insts[q as usize].ty);
+            if !ty_eq(r, tp, x, tq) {
+                return Err(format!("leaf %{p} and %{q} differ in type"));
+            }
+            leaves.push((p, q, tp));
+        }
+        let mut results = Vec::new();
+        for (tag, m, set, side) in [("reference", r, sr, 0), ("candidate", x, sx, 1)] {
+            let mut e = Enc {
+                m,
+                tag,
+                den,
+                out: &mut out,
+                ufs: &mut ufs,
+                fresh: &mut fresh,
+                vals: HashMap::new(),
+                events: Vec::new(),
+                lanes: Vec::new(),
+                edge: HashMap::new(),
+            };
+            for (k, &(p, q, t)) in leaves.iter().enumerate() {
+                let mut n = 0;
+                let v = e.shape(t, &mut |_, w| {
+                    n += 1;
+                    format!("leaf{k}x{n}w{w}")
+                })?;
+                e.vals.insert(if side == 0 { p } else { q }, v);
+            }
+            // declare the leaves once, on the reference side
+            if side == 0 {
+                for (k, &(_, _, t)) in leaves.iter().enumerate() {
+                    let mut n = 0;
+                    e.shape(t, &mut |e, w| {
+                        n += 1;
+                        let _ = writeln!(e.out, "(declare-const leaf{k}x{n}w{w} (_ BitVec {w}))");
+                        String::new()
+                    })?;
+                }
+            }
+            // operands before users
+            let mut todo: Vec<(u32, bool)> = set.iter().rev().map(|&i| (i, false)).collect();
+            while let Some((i, ready)) = todo.pop() {
+                if e.vals.contains_key(&i) {
+                    continue;
+                }
+                if !ready {
+                    todo.push((i, true));
+                    for v in operands(m, i) {
+                        if let V::Inst(k) = v
+                            && !e.vals.contains_key(&k)
+                        {
+                            if !set.contains(&k) {
+                                return Err(format!("{tag} region reads %{k}, not a leaf"));
+                            }
+                            todo.push((k, false));
+                        }
+                    }
+                    continue;
+                }
+                let v = eval(&mut e, i, false, false)?;
+                e.vals.insert(i, v);
+            }
+            let roots: Vec<Val> = g
+                .roots
+                .iter()
+                .map(|&(p, q)| e.vals.get(&if side == 0 { p } else { q }).cloned().ok_or("root not computed"))
+                .collect::<Result<_, _>>()?;
+            results.push(roots);
+        }
+        for (a, b) in results[0].iter().zip(&results[1]) {
+            let (mut fa, mut fb) = (Vec::new(), Vec::new());
+            flat(a, &mut fa);
+            flat(b, &mut fb);
+            if fa.len() != fb.len() {
+                return Err("roots differ in shape".into());
+            }
+            for (p, q) in fa.iter().zip(&fb) {
+                ok.push(format!("(= {p} {q})"));
+            }
+        }
+    }
+    let _ = writeln!(out, "(assert (not (and true {})))\n(check-sat)", ok.join(" "));
+    Ok(out)
+}
+
+fn flat(v: &Val, out: &mut Vec<String>) {
+    match v {
+        Val::S(t, _) => out.push(t.clone()),
+        Val::A(xs) => xs.iter().for_each(|x| flat(x, out)),
+    }
+}
+
+fn operands(m: &Module, i: u32) -> Vec<V> {
+    match &m.insts[i as usize].op {
+        Op::Bin(_, a, b) | Op::Cmp(_, a, b) => vec![*a, *b],
+        Op::Cast(_, a) | Op::Extract(a, _) => vec![*a],
+        Op::Select(a, b, c) => vec![*a, *b, *c],
+        Op::Call(_, xs) => xs.clone(),
+        _ => Vec::new(),
+    }
+}
+
+/// [`region_query`] through the solver.
+pub(crate) fn prove_regions(r: &Module, x: &Module, regions: &[Region], den: Denorm, timeout_ms: u64) -> Smt {
+    match region_query(r, x, regions, den) {
+        Ok(q) => solve(&q, timeout_ms),
+        Err(e) => Smt::Unsupported(e),
     }
 }
