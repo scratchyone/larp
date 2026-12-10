@@ -56,6 +56,20 @@ pub enum MemKind {
     Upload,
     /// GPU-written, CPU-read (cached system memory).
     Readback,
+    /// System memory the CPU maps write-back and shaders read and write
+    /// (D3D12 CUSTOM / WRITE_BACK / L0: the layer's host copies of title
+    /// memory). Mapped for its life; storage usage legal.
+    Shared,
+    /// Card memory the CPU maps write-combined (D3D12 GPU_UPLOAD, a large
+    /// BAR on Vulkan). Only where [`Caps::gpu_upload`].
+    GpuUpload,
+}
+
+impl MemKind {
+    /// The CPU maps buffers of this kind (coherent, for their life).
+    pub const fn mapped(self) -> bool {
+        !matches!(self, MemKind::Device)
+    }
 }
 
 /// What a heap may hold (D3D12's heap tier 1 split).
@@ -79,7 +93,7 @@ pub enum Placement<'a, H> {
     Committed,
     /// At `offset` in a heap; resources placed over the same bytes alias.
     Placed(&'a H, u64),
-    /// No memory until [`Device::bind_sparse`] binds some (buffers only).
+    /// No memory until [`Device::bind_sparse`] (buffers) or [`Device::bind_sparse_texture`] (textures) binds some.
     Reserved,
 }
 
@@ -652,6 +666,48 @@ pub struct Caps {
     /// Ticks per second of each queue's timestamps (`QueueKind` order).
     pub timestamp_hz: [u64; 3],
     pub queues: [bool; 3],
+    /// [`MemKind::GpuUpload`] exists (D3D12 `GPUUploadHeapSupported`; on
+    /// Vulkan a DEVICE_LOCAL | HOST_VISIBLE type on a heap past 256 MiB),
+    /// and the bytes of the heap it is on.
+    pub gpu_upload: bool,
+    pub gpu_upload_bytes: u64,
+    /// Reserved (sparse-resident) 2D / 3D textures.
+    pub sparse_textures: (bool, bool),
+}
+
+/// How a reserved texture is tiled ([`Device::texture_tiles`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TileShape {
+    /// Texels of one tile (width, height, depth).
+    pub tile: [u32; 3],
+    /// Bytes of one tile.
+    pub tile_bytes: u64,
+    /// Mips bound tile by tile; the rest are the packed tail.
+    pub standard_mips: u32,
+    /// The tail's offset in the texture's opaque range, and its bytes.
+    pub tail_offset: u64,
+    pub tail_bytes: u64,
+    /// The tail is per layer (`tail_offset + layer * tail_stride`).
+    pub tail_per_layer: bool,
+    pub tail_stride: u64,
+}
+
+/// Tiles of one subresource of a reserved texture, bound to heap memory
+/// (`memory`: heap and byte offset) or unbound. `at` and `size` in tiles.
+pub struct TextureSparseBind<'a, H> {
+    pub mip: u32,
+    pub layer: u32,
+    pub at: [u32; 3],
+    pub size: [u32; 3],
+    pub memory: Option<(&'a H, u64)>,
+}
+
+/// Bytes of a reserved texture's packed mip tail (offset into its opaque
+/// range, from [`TileShape::tail_offset`]), bound or unbound.
+pub struct TailBind<'a, H> {
+    pub offset: u64,
+    pub size: u64,
+    pub memory: Option<(&'a H, u64)>,
 }
 
 /// A host device.
@@ -710,6 +766,26 @@ pub trait Device: Sized + Send + Sync + 'static {
         waits: &[(&Self::Timeline, u64)],
         signals: &[(&Self::Timeline, u64)],
     ) -> Result<()>;
+    /// How a reserved texture of `desc` is tiled; `None` where the device
+    /// cannot reserve it.
+    fn texture_tiles(&self, desc: &TextureDesc) -> Option<TileShape> {
+        let _ = desc;
+        None
+    }
+    /// Binds (or unbinds) tiles and tail bytes of a reserved texture,
+    /// ordered on `queue` only by `waits`/`signals` (as [`Device::bind_sparse`]).
+    fn bind_sparse_texture(
+        &self,
+        queue: QueueKind,
+        texture: &Self::Texture,
+        binds: &[TextureSparseBind<'_, Self::Heap>],
+        tail: &[TailBind<'_, Self::Heap>],
+        waits: &[(&Self::Timeline, u64)],
+        signals: &[(&Self::Timeline, u64)],
+    ) -> Result<()> {
+        let _ = (queue, texture, binds, tail, waits, signals);
+        anyhow::bail!("{}: no reserved textures", self.backend())
+    }
     fn wait_idle(&self) -> Result<()>;
 }
 
