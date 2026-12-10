@@ -6938,7 +6938,7 @@ impl State {
         if self.is_masked_out(&p) {
             return Some(Prepare::MaskedOut);
         }
-        let p = self.quad_pipeline(p);
+        let p = self.quad_pipeline(&p).unwrap_or(p);
         let split = p.mesh_split.as_deref()?;
         // A program is drawn one way in every pipeline (`crate::meshsplit::mesh_only`).
         if crate::meshsplit::is_mesh_only(split.class) {
