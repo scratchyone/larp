@@ -996,7 +996,8 @@ impl<'f> SpirvEmitter<'f> {
                     if mad { me.farith(o::F_ADD, t, r, el(2, e)) } else { Ok(r) }
                 })
             }
-            Op::Rcp => {
+            // lower.rs lowers v_rcp_iflag_f32 exactly as v_rcp_f32.
+            Op::Rcp | Op::RcpVariant("v_rcp_iflag_f32") => {
                 self.rule(Rule::FloatUf);
                 each!(|me: &mut Self, e| {
                     let one = me.konst(s, if s == Scalar::F16 { 0x3c00 } else { 0x3f80_0000 });
