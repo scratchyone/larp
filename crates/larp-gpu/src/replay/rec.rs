@@ -158,6 +158,12 @@ impl Rec {
         self
     }
 
+    /// The payload so far (tests).
+    #[cfg(test)]
+    pub fn payload(&self) -> &[u8] {
+        &self.buf[4 + HEADER..]
+    }
+
     /// Writes the record into the stream (dropped if none is open).
     pub fn finish(mut self) {
         let len = (self.buf.len() - 4) as u32;

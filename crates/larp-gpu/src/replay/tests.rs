@@ -1,0 +1,126 @@
+//! Round trips of the recorded forms (no card needed).
+
+use super::custom;
+use super::rec::{Rd, Rec};
+
+fn map(run: u64, ours: u64) {
+    super::play_objects().set(run, ours as crate::object::This);
+}
+
+fn word(p: *const u8, at: usize) -> u64 {
+    // SAFETY: inside a test buffer.
+    unsafe { p.add(at).cast::<u64>().read_unaligned() }
+}
+
+#[test]
+fn barriers_map_their_resources() {
+    map(0x1000, 0xa000);
+    map(0x2000, 0xb000);
+    map(0x3000, 0xc000);
+    let mut b = [0u8; 64];
+    b[0..4].copy_from_slice(&1u32.to_le_bytes());
+    b[8..16].copy_from_slice(&0x1000u64.to_le_bytes());
+    b[16..24].copy_from_slice(&0x2000u64.to_le_bytes());
+    b[32..36].copy_from_slice(&0u32.to_le_bytes());
+    b[40..48].copy_from_slice(&0x3000u64.to_le_bytes());
+    b[48..56].copy_from_slice(&0x77u64.to_le_bytes());
+    let mut r = Rec::new(1, 26);
+    custom::enc_barriers(&mut r, 2, b.as_ptr());
+    let mut rd = Rd::new(r.payload());
+    let p = custom::dec_barriers(&mut rd);
+    assert_eq!(word(p, 8), 0xa000);
+    assert_eq!(word(p, 16), 0xb000);
+    assert_eq!(word(p, 40), 0xc000);
+    assert_eq!(word(p, 48), 0x77, "a transition's subresource word stays");
+}
+
+#[test]
+fn barrier_groups_map_texture_and_buffer_records() {
+    map(0x4000, 0xd000);
+    map(0x5000, 0xe000);
+    let tex = {
+        let mut t = [0u8; 64];
+        t[24..32].copy_from_slice(&0x4000u64.to_le_bytes());
+        t
+    };
+    let buf = {
+        let mut t = [0u8; 40];
+        t[16..24].copy_from_slice(&0x5000u64.to_le_bytes());
+        t
+    };
+    let global = [7u8; 16];
+    let mut groups = [0u8; 48];
+    for (i, (kind, ptr)) in [(1u32, tex.as_ptr()), (2, buf.as_ptr()), (0, global.as_ptr())].into_iter().enumerate() {
+        groups[i * 16..i * 16 + 4].copy_from_slice(&kind.to_le_bytes());
+        groups[i * 16 + 4..i * 16 + 8].copy_from_slice(&1u32.to_le_bytes());
+        groups[i * 16 + 8..i * 16 + 16].copy_from_slice(&(ptr as u64).to_le_bytes());
+    }
+    let mut r = Rec::new(2, 146);
+    custom::enc_groups(&mut r, 3, groups.as_ptr());
+    let mut rd = Rd::new(r.payload());
+    let p = custom::dec_groups(&mut rd);
+    let t = word(p, 8) as *const u8;
+    let b = word(p, 24) as *const u8;
+    let g = word(p, 40) as *const u8;
+    assert_eq!(word(t, 24), 0xd000);
+    assert_eq!(word(b, 16), 0xe000);
+    // SAFETY: the decoded global record's copy.
+    assert_eq!(unsafe { std::slice::from_raw_parts(g, 16) }, &global);
+}
+
+#[test]
+fn stream_carries_code_layout_and_root() {
+    map(0x6000, 0xf000);
+    let vs: Vec<u8> = (0..100u8).collect();
+    let name = b"POSITION\0";
+    let mut elem = [0u8; 32];
+    elem[0..8].copy_from_slice(&(name.as_ptr() as u64).to_le_bytes());
+    elem[8..12].copy_from_slice(&3u32.to_le_bytes());
+    let mut s = vec![0u8; 16 + 24 + 24];
+    s[0..4].copy_from_slice(&0u32.to_le_bytes());
+    s[8..16].copy_from_slice(&0x6000u64.to_le_bytes());
+    s[16..20].copy_from_slice(&1u32.to_le_bytes());
+    s[24..32].copy_from_slice(&(vs.as_ptr() as u64).to_le_bytes());
+    s[32..40].copy_from_slice(&(vs.len() as u64).to_le_bytes());
+    s[40..44].copy_from_slice(&12u32.to_le_bytes());
+    s[48..56].copy_from_slice(&(elem.as_ptr() as u64).to_le_bytes());
+    s[56..60].copy_from_slice(&1u32.to_le_bytes());
+    let mut desc = [0u8; 16];
+    desc[0..8].copy_from_slice(&(s.len() as u64).to_le_bytes());
+    desc[8..16].copy_from_slice(&(s.as_ptr() as u64).to_le_bytes());
+    let mut r = Rec::new(0, 86);
+    custom::enc_stream(&mut r, 0, desc.as_ptr());
+    let mut rd = Rd::new(r.payload());
+    let d = custom::dec_stream(&mut rd);
+    assert_eq!(word(d, 0), s.len() as u64);
+    let st = word(d, 8) as *const u8;
+    assert_eq!(word(st, 8), 0xf000, "root signature mapped");
+    let code = word(st, 24) as *const u8;
+    assert_eq!(word(st, 32), 100);
+    // SAFETY: the decoded bytecode's copy.
+    assert_eq!(unsafe { std::slice::from_raw_parts(code, 100) }, &vs[..]);
+    assert_ne!(code, vs.as_ptr());
+    let el = word(st, 48) as *const u8;
+    let n = word(el, 0) as *const u8;
+    // SAFETY: the decoded name's copy.
+    assert_eq!(unsafe { std::slice::from_raw_parts(n, 9) }, name);
+    assert_eq!(rd.left().len(), 0, "everything read back");
+}
+
+#[test]
+fn records_parse_back() {
+    let mut s = super::rec::MAGIC.to_vec();
+    for (k, payload) in [(1u64, &b"ab"[..]), (2, &b""[..])] {
+        let len = (super::rec::HEADER + payload.len()) as u32;
+        s.extend_from_slice(&len.to_le_bytes());
+        s.extend_from_slice(&k.to_le_bytes());
+        s.extend_from_slice(&9u32.to_le_bytes());
+        s.push(4);
+        s.extend_from_slice(&30u16.to_le_bytes());
+        s.extend_from_slice(payload);
+    }
+    let r = super::rec::records(&s).unwrap();
+    assert_eq!(r.len(), 2);
+    assert_eq!((r[0].seq, r[0].thread, r[0].table, r[0].slot, r[0].payload), (1, 9, 4, 30, &b"ab"[..]));
+    assert_eq!(r[1].payload.len(), 0);
+}

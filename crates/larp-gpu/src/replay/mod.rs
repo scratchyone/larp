@@ -54,6 +54,8 @@ mod methods;
 pub(crate) mod mem;
 pub mod play;
 pub(crate) mod rec;
+#[cfg(test)]
+mod tests;
 
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
