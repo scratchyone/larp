@@ -6,7 +6,7 @@
 //! (`PerceptualStats`). Host settings as larp-gpu sets them on a 5070 Ti
 //! (wave32, hardware f16 RTZ, native 16-bit, NVIDIA). `CENSUS_STRIDE` /
 //! `CENSUS_OFFSET` take containers `i % stride == offset`; `CENSUS_THREADS`
-//! (default all cores); `CENSUS_ONLY` (comma-separated indices). Reads only the file it is given; writes only counts.
+//! (default all cores); `CENSUS_ONLY` (comma-separated indices); `CENSUS_DXIL_DIR` (also write each container there, for dxv). Reads only the file it is given; writes only counts.
 use std::io::Write;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -56,7 +56,12 @@ fn main() {
                     let r = std::panic::catch_unwind(|| larp_shader::emit::translate(cs[i]));
                     let st = larp_shader::emit::take_perceptual_stats().unwrap_or_default();
                     let (stage, bytes, err) = match r {
-                        Ok(Ok(h)) => (format!("{:?}", h.stage), h.dxil.len(), String::new()),
+                        Ok(Ok(h)) => {
+                            if let Ok(d) = std::env::var("CENSUS_DXIL_DIR") {
+                                std::fs::write(format!("{d}/{i}.dxil"), &h.dxil).unwrap();
+                            }
+                            (format!("{:?}", h.stage), h.dxil.len(), String::new())
+                        }
                         Ok(Err(e)) => (String::new(), 0, e.to_string().replace([',', '\n'], ";")),
                         Err(_) => (String::new(), 0, "panic".into()),
                     };
