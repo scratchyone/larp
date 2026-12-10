@@ -73,9 +73,11 @@ impl SpliceEnv {
             origins,
             reference: values.into_iter().map(|(k, v, b)| (k, (v, b))).collect(),
             holds,
-            pieces: f.map.results.iter().chain(&f.map.values).map(|(&ir, p)| ((p.value.0, p.elem), ir)).collect(),
+            // (in machine-value order, so where several machine values share a DIR value
+            // the same one wins every run)
+            pieces: sorted(&f.map.results).chain(sorted(&f.map.values)).map(|(ir, p)| ((p.value.0, p.elem), ir)).collect(),
             piece_of: f.map.values.iter().map(|(&ir, p)| (ir, (p.value, p.elem))).collect(),
-            masks: f.map.masks.iter().map(|(&ir, v)| (v.0, ir)).collect(),
+            masks: sorted(&f.map.masks).map(|(ir, v)| (v.0, ir)).collect(),
             mask_of: f.map.masks.iter().map(|(&ir, v)| (ir, *v)).collect(),
             copied: HashMap::new(),
             loops: Vec::new(),
@@ -376,6 +378,12 @@ impl SpliceEnv {
         }
         Ok(out)
     }
+}
+
+fn sorted<T: Copy>(m: &HashMap<u32, T>) -> impl Iterator<Item = (u32, T)> {
+    let mut v: Vec<(u32, T)> = m.iter().map(|(&k, &x)| (k, x)).collect();
+    v.sort_by_key(|&(k, _)| k);
+    v.into_iter()
 }
 
 fn missing(inst: &Inst) -> EmitError {

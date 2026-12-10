@@ -1608,15 +1608,20 @@ impl<'a> L<'a> {
             1 => Ty::I32,
             _ => Ty::v(Scalar::I32, n),
         };
-        let Some(g) = guard else {
+        // An image read (sample, gather, load, query) runs in every lane and its result is
+        // merged under the guard, as the reference lowers it: under a branch the implicit
+        // derivatives of a quad whose lanes split would be undefined.
+        let read = matches!(op, Op::Sample { .. } | Op::Gather { .. } | Op::ImageLoad { .. } | Op::Query { .. });
+        if guard.is_none() || read && !regs.is_empty() {
             let i = self.inst(op, ty, args);
             let d = i.dst;
             self.code.push(i);
             if let Some(d) = d {
-                self.write(inst, &regs, d, None)?;
+                self.write(inst, &regs, d, guard)?;
             }
             return Ok(());
-        };
+        }
+        let g = guard.expect("guarded");
         // old values into variables, the op under the guard
         let mut vars = Vec::new();
 
