@@ -388,6 +388,9 @@ fn env_values(s: &Setting) -> String {
         Target::Exposure => "off, or a number from -2 to 2".to_owned(),
         Target::HudPlacement | Target::HudScale | Target::Reflex => names(),
         Target::FrameGeneration => format!("{}, or 0 to 6", names()),
+        Target::FrameGenerationMode => "fixed, dynamic, off, on, 0, 1".to_owned(),
+        Target::FrameGenerationTarget => "display, 0, or a frame rate from 30 to 240".to_owned(),
+        Target::RayReconstruction => "on, off, 1, 0, true, false".to_owned(),
         Target::OutputSize { .. } => {
             format!("{}, 4k, 2160p, 1440p, 1080p, 936p, 720p", names())
         }
