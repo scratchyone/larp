@@ -2550,6 +2550,14 @@ pub(crate) fn texture_memory(this: This) -> Option<(*const u8, ResourceDesc)> {
     (r.desc.dimension != BUFFER && !matches!(r.backing, Backing::Handle(_))).then(|| (r.data().cast_const(), r.desc))
 }
 
+/// The title memory a texture takes: its address and bytes where the title
+/// placed it (`crate::render_graph`); `None` for buffers, for an object at
+/// a loaded handle and for a description without a size.
+pub(crate) fn texture_span(this: This) -> Option<(u64, u64)> {
+    let (at, desc) = texture_memory(this)?;
+    Some((at as u64, footprint(&desc)?.size))
+}
+
 /// A buffer's host memory and size; `None` for textures.
 pub(crate) fn buffer_bytes(this: This) -> Option<(*mut u8, u64)> {
     if this.is_null() {

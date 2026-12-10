@@ -274,3 +274,13 @@ mod tests {
         }
     }
 }
+
+#[inline]
+pub(crate) fn opt_pass_fusion() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_off(
+        &ON,
+        "LARP_OPT_PASS_FUSION",
+        "render graph: owe the title's compute-to-compute barriers past dispatches with no hazard, opt-in",
+    )
+}
