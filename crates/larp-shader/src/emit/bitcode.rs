@@ -11,10 +11,16 @@ use std::hash::{BuildHasherDefault, Hasher};
 pub(crate) mod compiler;
 pub mod opt;
 mod pairs;
-#[cfg(test)]
+#[cfg(any(test, feature = "decomp"))]
 pub(crate) mod interp;
+#[cfg(any(test, feature = "decomp"))]
+pub mod smt;
+#[cfg(any(test, feature = "decomp"))]
+pub mod check_bridge;
 #[cfg(test)]
 pub(crate) mod ll;
+#[cfg(test)]
+mod check_tests;
 #[cfg(test)]
 mod cfg_tests;
 #[cfg(test)]
@@ -333,7 +339,7 @@ enum MdDef {
 }
 
 #[derive(Default, Clone)]
-pub(crate) struct Module {
+pub struct Module {
     types: Vec<TypeDef>,
     type_ids: FxHashMap<TypeDef, u32>,
     /// Cached primitive type ids, populated on first insertion so `types` order

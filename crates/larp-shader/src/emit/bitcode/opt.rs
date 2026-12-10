@@ -757,7 +757,7 @@ fn map_operands(op: &mut Op, mut f: impl FnMut(V) -> V) {
 
 /// What a call does besides returning its result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Effect {
+pub(crate) enum Effect {
     /// Nothing, and the result depends on the arguments alone for the whole
     /// run of the shader (arithmetic, handles, inputs, constant buffers,
     /// resource sizes).
@@ -772,7 +772,7 @@ pub(super) enum Effect {
     Writes,
 }
 
-pub(super) fn effect(f: &Func) -> Effect {
+pub(crate) fn effect(f: &Func) -> Effect {
     let name = f.name.strip_prefix("dx.op.").unwrap_or(&f.name);
     match f.attr {
         Some(Attr::ReadNone) => Effect::Pure,
