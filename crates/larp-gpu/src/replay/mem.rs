@@ -298,6 +298,9 @@ pub(crate) fn window_opens() {
     }
     let mut guard = state();
     let s = guard.get_or_insert_default();
+    // Every page goes whole now: what was last sent is forgotten (a page
+    // that changed between windows and changes back must be sent again).
+    s.sent.clear();
     for (&at, r) in s.ranges.iter_mut() {
         if r.watched != Some(false) {
             match crate::watch::writes(at, at + r.len) {
