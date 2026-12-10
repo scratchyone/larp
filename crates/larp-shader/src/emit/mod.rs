@@ -505,6 +505,13 @@ pub fn root_dwords_share(stage: HwStage) -> u32 {
     }
 }
 
+/// Per IR block, whether a quad's lanes are in it together (today's path asks the quad
+/// whether some lane is live only there), for larp-decomp.
+#[cfg(feature = "decomp")]
+pub fn decomp_quad_blocks(st: &crate::structure::Structured) -> Option<Vec<bool>> {
+    lower::quad_blocks(st)
+}
+
 /// The native program [`translate`] works on and its SSA form, for larp-decomp.
 #[cfg(feature = "decomp")]
 pub fn decomp_input(container: &[u8]) -> Result<(crate::native::NativeProgram, crate::ir::Program), ShaderError> {

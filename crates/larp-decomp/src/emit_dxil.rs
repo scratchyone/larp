@@ -1291,6 +1291,12 @@ impl<'b, 'm> Emitter<'b, 'm> {
                     me.bin(0, a, b)
                 })
             }
+            Op::IsHelper => {
+                // as today's path asks it (quad_live): dx.op.isHelperLane, read-only
+                self.stats.wave_ops = true;
+                let t1 = self.int_ty(1);
+                out.push(self.dx_op("isHelperLane.i1", 3, t1, 221, &[])?);
+            }
             Op::QuadAny => {
                 need(1)?;
                 self.rule(Rule::QuadOp);

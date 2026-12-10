@@ -498,6 +498,9 @@ pub enum Op {
     /// Whole-quad: is the I1 set in any of the quad's four lanes, inactive (helper or
     /// killed) lanes included (`s_wqm` on a mask, a pixel program's live mask).
     QuadAny,
+    /// I1: this lane is a helper lane (it runs only so its quad has derivatives; it was
+    /// never covered, so the console's live mask does not have it).
+    IsHelper,
 
     // ---- memory / resources ----
     /// Load `ty` from `space`. Args: the descriptor (`<4 x i32>`) or 64-bit base address
