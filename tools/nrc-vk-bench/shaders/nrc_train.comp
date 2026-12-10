@@ -1,0 +1,224 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_atomic_float : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// Fully fused NRC training step (forward + backward + weight gradients).
+//
+// Every subgroup runs forward and backward for its own 16 rows; all layer
+// activations and deltas stay in per-subgroup shared tiles and cooperative-
+// matrix registers. Weight gradients dW_l = H_{l-1}^T * delta_l are reduced
+// over the workgroup's rows in fp32 cooperative-matrix accumulators (each
+// subgroup owns a fixed set of 16x16 dW tiles) and written once per workgroup
+// as a partial; nrc_adam sums the partials in a fixed order (deterministic).
+// Hash-grid gradients are scattered with fp32 atomics.
+//
+// Loss: relative L2, L = 1/3 sum_c (p - t)^2 / (sg(p)^2 + 0.01), per row;
+// deltas are d(sum of row losses)/dp, the 1/batch factor is applied in Adam.
+#include "nrc_common.glsl"
+
+layout(local_size_x_id = 0) in; // SG * subgroup size
+layout(constant_id = 1) const uint ITER = 8u; // 16-row tiles per subgroup
+
+layout(set = 0, binding = 0, std430) readonly buffer Samples { Query q[]; };
+layout(set = 0, binding = 1, std430) readonly buffer WeightsH { float16_t wh[]; };
+layout(set = 0, binding = 2, std430) readonly buffer GridH { f16vec2 grid_h[]; };
+layout(set = 0, binding = 3, std430) readonly buffer Targets { vec4 tgt[]; };
+layout(set = 0, binding = 4, std430) writeonly buffer Partials { float partial[]; };
+layout(set = 0, binding = 5, std430) buffer GridGrad { float grid_grad[]; };
+layout(set = 0, binding = 6, std430) buffer Loss { float loss_sum[]; };
+
+#define X_ELEMS (TILE * S_IN)
+#define H_ELEMS (TILE * S_HID)
+#define D_ELEMS (TILE * S_OUT)
+#define X_OFF 0
+#define H1_OFF (X_OFF + X_ELEMS)
+#define H2_OFF (H1_OFF + H_ELEMS)
+#define H3_OFF (H2_OFF + H_ELEMS)
+#define T_OFF (H3_OFF + H_ELEMS)
+#define D_OFF (T_OFF + H_ELEMS)
+#define SG_ELEMS (D_OFF + D_ELEMS)
+
+shared float16_t sh[SG * SG_ELEMS];
+shared float shf[SG * TILE * N_OUT];
+
+#define ENC_DST sh
+#include "nrc_encode.glsl"
+
+void sg_sync() {
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
+}
+
+// Forward: out = relu(in * W), weights read from the fp16 weight buffer.
+void fwd(uint in_off, uint in_s, uint kt, uint w_off, uint w_s, uint nt, uint out_off, uint out_s) {
+    for (uint n = 0u; n < nt; ++n) {
+        Acc32 acc = Acc32(0.0);
+        for (uint k = 0u; k < kt; ++k) {
+            MatA a;
+            MatB b;
+            coopMatLoad(a, sh, in_off + k * TILE, in_s, RM);
+            coopMatLoad(b, wh, w_off + k * TILE * w_s + n * TILE, w_s, RM);
+            acc = coopMatMulAdd(a, b, acc);
+        }
+        for (int i = 0; i < acc.length(); ++i) acc[i] = max(acc[i], 0.0);
+        coopMatStore(Acc16(acc), sh, out_off + n * TILE, out_s, RM);
+    }
+}
+
+// Backward through W: out[16 x IN] = d[16 x OUT] * W^T, then ReLU mask with h.
+void bwd(uint d_off, uint d_s, uint w_off, uint n_in, uint n_out, uint out_off, uint h_off) {
+    for (uint n = 0u; n < n_in / TILE; ++n) {
+        Acc32 acc = Acc32(0.0);
+        for (uint k = 0u; k < n_out / TILE; ++k) {
+            MatA a;
+            MatB b;
+            coopMatLoad(a, sh, d_off + k * TILE, d_s, RM);
+            coopMatLoad(b, wh, w_off + n * TILE * n_out + k * TILE, n_out, CM);
+            acc = coopMatMulAdd(a, b, acc);
+        }
+        coopMatStore(Acc16(acc), sh, out_off + n * TILE, S_HID, RM);
+    }
+    sg_sync();
+    for (uint e = gl_SubgroupInvocationID; e < TILE * n_in; e += gl_SubgroupSize) {
+        uint r = e / n_in, c = e % n_in;
+        if (sh[h_off + r * S_HID + c] <= float16_t(0.0)) sh[out_off + r * S_HID + c] = float16_t(0.0);
+    }
+}
+
+// dW tile (i, o) += sum over the workgroup's subgroups of H_s^T[i] * D_s[o].
+Acc32 dw_tile(Acc32 acc, uint t, uint n_out, uint h_rel, uint h_s, uint d_rel, uint d_s) {
+    uint ot = n_out / TILE;
+    uint i = t / ot, o = t % ot;
+    for (uint s = 0u; s < SG; ++s) {
+        MatA a;
+        MatB b;
+        coopMatLoad(a, sh, s * SG_ELEMS + h_rel + i * TILE, h_s, CM);
+        coopMatLoad(b, sh, s * SG_ELEMS + d_rel + o * TILE, d_s, RM);
+        acc = coopMatMulAdd(a, b, acc);
+    }
+    return acc;
+}
+
+void store_dw(Acc32 acc, uint t, uint w_off, uint n_out) {
+    uint ot = n_out / TILE;
+    uint i = t / ot, o = t % ot;
+    coopMatStore(acc, partial, gl_WorkGroupID.x * N_WEIGHTS + w_off + i * TILE * n_out + o * TILE, n_out, RM);
+}
+
+#define NT1 ((N_IN / TILE) * (N_HID / TILE) / SG)
+#define NT2 ((N_HID / TILE) * (N_HID / TILE) / SG)
+#define NT4 ((N_HID / TILE) * (N_OUT / TILE) / SG)
+
+void main() {
+    uint sg = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    uint b = sg * SG_ELEMS;
+    uint bf = sg * TILE * N_OUT;
+
+    Acc32 g1[NT1];
+    Acc32 g2[NT2];
+    Acc32 g3[NT2];
+    Acc32 g4[NT4];
+    [[unroll]] for (uint j = 0u; j < NT1; ++j) g1[j] = Acc32(0.0);
+    [[unroll]] for (uint j = 0u; j < NT2; ++j) { g2[j] = Acc32(0.0); g3[j] = Acc32(0.0); }
+    [[unroll]] for (uint j = 0u; j < NT4; ++j) g4[j] = Acc32(0.0);
+
+    float loss = 0.0;
+    for (uint it = 0u; it < ITER; ++it) {
+        uint row0 = ((gl_WorkGroupID.x * ITER + it) * SG + sg) * TILE;
+
+        // Forward (subgroup-local).
+        encode_tile(row0, b + X_OFF, S_IN);
+        sg_sync();
+        fwd(b + X_OFF, S_IN, N_IN / TILE, W1_OFF, N_HID, N_HID / TILE, b + H1_OFF, S_HID);
+        sg_sync();
+        fwd(b + H1_OFF, S_HID, N_HID / TILE, W2_OFF, N_HID, N_HID / TILE, b + H2_OFF, S_HID);
+        sg_sync();
+        fwd(b + H2_OFF, S_HID, N_HID / TILE, W3_OFF, N_HID, N_HID / TILE, b + H3_OFF, S_HID);
+        sg_sync();
+        for (uint n = 0u; n < N_OUT / TILE; ++n) {
+            Acc32 acc = Acc32(0.0);
+            for (uint k = 0u; k < N_HID / TILE; ++k) {
+                MatA a;
+                MatB w;
+                coopMatLoad(a, sh, b + H3_OFF + k * TILE, S_HID, RM);
+                coopMatLoad(w, wh, W4_OFF + k * TILE * N_OUT + n * TILE, N_OUT, RM);
+                acc = coopMatMulAdd(a, w, acc);
+            }
+            coopMatStore(acc, shf, bf + n * TILE, N_OUT, RM);
+        }
+        sg_sync();
+
+        // Relative L2 loss gradient -> D (fp16).
+        for (uint e = lane; e < TILE * N_OUT; e += gl_SubgroupSize) {
+            uint r = e / N_OUT, c = e % N_OUT;
+            uint row = row0 + r;
+            float d = 0.0;
+            if (c < 3u && row < pc.n_rows) {
+                float p = shf[bf + e];
+                float t = tgt[row][c];
+                float den = p * p + 0.01;
+                loss += (p - t) * (p - t) / den / 3.0;
+                d = clamp(2.0 * (p - t) / den / 3.0, -16384.0, 16384.0);
+            }
+            sh[b + D_OFF + r * S_OUT + c] = float16_t(d);
+        }
+        barrier();
+
+        // Layer 4: dW4 += H3^T D; delta3 = (D W4^T) * relu'(H3) -> T.
+        [[unroll]] for (uint j = 0u; j < NT4; ++j) g4[j] = dw_tile(g4[j], sg + j * SG, N_OUT, H3_OFF, S_HID, D_OFF, S_OUT);
+        bwd(b + D_OFF, S_OUT, W4_OFF, N_HID, N_OUT, b + T_OFF, b + H3_OFF);
+        barrier();
+
+        // Layer 3: dW3 += H2^T delta3; delta2 = (delta3 W3^T) * relu'(H2) -> H3 slot.
+        [[unroll]] for (uint j = 0u; j < NT2; ++j) g3[j] = dw_tile(g3[j], sg + j * SG, N_HID, H2_OFF, S_HID, T_OFF, S_HID);
+        bwd(b + T_OFF, S_HID, W3_OFF, N_HID, N_HID, b + H3_OFF, b + H2_OFF);
+        barrier();
+
+        // Layer 2: dW2 += H1^T delta2; delta1 = (delta2 W2^T) * relu'(H1) -> T.
+        [[unroll]] for (uint j = 0u; j < NT2; ++j) g2[j] = dw_tile(g2[j], sg + j * SG, N_HID, H1_OFF, S_HID, H3_OFF, S_HID);
+        bwd(b + H3_OFF, S_HID, W2_OFF, N_HID, N_HID, b + T_OFF, b + H1_OFF);
+        barrier();
+
+        // Layer 1: dW1 += X^T delta1; grid feature gradient dX[:, 0:16] = delta1 W1[0:16, :]^T.
+        [[unroll]] for (uint j = 0u; j < NT1; ++j) g1[j] = dw_tile(g1[j], sg + j * SG, N_HID, X_OFF, S_IN, T_OFF, S_HID);
+        for (uint n = 0u; n < 2u * N_LEVELS / TILE; ++n) {
+            Acc32 acc = Acc32(0.0);
+            for (uint k = 0u; k < N_HID / TILE; ++k) {
+                MatA a;
+                MatB w;
+                coopMatLoad(a, sh, b + T_OFF + k * TILE, S_HID, RM);
+                coopMatLoad(w, wh, W1_OFF + n * TILE * N_HID + k * TILE, N_HID, CM);
+                acc = coopMatMulAdd(a, w, acc);
+            }
+            coopMatStore(acc, shf, bf + n * TILE, N_OUT, RM);
+        }
+        sg_sync();
+        for (uint e = lane; e < TILE * N_LEVELS; e += gl_SubgroupSize) {
+            uint r = e / N_LEVELS, l = e % N_LEVELS;
+            uint row = row0 + r;
+            if (row >= pc.n_rows) continue;
+            vec2 g = vec2(shf[bf + r * N_OUT + 2u * l], shf[bf + r * N_OUT + 2u * l + 1u]);
+            if (g == vec2(0.0)) continue;
+            vec3 p01 = (q[row].pos - pc.aabb_min.xyz) * pc.aabb_inv_ext.xyz;
+            uint idx[8];
+            float w[8];
+            grid_corners(p01, l, idx, w);
+            uint lvl = l << pc.grid_log2;
+            [[unroll]] for (uint c = 0u; c < 8u; ++c) {
+                uint gi = 2u * (lvl + idx[c]);
+                atomicAdd(grid_grad[gi], w[c] * g.x);
+                atomicAdd(grid_grad[gi + 1u], w[c] * g.y);
+            }
+        }
+        barrier();
+    }
+
+    [[unroll]] for (uint j = 0u; j < NT1; ++j) store_dw(g1[j], sg + j * SG, W1_OFF, N_HID);
+    [[unroll]] for (uint j = 0u; j < NT2; ++j) store_dw(g2[j], sg + j * SG, W2_OFF, N_HID);
+    [[unroll]] for (uint j = 0u; j < NT2; ++j) store_dw(g3[j], sg + j * SG, W3_OFF, N_HID);
+    [[unroll]] for (uint j = 0u; j < NT4; ++j) store_dw(g4[j], sg + j * SG, W4_OFF, N_OUT);
+
+    loss = subgroupAdd(loss);
+    if (subgroupElect()) atomicAdd(loss_sum[0], loss);
+}

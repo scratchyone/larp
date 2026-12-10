@@ -1,0 +1,111 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Fully fused NRC inference: hash-grid + SH encoding -> 48-64-64-64-16 MLP -> RGB.
+// Weights are staged once per workgroup into shared memory; every layer's
+// activations live in cooperative-matrix registers and a per-subgroup shared
+// tile, never in global memory. Each subgroup owns 16 rows per iteration.
+#include "nrc_common.glsl"
+
+layout(local_size_x_id = 0) in; // SG * subgroup size
+layout(constant_id = 1) const uint ITER = 8u; // 16-row tiles per subgroup
+
+layout(set = 0, binding = 0, std430) readonly buffer Queries { Query q[]; };
+layout(set = 0, binding = 1, std430) readonly buffer WeightsH { float16_t wh[]; };
+layout(set = 0, binding = 2, std430) readonly buffer GridH { f16vec2 grid_h[]; };
+layout(set = 0, binding = 3, std430) writeonly buffer Out { uvec2 rgb[]; };
+
+#define SW1 0
+#define SW2 (SW1 + N_IN * S_HID)
+#define SW3 (SW2 + N_HID * S_HID)
+#define SW4 (SW3 + N_HID * S_HID)
+#define SW_SIZE (SW4 + N_HID * S_OUT)
+#define TILE_ELEMS (TILE * S_HID)
+
+shared float16_t sW[SW_SIZE];
+shared float16_t sAct[SG * 2 * TILE_ELEMS];
+
+#define ENC_DST sAct
+#include "nrc_encode.glsl"
+
+#ifdef ACC16
+#define Acc Acc16
+#define ACC_T float16_t
+#else
+#define Acc Acc32
+#define ACC_T float
+#endif
+
+void sg_sync() {
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
+}
+
+// out[16 x 16*NT] = act(in[16 x 16*KT] * W[16*KT x 16*NT])
+void layer(uint in_off, uint kt, uint w_off, uint w_stride, uint nt, uint out_off, bool relu) {
+    for (uint n = 0u; n < nt; ++n) {
+        Acc acc = Acc(ACC_T(0.0));
+        for (uint k = 0u; k < kt; ++k) {
+            MatA a;
+            MatB b;
+            coopMatLoad(a, sAct, in_off + k * TILE, S_HID, RM);
+            coopMatLoad(b, sW, w_off + k * TILE * w_stride + n * TILE, w_stride, RM);
+            acc = coopMatMulAdd(a, b, acc);
+        }
+        if (relu) {
+            for (int i = 0; i < acc.length(); ++i) acc[i] = max(acc[i], ACC_T(0.0));
+        }
+        Acc16 h = Acc16(acc);
+        coopMatStore(h, sAct, out_off + n * TILE, S_HID, RM);
+    }
+}
+
+void stage_weights() {
+    for (uint i = gl_LocalInvocationIndex; i < N_WEIGHTS; i += gl_WorkGroupSize.x) {
+        uint dst;
+        if (i < W2_OFF) {
+            dst = SW1 + (i / N_HID) * S_HID + i % N_HID;
+        } else if (i < W3_OFF) {
+            uint j = i - W2_OFF;
+            dst = SW2 + (j / N_HID) * S_HID + j % N_HID;
+        } else if (i < W4_OFF) {
+            uint j = i - W3_OFF;
+            dst = SW3 + (j / N_HID) * S_HID + j % N_HID;
+        } else {
+            uint j = i - W4_OFF;
+            dst = SW4 + (j / N_OUT) * S_OUT + j % N_OUT;
+        }
+        sW[dst] = wh[i];
+    }
+}
+
+void main() {
+    stage_weights();
+    barrier();
+
+    uint sg = gl_SubgroupID;
+    uint t0 = sg * 2u * TILE_ELEMS;
+    uint t1 = t0 + TILE_ELEMS;
+    for (uint it = 0u; it < ITER; ++it) {
+        uint row0 = ((gl_WorkGroupID.x * ITER + it) * SG + sg) * TILE;
+        if (row0 >= pc.n_rows) break;
+        encode_tile(row0, t0, S_HID);
+        sg_sync();
+        layer(t0, N_IN / TILE, SW1, S_HID, N_HID / TILE, t1, true);
+        sg_sync();
+        layer(t1, N_HID / TILE, SW2, S_HID, N_HID / TILE, t0, true);
+        sg_sync();
+        layer(t0, N_HID / TILE, SW3, S_HID, N_HID / TILE, t1, true);
+        sg_sync();
+        layer(t1, N_HID / TILE, SW4, S_OUT, N_OUT / TILE, t0, false);
+        sg_sync();
+        for (uint r = gl_SubgroupInvocationID; r < TILE; r += gl_SubgroupSize) {
+            uint row = row0 + r;
+            if (row < pc.n_rows) {
+                uint o = t0 + r * S_HID;
+                vec3 c = max(vec3(sAct[o], sAct[o + 1u], sAct[o + 2u]), vec3(0.0));
+                rgb[row] = uvec2(packHalf2x16(c.xy), packHalf2x16(vec2(c.z, 1.0)));
+            }
+        }
+        sg_sync();
+    }
+}

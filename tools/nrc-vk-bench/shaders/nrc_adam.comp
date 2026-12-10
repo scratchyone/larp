@@ -1,0 +1,54 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Adam over the MLP weights (summing the training workgroups' dW partials in a
+// fixed order) and over the hash-grid features (consuming and clearing the
+// atomically accumulated gradient). fp32 master parameters and moments; fp16
+// copies feed the cooperative-matrix kernels.
+#include "nrc_common.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer Partials { float partial[]; };
+layout(set = 0, binding = 1, std430) buffer WeightsF { float wf[]; };
+layout(set = 0, binding = 2, std430) buffer WeightsM { vec2 wmv[]; };
+layout(set = 0, binding = 3, std430) writeonly buffer WeightsH { float16_t wh[]; };
+layout(set = 0, binding = 4, std430) buffer GridF { vec2 grid_f[]; };
+layout(set = 0, binding = 5, std430) buffer GridM { vec4 grid_mv[]; };
+layout(set = 0, binding = 6, std430) buffer GridGrad { vec2 grid_grad[]; };
+layout(set = 0, binding = 7, std430) writeonly buffer GridH { f16vec2 grid_h[]; };
+
+float adam(float p, float g, inout vec2 mv) {
+    mv.x = pc.beta1 * mv.x + (1.0 - pc.beta1) * g;
+    mv.y = pc.beta2 * mv.y + (1.0 - pc.beta2) * g * g;
+    float mh = mv.x * pc.bc1;
+    float vh = mv.y * pc.bc2;
+    return p - pc.lr * mh / (sqrt(vh) + pc.eps);
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i < N_WEIGHTS) {
+        float g = 0.0;
+        for (uint w = 0u; w < pc.n_partials; ++w) g += partial[w * N_WEIGHTS + i];
+        g *= pc.inv_batch;
+        vec2 mv = wmv[i];
+        float p = adam(wf[i], g, mv);
+        wf[i] = p;
+        wmv[i] = mv;
+        wh[i] = float16_t(p);
+        return;
+    }
+    uint j = i - N_WEIGHTS;
+    if (j >= (N_LEVELS << pc.grid_log2)) return;
+    vec2 g = grid_grad[j] * pc.inv_batch;
+    grid_grad[j] = vec2(0.0);
+    vec4 mv = grid_mv[j];
+    vec2 p = grid_f[j];
+    vec2 m0 = mv.xy, m1 = mv.zw;
+    vec2 mvx = vec2(m0.x, m1.x), mvy = vec2(m0.y, m1.y);
+    p.x = adam(p.x, g.x, mvx);
+    p.y = adam(p.y, g.y, mvy);
+    grid_mv[j] = vec4(mvx.x, mvy.x, mvx.y, mvy.y);
+    grid_f[j] = p;
+    grid_h[j] = f16vec2(p);
+}

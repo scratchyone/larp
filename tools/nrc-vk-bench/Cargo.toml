@@ -1,0 +1,15 @@
+[package]
+name = "nrc-vk-bench"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+ash = { version = "0.38", default-features = false, features = ["loaded", "debug", "std"] }
+half = "2.4"
+
+[profile.release]
+debug = false
+opt-level = 3
