@@ -245,6 +245,10 @@ pub fn loop_report() -> bool {
 ///   1073741824 sound float facts for 512 beyond arithmetic (a `sampleCmp*`
 ///   result is in [0, 1] and never NaN; `max(x, +0.0)` with its signed-zero
 ///   fixup reads NaN, -0.0 and +0.0 alike).
+///   2147483648 register pressure of every stage: cheap values (halves
+///   widened to floats, integer arithmetic and casts, selects) made again at
+///   later uses and moved down to their first use within a block where what
+///   they are made of is live anyway.
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).

@@ -87,6 +87,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
 mod guarded_facts;
+mod live_range;
 mod mesh_counts;
 mod mesh_pso;
 mod msps;
@@ -244,6 +245,14 @@ pub const BARRIER_FENCES: u32 = 536_870_912;
 /// `max(x, +0.0)` with its signed-zero fixup maps NaN, `-0.0` and `+0.0` in
 /// `x` to `+0.0`.
 pub const FINITE_SRC: u32 = 1_073_741_824;
+/// Register pressure of every stage, after every other pass: the cheap
+/// values `MS_PS_REMAT` makes again, in compute and vertex programs too,
+/// and with halves widened to floats (`legacyF16ToF32`, so a packed dword
+/// stays live in place of its two floats), integer casts, integers
+/// converted to floats and selects; then, within a block, such values
+/// moved down to their first use where what they are made of is live
+/// there anyway (`live_range`). Values and effects are unchanged.
+pub const LIVE_RANGE: u32 = 1 << 31;
 /// The passes over the module.
 pub const MODULE: u32 = DEAD
     | FOLD
@@ -270,7 +279,8 @@ pub const MODULE: u32 = DEAD
     | MESH_COUNTS
     | PAGES
     | BARRIER_FENCES
-    | FINITE_SRC;
+    | FINITE_SRC
+    | LIVE_RANGE;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST | F16_HW_NEAREST | NATIVE_BFE | NATIVE_16BIT;
 
@@ -1017,8 +1027,11 @@ impl Module {
         } else if cs_hot {
             self.sink_single_branch();
         }
-        if self.is_mesh_or_pixel && passes & MS_PS_REMAT != 0 && self.remat_cheap_values() {
+        if self.is_mesh_or_pixel && passes & MS_PS_REMAT != 0 && self.remat_cheap_values(false) {
             self.drop_dead_insts();
+        }
+        if passes & LIVE_RANGE != 0 {
+            self.shorten_live_ranges();
         }
     }
 
@@ -12345,7 +12358,7 @@ mod tests {
             DEAD, FOLD, REUSE, FACTS, LOADS, FIRST, FIXED, COALESCE, WRAP, FINITE_MUL, HOIST, CFG,
             WAVE_BARRIERS, F16_HW_NEAREST, BIT_ALG, NATIVE_BFE, NATIVE_16BIT, BITCAST_CARRIERS,
             MINCUT_RETYPE, GUARDED_FUSE, MS_PS_HOT, CS_HOT, MESH_PSO_OPT, MS_PS_REMAT, MS_PS_UNIFORM,
-            WIDEN_LOADS, MESH_COUNTS, PAGES, BARRIER_FENCES, FINITE_SRC,
+            WIDEN_LOADS, MESH_COUNTS, PAGES, BARRIER_FENCES, FINITE_SRC, LIVE_RANGE,
         ];
         let mut seen = 0u32;
         for bit in passes {
@@ -12358,8 +12371,8 @@ mod tests {
         assert_eq!(ALL & ROOT_CBV, 0);
         assert_eq!((CS_HOT, MESH_PSO_OPT), (1 << 21, 1 << 22));
         assert_eq!(
-            (WIDEN_LOADS, MESH_COUNTS, PAGES, ROOT_CBV, BARRIER_FENCES, FINITE_SRC),
-            (1 << 25, 1 << 26, 1 << 27, 1 << 28, 1 << 29, 1 << 30)
+            (WIDEN_LOADS, MESH_COUNTS, PAGES, ROOT_CBV, BARRIER_FENCES, FINITE_SRC, LIVE_RANGE),
+            (1 << 25, 1 << 26, 1 << 27, 1 << 28, 1 << 29, 1 << 30, 1 << 31)
         );
     }
 
