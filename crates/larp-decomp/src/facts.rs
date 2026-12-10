@@ -703,6 +703,76 @@ fn u24(a: IFact) -> IFact {
     if a.hi < 1 << 24 { a } else { iand(a, IFact::konst(0x00FF_FFFF)) }
 }
 
+/// What the facts may assume about DXIL ops the checker (T4, `smt.rs`) does not define to
+/// the bit. Off by default: the checker models them as uninterpreted functions with no
+/// constraint, so a fact derived from their results (and every rewrite relying on it)
+/// cannot be proven there. `LARP_T2_AXIOMS` (comma list) turns them on for measurement
+/// or once the checker asserts the same axioms:
+/// - `uf` (any of `sqrt`, `rsq`, `exp`, `trig`, `frc`, `fmad`): class facts of those ops'
+///   results as the D3D11.3 / DXIL.rst tables state them ([`uf_class`]); names and
+///   citations in `larp_shader::emit::bitcode::smt::axiom`.
+/// - `zpair`: DXIL FMax/FMin of a +0/−0 pair returns one of the two zeros.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Axioms {
+    pub uf: bool,
+    pub zpair: bool,
+}
+
+thread_local! {
+    static NO_AXIOMS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether spec axiom `name` is on (`LARP_T2_AXIOMS`) and not suspended by [`without_axioms`].
+pub fn axiom(name: &str) -> bool {
+    !NO_AXIOMS.with(|c| c.get()) && larp_shader::emit::bitcode::smt::axiom(name)
+}
+
+/// Runs `f` with every spec axiom off on this thread (to tell which rewrites rest on one).
+pub fn without_axioms<R>(f: impl FnOnce() -> R) -> R {
+    let old = NO_AXIOMS.with(|c| c.replace(true));
+    let r = f();
+    NO_AXIOMS.with(|c| c.set(old));
+    r
+}
+
+pub fn axioms() -> Axioms {
+    Axioms { uf: ["sqrt", "rsq", "exp", "trig", "frc", "fmad"].iter().any(|a| axiom(a)), zpair: axiom("zpair") }
+}
+
+/// Ops whose DXIL form is driver-defined (an unconstrained UF in the checker).
+pub fn uf_op(op: &Op, ty: Scalar) -> bool {
+    matches!(op, Op::Rcp | Op::Rsq | Op::Sqrt | Op::Exp2 | Op::Log2 | Op::Sin | Op::Cos | Op::Frac | Op::RcpVariant(_))
+        || (matches!(op, Op::Fma) && ty == Scalar::F32)
+}
+
+/// Facts of a driver-defined op's result from the class axioms alone (the `uf` axioms the
+/// checker asserts; DXIL.rst's special-value tables): no magnitude or ulp bounds.
+fn uf_class(op: &Op, a: FFact, dag: &ExprDag, node: &crate::dag::Node, f: &dyn Fn(NodeId) -> Fact) -> FFact {
+    let nonneg = !a.nan && a.numeric() && a.lo >= 0.0 && !a.nzero;
+    let pos_range = |pzero: bool| FFact { nan: false, lo: 0.0, hi: f64::INFINITY, nzero: false, pzero, mag: 0.0 };
+    let _ = dag;
+    match op {
+        // sqrt(x), x in [+0, +inf]: sign bit clear, not NaN
+        Op::Sqrt if nonneg && axiom("sqrt") => pos_range(true),
+        // rsqrt(x), x in [+0, +inf]: sign bit clear (+0 → +inf), not NaN
+        Op::Rsq if nonneg && axiom("rsq") => pos_range(true),
+        // exp2(x), x not NaN: sign bit clear, not NaN
+        Op::Exp2 if !a.nan && axiom("exp") => pos_range(true),
+        // sin/cos of a finite x: [-1, 1]
+        Op::Sin | Op::Cos if a.finite() && axiom("trig") => FFact { nan: false, lo: -1.0, hi: 1.0, nzero: true, pzero: true, mag: 0.0 },
+        // frc of a finite x: [+0, 1]
+        Op::Frac if a.finite() && axiom("frc") => FFact { nan: false, lo: 0.0, hi: 1.0, nzero: false, pzero: true, mag: 0.0 },
+        // FMad: fused or not, within the rounded product's ± 1 ulp, plus c
+        Op::Fma if axiom("fmad") => {
+            let g = |k: usize| flush(f(node.args[k]).f());
+            let m = fmul(g(0), g(1));
+            let m = FFact { lo: down(m.lo), hi: up(m.hi), ..m };
+            fadd(m, g(2))
+        }
+        _ => FFact::TOP,
+    }
+}
+
 /// The transfer function: facts of a node from its args' facts. Every arm over-approximates
 /// the op's reference semantics.
 pub fn transfer(dag: &ExprDag, n: NodeId, f: &dyn Fn(NodeId) -> Fact) -> Fact {
@@ -722,20 +792,26 @@ pub fn transfer(dag: &ExprDag, n: NodeId, f: &dyn Fn(NodeId) -> Fact) -> Fact {
         }
         NodeOp::Ir(op) => op,
     };
+    if uf_op(op, ty) {
+        if ty != Scalar::F32 {
+            return Fact::top(ty);
+        }
+        return Fact::F(uf_class(op, flush(f(node.args[0]).f()), dag, node, f));
+    }
     let r = match (op, ty) {
         (Op::Const(v), Scalar::F32) if v.len() == 1 => Fact::F(FFact::konst(v[0] as u32)),
         (Op::Const(v), Scalar::I32) if v.len() == 1 => Fact::I(IFact::konst(v[0] as u32)),
         (Op::Const(v), Scalar::I1) if v.len() == 1 => Fact::B(BFact { can_true: v[0] & 1 != 0, can_false: v[0] & 1 == 0 }),
         (Op::FAdd, Scalar::F32) => Fact::F(fadd(af(0).f(), af(1).f())),
         (Op::FSub, Scalar::F32) => Fact::F(fadd(af(0).f(), fneg(af(1).f()))),
-        (Op::FMul, Scalar::F32) => Fact::F(fmul(af(0).f(), af(1).f())),
+        (Op::FMul, Scalar::F32) => Fact::F(square(node, fmul(af(0).f(), af(1).f()))),
         (Op::FMad | Op::Fma, Scalar::F32) => {
             // fused or not: the product's hull is within the rounded product's ± 1 ulp
             let m = fmul(af(0).f(), af(1).f());
             let m = FFact { lo: down(m.lo), hi: up(m.hi), ..m };
             Fact::F(fadd(m, af(2).f()))
         }
-        (Op::MulLegacy, Scalar::F32) => Fact::F(legacy_mul(af(0).f(), af(1).f())),
+        (Op::MulLegacy, Scalar::F32) => Fact::F(square(node, legacy_mul(af(0).f(), af(1).f()))),
         (Op::MadLegacy { .. }, Scalar::F32) => {
             let m = legacy_mul(af(0).f(), af(1).f());
             let m = FFact { lo: down(m.lo), hi: up(m.hi), ..m };
@@ -852,6 +928,16 @@ fn fcmp(cc: Cc, a: FFact, b: FFact) -> BFact {
     BFact { can_true: t, can_false: fa }
 }
 
+/// `x * x` (one operand twice): the sign bit is clear (or NaN), whatever `x` is.
+fn square(node: &crate::dag::Node, r: FFact) -> FFact {
+    if node.args.len() != 2 || node.args[0] != node.args[1] || !r.numeric() {
+        return r;
+    }
+    let lo = r.lo.max(0.0);
+    let hi = r.hi.max(0.0);
+    FFact { lo, hi, nzero: false, pzero: r.pzero || r.nzero || lo == 0.0, ..r }
+}
+
 /// lower.rs `legacy_mul`: `select(a == 0 || b == 0, +0, a * b)`.
 pub fn legacy_mul(a: FFact, b: FFact) -> FFact {
     let mut r = FFact::BOTTOM;
@@ -879,13 +965,39 @@ pub fn solve(dag: &ExprDag) -> FactTable {
 /// way is a certificate only together with the same hypotheses ([`check_with`]), which a
 /// runtime guard must establish (speculation tiers; never used for a static rewrite).
 pub fn solve_with(dag: &ExprDag, hyp: &dyn Fn(NodeId) -> Option<Fact>) -> FactTable {
+    let facts: Vec<Fact> = dag.nodes.iter().map(|x| Fact::bottom(x.ty)).collect();
+    let all: Vec<NodeId> = (0..dag.nodes.len() as u32).map(NodeId).collect();
+    iterate(dag, facts, &all, &dag.users(), hyp)
+}
+
+/// Re-solves `dag` starting from `from`, a table for a graph that differs from `dag` only
+/// in the ops of `changed` (same node ids): only `changed` and what depends on them are
+/// re-evaluated. Facts only grow from `from`, so the result is a post-fixpoint of `dag`
+/// (sound, [`check`]s), at most as precise as a fresh [`solve`].
+pub fn solve_from(dag: &ExprDag, from: &FactTable, changed: &[NodeId], users: &[Vec<NodeId>]) -> FactTable {
+    iterate(dag, from.facts.clone(), changed, users, &|_| None)
+}
+
+/// Round-robin in node order to a post-fixpoint, re-evaluating only nodes whose args
+/// changed since they were last evaluated (the same table a full round-robin reaches).
+fn iterate(dag: &ExprDag, mut facts: Vec<Fact>, seeds: &[NodeId], users: &[Vec<NodeId>], hyp: &dyn Fn(NodeId) -> Option<Fact>) -> FactTable {
     let n = dag.nodes.len();
-    let mut facts: Vec<Fact> = dag.nodes.iter().map(|x| Fact::bottom(x.ty)).collect();
     let mut changes = vec![0u32; n];
     let mut frozen = vec![false; n];
-    loop {
-        let mut changed = false;
-        for i in 0..n {
+    let mut dirty = vec![false; n];
+    let mut lo = n;
+    for s in seeds {
+        dirty[s.ix()] = true;
+        lo = lo.min(s.ix());
+    }
+    while lo < n {
+        let start = lo;
+        lo = n;
+        for i in start..n {
+            if !dirty[i] {
+                continue;
+            }
+            dirty[i] = false;
             if frozen[i] {
                 continue;
             }
@@ -905,10 +1017,15 @@ pub fn solve_with(dag: &ExprDag, hyp: &dyn Fn(NodeId) -> Option<Fact>) -> FactTa
                 facts[i] = Fact::top(dag.nodes[i].ty);
                 frozen[i] = true;
             }
-            changed = true;
-        }
-        if !changed {
-            break;
+            for u in &users[i] {
+                let k = u.ix();
+                if !dirty[k] {
+                    dirty[k] = true;
+                    if k <= i {
+                        lo = lo.min(k);
+                    }
+                }
+            }
         }
     }
     FactTable { facts }

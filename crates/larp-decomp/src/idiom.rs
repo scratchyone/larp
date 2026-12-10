@@ -96,6 +96,22 @@ rules! {
         "(FMed3 a b c) = select(nan(a)|nan(b)|nan(c), min3, median)",
         "!nan(a) && !nan(b) && !nan(c)",
         "median = max(min(a,b), min(max(a,b), c))", 12;
+    LM_NONNEG = 15, "legacy_mul_nonneg_fmax",
+        "(MulLegacy a b) = select(a==0 || b==0, +0, a*b)",
+        "nonneg(a) && nonneg(b); nonneg(x) := !nan(x) && sign bit clear (Inf allowed)",
+        "dx.op FMax(+0, (FMul a b))", 3;
+    LMAD_NONNEG = 16, "mad_legacy_nonneg_fmax",
+        "(MadLegacy a b c) = select(a==0 || b==0, +0, a*b) + c",
+        "nonneg(a) && nonneg(b)",
+        "(FAdd dx.op FMax(+0, (FMul a b)) c)", 3;
+    LM_DROP_SINK_A = 17, "legacy_mul_drop_test_a_sign_sink",
+        "(MulLegacy a b) read only by zero-sign-insensitive users",
+        "(zero(a) -> finite(b)) && every user u: u(+0) == u(-0)",
+        "select(b==0, +0, a*b)", 2;
+    LM_DROP_SINK_B = 18, "legacy_mul_drop_test_b_sign_sink",
+        "(MulLegacy a b) read only by zero-sign-insensitive users",
+        "(zero(b) -> finite(a)) && every user u: u(+0) == u(-0)",
+        "select(a==0, +0, a*b)", 2;
 }
 
 pub fn rule(id: RuleId) -> &'static Rule {
@@ -117,7 +133,7 @@ fn exact0(f: &FFact) -> bool {
     f.nzero || f.pzero
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Rewrite {
     pub node: NodeId,
     pub rule: RuleId,
@@ -166,7 +182,10 @@ fn sign_propagating_use(dag: &ExprDag, facts: &FactTable, user: NodeId, v: NodeI
 /// The F32 values whose sign of zero no observation can tell (greatest fixpoint over
 /// users): every use is sign-insensitive, or sign-propagating into such a value.
 pub fn sign_dead(dag: &ExprDag, facts: &FactTable) -> Vec<bool> {
-    let users = dag.users();
+    sign_dead_with(dag, facts, &dag.users())
+}
+
+fn sign_dead_with(dag: &ExprDag, facts: &FactTable, users: &[Vec<NodeId>]) -> Vec<bool> {
     let roots = dag.is_root();
     let mut dead: Vec<bool> = (0..dag.nodes.len())
         .map(|i| dag.nodes[i].ty == Scalar::F32 && !roots[i] && !users[i].is_empty())
@@ -211,23 +230,36 @@ pub fn zero_const_operand(dag: &ExprDag, facts: &FactTable, n: NodeId) -> Option
 }
 
 fn is_sink(r: RuleId) -> bool {
-    matches!(r, LM_SIGN_SINK | MM_SIGN_SINK)
+    matches!(r, LM_SIGN_SINK | MM_SIGN_SINK | LM_DROP_SINK_A | LM_DROP_SINK_B)
 }
 
-/// The graph with the sign-sink rewrites in `sinks` applied (their values may now be −0
-/// where the reference's were +0, so facts and other rewrites are re-judged on it).
-fn with_sinks(dag: &ExprDag, sinks: &[NodeId]) -> ExprDag {
-    let mut d = dag.clone();
+/// Sign bit clear and not NaN (±Inf allowed; a value read flushed stays +0).
+pub fn nonneg(x: &FFact) -> bool {
+    !x.nan && !x.sign_neg()
+}
+
+/// The zero case of `s` cannot make NaN: `zero(s) -> finite(o)`.
+fn zero_finite(s: &FFact, o: &FFact) -> bool {
+    !s.zeroish() || o.finite()
+}
+
+/// Sets the ops of `w` (a copy of `dag`) to `dag`'s with the sign-sink rewrites in `sinks`
+/// applied (their values may now be −0 where the reference's were +0, so facts and other
+/// rewrites are re-judged on it). A drop-test sink is modelled as the plain product, whose
+/// facts contain its values. `prev`: the sinks applied before (restored first).
+fn set_sinks(w: &mut ExprDag, dag: &ExprDag, prev: &[NodeId], sinks: &[NodeId]) {
+    for &n in prev {
+        w.nodes[n.ix()].op = dag.nodes[n.ix()].op.clone();
+    }
     for &n in sinks {
-        let op = match &d.nodes[n.ix()].op {
+        let op = match &dag.nodes[n.ix()].op {
             NodeOp::Ir(Op::MulLegacy) => Op::FMul,
             NodeOp::Ir(Op::FMax { .. }) => Op::FMax { ieee: true },
             NodeOp::Ir(Op::FMin { .. }) => Op::FMin { ieee: true },
             _ => continue,
         };
-        d.nodes[n.ix()].op = NodeOp::Ir(op);
+        w.nodes[n.ix()].op = NodeOp::Ir(op);
     }
-    d
 }
 
 /// Every rewrite the facts allow, one per node, composed soundly: value-preserving rewrites
@@ -235,60 +267,85 @@ fn with_sinks(dag: &ExprDag, sinks: &[NodeId]) -> ExprDag {
 /// sink stays only while its value is still sign-dead (and, for a product, NaN-free in its
 /// zero case) in that graph. `facts` must be [`crate::facts::solve`] of `dag`.
 pub fn find(dag: &ExprDag, facts: &FactTable) -> Vec<Rewrite> {
-    let mut sinks: Vec<NodeId> = Vec::new();
-    let mut cur = find_once(dag, facts);
+    find_composed(dag, facts).0
+}
+
+/// [`find`], with the certificate the rewrites rest on: the graph with the sign sinks applied
+/// and its fact table (a post-fixpoint of that graph; [`crate::facts::check`] re-validates it).
+pub fn find_composed(dag: &ExprDag, facts: &FactTable) -> (Vec<Rewrite>, ExprDag, FactTable) {
+    let users = dag.users();
+    let mut w = dag.clone();
+    let mut applied: Vec<NodeId> = Vec::new();
+    let mut sinks: Vec<Rewrite> = Vec::new();
+    let mut cur = find_once_with(dag, facts, &users);
+    let mut table = facts.clone();
+    let finish = |cur: Vec<Rewrite>, sinks: &[Rewrite]| {
+        let mut out: Vec<Rewrite> = cur.into_iter().filter(|r| !is_sink(r.rule)).collect();
+        out.extend_from_slice(sinks);
+        out.sort_by_key(|r| r.node);
+        out
+    };
+    let nodes = |v: &[Rewrite]| v.iter().map(|r| r.node).collect::<Vec<_>>();
     for _ in 0..8 {
-        let new: Vec<NodeId> = cur.iter().filter(|r| is_sink(r.rule)).map(|r| r.node).collect();
-        let d = with_sinks(dag, &sinks.iter().chain(&new).copied().collect::<Vec<_>>());
-        let t = crate::facts::solve(&d);
-        let dead = sign_dead(&d, &t);
-        let mut keep: Vec<NodeId> = sinks
+        let new: Vec<Rewrite> = cur.iter().filter(|r| is_sink(r.rule)).copied().collect();
+        if new.is_empty() && sinks.is_empty() {
+            return (cur, w, table);
+        }
+        let all: Vec<Rewrite> = sinks.iter().chain(&new).copied().collect();
+        let all_n = nodes(&all);
+        set_sinks(&mut w, dag, &applied, &all_n);
+        applied = all_n.clone();
+        // facts of the graph with the sinks: re-solved from `facts` through their cone only
+        let t = crate::facts::solve_from(&w, facts, &all_n, &users);
+        let dead = sign_dead_with(&w, &t, &users);
+        let mut keep: Vec<Rewrite> = all
             .iter()
-            .chain(&new)
             .copied()
-            .filter(|&n| {
-                let node = d.node(n);
-                dead[n.ix()]
-                    && match dag.node(n).op {
-                        NodeOp::Ir(Op::MulLegacy) => no_zero_nan(&t.get(node.args[0]).f(), &t.get(node.args[1]).f()),
+            .filter(|r| {
+                let node = w.node(r.node);
+                let f = |k: usize| t.get(node.args[k]).f();
+                dead[r.node.ix()]
+                    && match r.rule {
+                        LM_SIGN_SINK => no_zero_nan(&f(0), &f(1)),
+                        LM_DROP_SINK_A => zero_finite(&f(0), &f(1)),
+                        LM_DROP_SINK_B => zero_finite(&f(1), &f(0)),
                         _ => true,
                     }
             })
             .collect();
-        keep.sort();
-        keep.dedup();
-        let d = with_sinks(dag, &keep);
-        let t = crate::facts::solve(&d);
-        let rest = find_once(&d, &t);
+        keep.sort_by_key(|r| r.node);
+        keep.dedup_by_key(|r| r.node);
+        let t = if keep.len() == all.len() {
+            t
+        } else {
+            let keep_n = nodes(&keep);
+            set_sinks(&mut w, dag, &applied, &keep_n);
+            applied = keep_n.clone();
+            crate::facts::solve_from(&w, facts, &keep_n, &users)
+        };
+        let rest = find_once_with(&w, &t, &users);
         let stable = keep == sinks && rest.iter().all(|r| !is_sink(r.rule));
         sinks = keep;
         cur = rest;
+        table = t;
         if stable {
-            let mut out: Vec<Rewrite> = cur.into_iter().filter(|r| !is_sink(r.rule)).collect();
-            for &n in &sinks {
-                let rule = if matches!(dag.node(n).op, NodeOp::Ir(Op::MulLegacy)) { LM_SIGN_SINK } else { MM_SIGN_SINK };
-                out.push(Rewrite { node: n, rule });
-            }
-            out.sort_by_key(|r| r.node);
-            return out;
+            return (finish(cur, &sinks), w, table);
         }
     }
     // Out of rounds: the last state is still consistent (`sinks` verified sign-dead with
     // exactly that set applied, `cur` judged on that graph's facts); later sink candidates
     // are left out.
-    let mut out: Vec<Rewrite> = cur.into_iter().filter(|r| !is_sink(r.rule)).collect();
-    for &n in &sinks {
-        let rule = if matches!(dag.node(n).op, NodeOp::Ir(Op::MulLegacy)) { LM_SIGN_SINK } else { MM_SIGN_SINK };
-        out.push(Rewrite { node: n, rule });
-    }
-    out.sort_by_key(|r| r.node);
-    out
+    (finish(cur, &sinks), w, table)
 }
 
 /// One pass: every rewrite `facts` justify on `dag` as it stands (sign-sink rewrites judged
 /// alone; [`find`] composes them).
 pub fn find_once(dag: &ExprDag, facts: &FactTable) -> Vec<Rewrite> {
-    let dead = sign_dead(dag, facts);
+    find_once_with(dag, facts, &dag.users())
+}
+
+fn find_once_with(dag: &ExprDag, facts: &FactTable, users: &[Vec<NodeId>]) -> Vec<Rewrite> {
+    let dead = sign_dead_with(dag, facts, users);
     let insensitive = |n: NodeId| -> bool { dead[n.ix()] };
     let mut out = Vec::new();
     for (i, node) in dag.nodes.iter().enumerate() {
@@ -303,19 +360,27 @@ pub fn find_once(dag: &ExprDag, facts: &FactTable) -> Vec<Rewrite> {
                     Some(LM_NATIVE)
                 } else if no_zero_nan(&a, &b) && insensitive(id) {
                     Some(LM_SIGN_SINK)
+                } else if nonneg(&a) && nonneg(&b) {
+                    Some(LM_NONNEG)
                 } else if oa {
                     Some(LM_DROP_A)
                 } else if ob {
                     Some(LM_DROP_B)
+                } else if zero_finite(&a, &b) && insensitive(id) {
+                    Some(LM_DROP_SINK_A)
+                } else if zero_finite(&b, &a) && insensitive(id) {
+                    Some(LM_DROP_SINK_B)
                 } else {
                     None
                 }
             }
-            (Op::MadLegacy { .. }, Scalar::F32) => {
+            (Op::MadLegacy { fused: false }, Scalar::F32) => {
                 let (a, b, c) = (f(0), f(1), f(2));
                 let (oa, ob) = (ok(&a, &b), ok(&b, &a));
                 if (oa && ob) || (no_zero_nan(&a, &b) && !c.zeroish_neg()) {
                     Some(LMAD_NATIVE)
+                } else if nonneg(&a) && nonneg(&b) {
+                    Some(LMAD_NONNEG)
                 } else if oa {
                     Some(LM_DROP_A)
                 } else if ob {
@@ -339,7 +404,8 @@ pub fn find_once(dag: &ExprDag, facts: &FactTable) -> Vec<Rewrite> {
                 let fix_dead = !(exact0(&a) && exact0(&b)) || (!a.nzero && !b.nzero) || (!a.pzero && !b.pzero);
                 if fix_dead {
                     Some(MM_NOFIX)
-                } else if insensitive(id) {
+                } else if insensitive(id) && crate::facts::axioms().zpair {
+                    // bare FMax/FMin of a ±0 pair is an unconstrained UF in the checker
                     Some(MM_SIGN_SINK)
                 } else {
                     None
@@ -392,8 +458,18 @@ pub fn apply(dag: &ExprDag, rewrites: &[Rewrite]) -> (ExprDag, Vec<RuleId>) {
                 let m = d.push(NodeOp::Ir(Op::FMul), Scalar::F32, node.args[..2].to_vec(), node.uniform);
                 d.nodes[n.ix()] = crate::dag::Node { op: NodeOp::Ir(Op::FAdd), ty: Scalar::F32, args: vec![m, node.args[2]], uniform: node.uniform };
             }
-            LM_DROP_A | LM_DROP_B => {
-                let t = if rw.rule == LM_DROP_A { node.args[1] } else { node.args[0] };
+            LM_NONNEG | LMAD_NONNEG => {
+                let m = d.push(NodeOp::Ir(Op::FMul), Scalar::F32, node.args[..2].to_vec(), node.uniform);
+                let z = zero(&mut d);
+                if rw.rule == LMAD_NONNEG {
+                    let x = d.push(NodeOp::Ir(Op::FMax { ieee: true }), Scalar::F32, vec![z, m], node.uniform);
+                    d.nodes[n.ix()] = crate::dag::Node { op: NodeOp::Ir(Op::FAdd), ty: Scalar::F32, args: vec![x, node.args[2]], uniform: node.uniform };
+                } else {
+                    d.nodes[n.ix()] = crate::dag::Node { op: NodeOp::Ir(Op::FMax { ieee: true }), ty: Scalar::F32, args: vec![z, m], uniform: node.uniform };
+                }
+            }
+            LM_DROP_A | LM_DROP_B | LM_DROP_SINK_A | LM_DROP_SINK_B => {
+                let t = if matches!(rw.rule, LM_DROP_A | LM_DROP_SINK_A) { node.args[1] } else { node.args[0] };
                 let m = d.push(NodeOp::Ir(Op::FMul), Scalar::F32, node.args[..2].to_vec(), node.uniform);
                 let z = zero(&mut d);
                 let c = d.push(NodeOp::Ir(Op::FCmp(Cc::Eq)), Scalar::I1, vec![t, z], node.uniform);
@@ -632,6 +708,135 @@ mod tests {
         assert!(!all.iter().any(|r| r.node == y && r.rule == LM_NATIVE), "{all:?}");
     }
 
+    /// Counterexample (T2b soundness triage): sqrt is a driver-defined op, an unconstrained
+    /// UF in the checker. Facts that bound its result (sqrt(itof(i)) ≥ +0) let
+    /// legacy(sqrt(x), 2) become a plain fmul, but the UF may answer −0: legacy gives +0,
+    /// fmul −0. With the checker's semantics (no `uf` axiom) the rule must not fire.
+    #[test]
+    fn no_rule_on_facts_from_driver_defined_ops() {
+        use crate::dag::{ExprDag, NodeOp};
+        use crate::ir::{Op, Scalar};
+        let mut d = ExprDag::default();
+        let i = d.input(Scalar::I32, 0, false);
+        let x = d.push(NodeOp::Ir(Op::IToF { signed: false }), Scalar::F32, vec![i], false);
+        let s = d.push(NodeOp::Ir(Op::Sqrt), Scalar::F32, vec![x], false);
+        let two = d.konst(Scalar::F32, u64::from(2.0f32.to_bits()));
+        let m = d.push(NodeOp::Ir(Op::MulLegacy), Scalar::F32, vec![s, two], false);
+        d.roots.push(m);
+        let t = crate::facts::solve(&d);
+        assert_eq!(t.get(s).f(), FFact::TOP);
+        let rws = find(&d, &t);
+        // only the constant's test may go
+        assert!(rws.iter().filter(|r| r.node == m).all(|r| r.rule == LM_DROP_B), "{rws:?}");
+        // the checker's counterexample: UF sqrt = −0
+        let (a, b) = (-0.0f32, 2.0f32);
+        let legacy = if a == 0.0 || b == 0.0 { 0.0f32 } else { a * b };
+        assert_ne!(legacy.to_bits(), (a * b).to_bits());
+    }
+
+    /// Counterexample: a bare FMax of a +0/−0 pair is an unconstrained UF in the checker
+    /// (smt.rs `dx.*.35.zeros`), so even a zero-sign-insensitive reader (fcmp) can see a
+    /// different value (e.g. NaN). MM_SIGN_SINK needs the `zpair` axiom.
+    #[test]
+    fn no_maxmin_sign_sink_without_zero_pair_axiom() {
+        use crate::dag::{ExprDag, NodeOp};
+        use crate::ir::{Cc, Op, Scalar};
+        let mut d = ExprDag::default();
+        let i = d.input(Scalar::I32, 0, false);
+        let one = d.konst(Scalar::I32, 1);
+        let bit = d.push(NodeOp::Ir(Op::And), Scalar::I32, vec![i, one], false);
+        let a = d.push(NodeOp::Ir(Op::IToF { signed: false }), Scalar::F32, vec![bit], false); // {+0, 1}
+        let b = d.push(NodeOp::Ir(Op::FNeg), Scalar::F32, vec![a], false); // {−0, −1}
+        let mx = d.push(NodeOp::Ir(Op::FMax { ieee: false }), Scalar::F32, vec![a, b], false);
+        let z = d.konst(Scalar::F32, 0);
+        let c = d.push(NodeOp::Ir(Op::FCmp(Cc::Eq)), Scalar::I1, vec![mx, z], false);
+        d.roots.push(c);
+        let t = crate::facts::solve(&d);
+        let once = find_once(&d, &t);
+        assert!(!once.iter().any(|r| r.node == mx), "{once:?}");
+    }
+
+    /// legacy(a, b) == fmax(+0, a*b) for sign-clear non-NaN a, b (HOME-3010's rule), on edge
+    /// values in both denorm modes, and the facts pick LM_NONNEG for x*x times |y|+Inf.
+    #[test]
+    fn nonneg_fmax_rule() {
+        let vals: Vec<f32> = vec![0.0, 1.0, 2.5, f32::INFINITY, f32::from_bits(1), f32::MIN_POSITIVE, 1e-30, 1e30, f32::MAX];
+        for ftz in [false, true] {
+            let fl = |v: f32| if ftz && v != 0.0 && v.abs() < f32::MIN_POSITIVE { f32::from_bits(v.to_bits() & 0x8000_0000) } else { v };
+            for &a in &vals {
+                for &b in &vals {
+                    let (x, y) = (fl(a), fl(b));
+                    let legacy = if x == 0.0 || y == 0.0 { 0.0f32 } else { fl(x * y) };
+                    let p = fl(x * y);
+                    assert!(p.is_nan() || !p.is_sign_negative());
+                    let fast = if p.is_nan() { 0.0 } else { p.max(0.0) };
+                    assert_eq!(legacy.to_bits(), fast.to_bits(), "{a:?} {b:?} ftz={ftz}");
+                }
+            }
+        }
+        use crate::dag::{ExprDag, NodeOp};
+        use crate::ir::{Op, Scalar};
+        let mut d = ExprDag::default();
+        let x = d.input(Scalar::F32, 0, false);
+        let sq = d.push(NodeOp::Ir(Op::FMul), Scalar::F32, vec![x, x], false);
+        let ab = d.push(NodeOp::Ir(Op::FAbs), Scalar::F32, vec![x], false);
+        let m = d.push(NodeOp::Ir(Op::MulLegacy), Scalar::F32, vec![sq, ab], false);
+        d.roots.push(m);
+        let t = crate::facts::solve(&d);
+        crate::facts::check(&d, &t).unwrap();
+        let rws = find(&d, &t);
+        // x NaN makes both operands NaN: not nonneg
+        assert!(!rws.iter().any(|r| r.node == m && r.rule == LM_NONNEG), "{rws:?}");
+        let mut d = ExprDag::default();
+        let i = d.input(Scalar::I32, 0, false);
+        let x = d.push(NodeOp::Ir(Op::IToF { signed: true }), Scalar::F32, vec![i], false);
+        let sq = d.push(NodeOp::Ir(Op::FMul), Scalar::F32, vec![x, x], false);
+        let sq1 = d.push(NodeOp::Ir(Op::FMul), Scalar::F32, vec![sq, sq], false);
+        let sq2 = d.push(NodeOp::Ir(Op::FMul), Scalar::F32, vec![sq1, sq1], false); // x^8: up to +Inf
+        let ab = d.push(NodeOp::Ir(Op::FAbs), Scalar::F32, vec![x], false); // may be +0
+        let m = d.push(NodeOp::Ir(Op::MulLegacy), Scalar::F32, vec![sq2, ab], false);
+        d.roots.push(m);
+        let t = crate::facts::solve(&d);
+        crate::facts::check(&d, &t).unwrap();
+        let rws = find(&d, &t);
+        assert!(rws.iter().any(|r| r.node == m && r.rule == LM_NONNEG), "{rws:?} {:?} {:?}", t.get(sq2), t.get(ab));
+    }
+
+    /// Drop-test sinks: legacy(a, b) with a's zero case NaN-free but b's not, read only by a
+    /// compare: the test on a goes, the products differ at most in the sign of a zero.
+    #[test]
+    fn drop_test_sign_sink() {
+        use crate::dag::{ExprDag, NodeOp};
+        use crate::ir::{Cc, Op, Scalar};
+        let mut d = ExprDag::default();
+        let i = d.input(Scalar::I32, 0, false);
+        let a = d.push(NodeOp::Ir(Op::IToF { signed: true }), Scalar::F32, vec![i], false); // finite, ±, may be +0
+        let b = d.input(Scalar::F32, 1, false); // anything
+        let m = d.push(NodeOp::Ir(Op::MulLegacy), Scalar::F32, vec![b, a], false);
+        let z = d.konst(Scalar::F32, 0);
+        let c = d.push(NodeOp::Ir(Op::FCmp(Cc::Lt)), Scalar::I1, vec![m, z], false);
+        d.roots.push(c);
+        let t = crate::facts::solve(&d);
+        let (rws, w, cert) = find_composed(&d, &t);
+        crate::facts::check(&w, &cert).unwrap();
+        // b may be zero with a = ±F (b*a = ±0), a may be zero only with b anything (NaN): test on b goes
+        assert!(rws.iter().any(|r| r.node == m && r.rule == LM_DROP_SINK_A), "{rws:?}");
+        // a stored value (sign-sensitive) keeps both tests
+        d.roots.push(m);
+        let t = crate::facts::solve(&d);
+        let rws = find(&d, &t);
+        assert!(!rws.iter().any(|r| r.node == m), "{rws:?}");
+        // concretely: the dropped form differs from legacy at most in a zero's sign
+        let vals = [0.0f32, -0.0, 1.0, -3.0, f32::INFINITY, f32::NAN, 1e-45];
+        for &bv in &vals {
+            for &av in &[0.0f32, 1.0, -2.0, 1e30] {
+                let legacy = if bv == 0.0 || av == 0.0 { 0.0f32 } else { bv * av };
+                let dropped = if av == 0.0 { 0.0f32 } else { bv * av };
+                assert!(legacy.to_bits() == dropped.to_bits() || (legacy == 0.0 && dropped == 0.0) || (legacy.is_nan() && dropped.is_nan()), "{bv} {av}");
+            }
+        }
+    }
+
     #[test]
     fn legacy_mul_rules_on_edges() {
         // ok() against concrete legacy semantics over edge values, both denorm modes
@@ -658,9 +863,13 @@ mod tests {
 }
 
 /// What [`rewrite_function`] did: the rewrite log (rule, DIR value rewritten) and the fact
-/// certificate it relied on (over [`crate::dir_dag::build`] of the input function).
+/// certificate it relied on: [`crate::dir_dag::build`] of the input function with the
+/// sign-sink rewrites applied (`dag`; same node ids) and its fact table.
 pub struct DirRewrites {
     pub log: Vec<(RuleId, crate::ir::V)>,
+    /// Per `log` entry: the rewrite rests on a spec axiom (`LARP_T2_AXIOMS`); without the
+    /// axioms the facts would not allow it.
+    pub spec_axiom: Vec<bool>,
     pub dag: ExprDag,
     pub facts: FactTable,
 }
@@ -675,7 +884,13 @@ pub fn rewrite_function(f: &mut crate::ir::Function) -> DirRewrites {
     use crate::ir::{Inst, Region, Ty, V};
     let dd = crate::dir_dag::build(f);
     let facts = crate::facts::solve(&dd.dag);
-    let rws = find(&dd.dag, &facts);
+    let (rws, cert_dag, cert) = find_composed(&dd.dag, &facts);
+    let plain: Option<std::collections::HashSet<Rewrite>> = (crate::facts::axioms() != Default::default()).then(|| {
+        crate::facts::without_axioms(|| {
+            let t = crate::facts::solve(&dd.dag);
+            find(&dd.dag, &t).into_iter().collect()
+        })
+    });
     let mut by_node: std::collections::HashMap<NodeId, RuleId> = Default::default();
     for r in &rws {
         by_node.insert(r.node, r.rule);
@@ -723,8 +938,23 @@ pub fn rewrite_function(f: &mut crate::ir::Function) -> DirRewrites {
                                 insts.push(fin(Op::FAdd, vec![m, i.args[2]]));
                                 true
                             }
-                            (LM_DROP_A | LM_DROP_B, Op::MulLegacy | Op::MadLegacy { .. }) => {
-                                let t = if rule == LM_DROP_A { i.args[1] } else { i.args[0] };
+                            (LM_NONNEG | LMAD_NONNEG, Op::MulLegacy | Op::MadLegacy { fused: false }) => {
+                                // fmax(+0, a*b): the product is never −0 (both signs clear), so
+                                // the bare dx.op FMax sees no ±0 pair; it maps 0×Inf's NaN to +0
+                                let z = tmp(f, insts, Op::Const(vec![0]), Ty::F32, vec![]);
+                                let m = tmp(f, insts, Op::FMul, i.ty, i.args[..2].to_vec());
+                                if rule == LMAD_NONNEG {
+                                    let x = tmp(f, insts, Op::FMax { ieee: true }, i.ty, vec![z, m]);
+                                    f.facts_native.insert(x);
+                                    insts.push(fin(Op::FAdd, vec![x, i.args[2]]));
+                                } else {
+                                    f.facts_native.insert(dst);
+                                    insts.push(fin(Op::FMax { ieee: true }, vec![z, m]));
+                                }
+                                true
+                            }
+                            (LM_DROP_A | LM_DROP_B | LM_DROP_SINK_A | LM_DROP_SINK_B, Op::MulLegacy | Op::MadLegacy { .. }) => {
+                                let t = if matches!(rule, LM_DROP_A | LM_DROP_SINK_A) { i.args[1] } else { i.args[0] };
                                 let z = tmp(f, insts, Op::Const(vec![0]), Ty::F32, vec![]);
                                 let c = tmp(f, insts, Op::FCmp(Cc::Eq), Ty::I1, vec![t, z]);
                                 let m = tmp(f, insts, Op::FMul, i.ty, i.args[..2].to_vec());
@@ -779,5 +1009,9 @@ pub fn rewrite_function(f: &mut crate::ir::Function) -> DirRewrites {
     let mut body = std::mem::take(&mut f.body);
     walk(&mut body, f, &want, &mut log);
     f.body = body;
-    DirRewrites { log, dag: dd.dag, facts }
+    let spec_axiom = log
+        .iter()
+        .map(|(r, v)| plain.as_ref().is_some_and(|p| !p.contains(&Rewrite { node: dd.map[v], rule: *r })))
+        .collect();
+    DirRewrites { log, spec_axiom, dag: cert_dag, facts: cert }
 }

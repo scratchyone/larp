@@ -13,8 +13,23 @@ use larp_decomp::lift::{LiftInput, lift};
 
 const COLS: &[&str] = &[
     "dir_insts", "machine_ops", "invariant", "cert_ok", "lm_occ", "mad_occ", "mm_occ", "med3_occ", "mul24_occ", "lm_native",
-    "lm_sink", "lmad_native", "lm_drop", "mm_nofix", "mm_sink", "med3_nonan", "mul24_native", "facts_ms",
+    "lm_sink", "lmad_native", "lm_drop", "mm_nofix", "mm_sink", "med3_nonan", "mul24_native", "facts_ms_cpu", "us_build", "us_solve", "us_find", "nodes", "lm_nonneg", "lm_dropsink", "spec_axiom",
 ];
+
+#[repr(C)]
+struct Timespec {
+    s: i64,
+    ns: i64,
+}
+unsafe extern "C" {
+    fn clock_gettime(clk: i32, ts: *mut Timespec) -> i32;
+}
+/// This thread's CPU time in µs (the box is shared: wall time would count other jobs).
+fn cpu_us() -> u64 {
+    let mut t = Timespec { s: 0, ns: 0 };
+    unsafe { clock_gettime(3, &mut t) };
+    t.s as u64 * 1_000_000 + t.ns as u64 / 1000
+}
 
 fn row(c: &[u8]) -> Result<(String, Vec<u64>), String> {
     let (native, p) = larp_shader::emit::decomp_input(c).map_err(|e| e.to_string())?;
@@ -31,9 +46,19 @@ fn row(c: &[u8]) -> Result<(String, Vec<u64>), String> {
     let m24 = occ(&|o| matches!(o, Op::IMul24 { hi: false, signed: false }));
     let n = insts.len() as u64;
     let machine = f.machine_ops() as u64;
-    let t = std::time::Instant::now();
+    let t = cpu_us();
+    let dd = larp_decomp::dir_dag::build(&f);
+    let us_build = cpu_us() - t;
+    let t = cpu_us();
+    let tab = larp_decomp::facts::solve(&dd.dag);
+    let us_solve = cpu_us() - t;
+    let t = cpu_us();
+    let _ = idiom::find(&dd.dag, &tab);
+    let us_find = cpu_us() - t;
+    let nodes = dd.dag.nodes.len() as u64;
+    let t = cpu_us();
     let rw = idiom::rewrite_function(&mut f);
-    let ms = t.elapsed().as_millis() as u64;
+    let ms = (cpu_us() - t) / 1000;
     let cert = u64::from(larp_decomp::facts::check(&rw.dag, &rw.facts).is_ok());
     let c = |r: idiom::RuleId| rw.log.iter().filter(|x| x.0 == r).count() as u64;
     let v = vec![
@@ -55,6 +80,13 @@ fn row(c: &[u8]) -> Result<(String, Vec<u64>), String> {
         c(idiom::MED3_NONAN),
         c(idiom::MUL24_NATIVE),
         ms,
+        us_build,
+        us_solve,
+        us_find,
+        nodes,
+        c(idiom::LM_NONNEG) + c(idiom::LMAD_NONNEG),
+        c(idiom::LM_DROP_SINK_A) + c(idiom::LM_DROP_SINK_B),
+        rw.spec_axiom.iter().filter(|&&x| x).count() as u64,
     ];
     Ok((format!("{:?}", native.stage), v))
 }
