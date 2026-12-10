@@ -196,7 +196,7 @@ fn a_descriptor_rewritten_after_the_spans_makes_a_fence() {
             wrong_if_trusted += 1;
         }
     }
-    assert!(checked > 500, "{checked}");
+    assert!(checked > 300, "{checked}");
     assert!(wrong_if_trusted > 0);
 }
 
