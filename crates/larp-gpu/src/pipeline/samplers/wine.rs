@@ -81,7 +81,7 @@ static MADE: Mutex<Option<Made>> = Mutex::new(None);
 /// `LARP_SAMPLER_ORDER=0` turns it off.
 fn wanted() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| larp_core::switch::var_os("LARP_SAMPLER_ORDER").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| larp_core::switch::flag("LARP_SAMPLER_ORDER", true))
 }
 
 /// Under Wine, unless turned off. On native Windows the places are fixed by

@@ -116,7 +116,7 @@ static SHOWN: Mutex<Option<std::collections::HashSet<([u64; DEPTH], usize)>>> = 
 /// root views are named with it too ([`view`]).
 pub(crate) fn observing() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| larp_core::switch::var_os("LARP_WRITERS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| larp_core::switch::on("LARP_WRITERS"))
 }
 static VIEWS: Mutex<Option<HashMap<([u64; DEPTH], u8), Seen>>> = Mutex::new(None);
 /// Those of them the engine's setters gave no size for (`crate::rootsize`).

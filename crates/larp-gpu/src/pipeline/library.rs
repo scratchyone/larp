@@ -402,7 +402,7 @@ fn current_warm_stamp(device: Option<&ID3D12Device>) -> Option<[u8; 32]> {
     let replace = crate::shader_replace::fingerprint();
     let leave_out = larp_core::switch::var("LARP_LEAVE_OUT").unwrap_or_default();
     let amd_glass_prepass =
-        larp_core::switch::var_os("LARP_AMD_GLASS_PREPASS").is_some_and(|v| v == "1");
+        larp_core::switch::on("LARP_AMD_GLASS_PREPASS");
     let skip_pipelines = larp_core::switch::var("LARP_SKIP_PIPELINES").unwrap_or_default();
     compute_warm_stamp(
         translator,

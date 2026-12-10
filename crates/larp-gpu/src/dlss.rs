@@ -1138,7 +1138,7 @@ pub fn prepare() -> Result<String, String> {
     let paths: &'static [*const u16] = Box::leak(
         model.as_deref().map(|p| Box::leak(wide(p).into_boxed_slice()).as_ptr()).into_iter().collect(),
     );
-    let log = larp_core::switch::var_os("LARP_DLSS_LOG").is_some_and(|v| v == "1");
+    let log = larp_core::switch::on("LARP_DLSS_LOG");
     let info: &'static CommonInfo = Box::leak(Box::new(CommonInfo {
         paths: if paths.is_empty() { std::ptr::null() } else { paths.as_ptr() },
         path_count: paths.len() as u32,

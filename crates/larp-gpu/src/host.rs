@@ -1498,7 +1498,7 @@ pub(crate) fn d3d12_gbv_on() -> bool {
 /// logged as they are made and as they go ([`note_buffer`], [`note_texture`]).
 fn notes_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| larp_core::switch::var_os("LARP_NOTE_BUFFERS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| larp_core::switch::on("LARP_NOTE_BUFFERS"))
 }
 
 /// `LARP_NOTE_BUFFERS=1`: a log line for each host buffer of 1 MiB or
@@ -8030,7 +8030,7 @@ fn late_helper() {
 /// `-1` = `THREAD_PRIORITY_BELOW_NORMAL`), unless `LARP_THREAD_PRIORITY=0`.
 pub(crate) fn set_thread_priority(delta: i32) {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    if !*ENABLED.get_or_init(|| larp_core::switch::var_os("LARP_THREAD_PRIORITY").is_none_or(|v| v != "0")) {
+    if !*ENABLED.get_or_init(|| larp_core::switch::flag("LARP_THREAD_PRIORITY", true)) {
         return;
     }
     use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY};

@@ -4248,7 +4248,7 @@ fn leave_out() -> &'static [String] {
 
 fn amd_glass_left_out(shaders: &[Arc<Shader>]) -> bool {
     static KEEP: OnceLock<bool> = OnceLock::new();
-    if *KEEP.get_or_init(|| larp_core::switch::var_os("LARP_AMD_GLASS_PREPASS").is_some_and(|v| v == "1")) {
+    if *KEEP.get_or_init(|| larp_core::switch::on("LARP_AMD_GLASS_PREPASS")) {
         return false;
     }
     static IS_AMD: OnceLock<bool> = OnceLock::new();

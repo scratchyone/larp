@@ -2332,7 +2332,7 @@ fn kept_check() -> bool {
     #[cfg(feature = "diagnostics")]
     {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| larp_core::switch::var_os("LARP_KEPT_CHECK").is_some_and(|v| v == "1"))
+        *ON.get_or_init(|| larp_core::switch::on("LARP_KEPT_CHECK"))
     }
     #[cfg(not(feature = "diagnostics"))]
     false

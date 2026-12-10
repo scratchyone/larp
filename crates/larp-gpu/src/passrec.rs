@@ -142,7 +142,7 @@ fn read_config() -> Option<Config> {
         copies: var("LARP_RECORD_COPIES", 64u32),
         consts: var("LARP_RECORD_CONSTANTS", 512u32),
         ring: mb("LARP_RECORD_RING_MB", 2048),
-        flash: larp_core::switch::var_os("LARP_RECORD_FLASH").is_some_and(|v| v == "1"),
+        flash: larp_core::switch::on("LARP_RECORD_FLASH"),
         crop,
         depth: var("LARP_RECORD_DEPTH", 1u32) != 0,
         pool: mb("LARP_RECORD_POOL_MB", 1024),

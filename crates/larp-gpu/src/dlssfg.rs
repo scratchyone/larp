@@ -2991,7 +2991,7 @@ pub(crate) fn before_resize() {
 /// title's present, as before.
 fn pace_from_made() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| larp_core::switch::var("LARP_FG_PACE_MADE").map_or(true, |v| v.trim() != "0"))
+    *ON.get_or_init(|| larp_core::switch::flag("LARP_FG_PACE_MADE", true))
 }
 
 /// Clamps a measured title frame step before smoothing into `Presenting::interval`.
