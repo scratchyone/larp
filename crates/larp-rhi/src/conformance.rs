@@ -596,6 +596,9 @@ fn draw_indexed_indirect<D: Device>(h: &Harness<D>) -> Result<Vec<u8>> {
     quad::<D>(h, true)
 }
 
+const QUAD_COLOR: [f32; 4] = [1.0, 0.0, 1.0, 1.0];
+const QUAD_UNORM: [u8; 4] = [255, 0, 255, 255];
+
 fn quad<D: Device>(h: &Harness<D>, indirect: bool) -> Result<Vec<u8>> {
     // A quad as two indexed triangles from four vertices, drawn indirectly.
     let _vb = vertex_buffer(h, &[[-0.5, -0.5, 0.0, 1.0], [-0.5, 0.5, 0.0, 1.0], [0.5, 0.5, 0.0, 1.0], [0.5, -0.5, 0.0, 1.0]], 22)?;
@@ -618,7 +621,7 @@ fn quad<D: Device>(h: &Harness<D>, indirect: bool) -> Result<Vec<u8>> {
         });
         l.set_pipeline(&p);
         l.set_descriptor_heaps(&h.res, &h.smp);
-        l.push(0, &push_words([22, 0, 0, 0], [0; 4], [0.2, 0.4, 0.6, 0.8]));
+        l.push(0, &push_words([22, 0, 0, 0], [0; 4], QUAD_COLOR));
         viewport::<D>(l, W);
         l.set_index_buffer(&ib, 0, IndexFormat::U16);
         if indirect {
@@ -634,7 +637,7 @@ fn quad<D: Device>(h: &Harness<D>, indirect: bool) -> Result<Vec<u8>> {
         for x in 0..W {
             let o = ((y * W + x) * 4) as usize;
             let inside = (4..12).contains(&x) && (4..12).contains(&y);
-            let want: [u8; 4] = if inside { [51, 102, 153, 204] } else { [0, 0, 0, 255] };
+            let want: [u8; 4] = if inside { QUAD_UNORM } else { [0, 0, 0, 255] };
             if px[o..o + 4] != want {
                 bad.push(format!("{x},{y}={:?}", &px[o..o + 4]));
             }
