@@ -1,0 +1,16 @@
+[package]
+name = "larp-shader-oracle"
+description = "The console-semantics side of the shader differential harness: runs a synthetic GFX10 program on a fuzz-diff world with rdna2-sem's whole-wave interpreter."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+larp-shader.workspace = true
+larp-shader-fuzz = { path = "../larp-shader-fuzz" }
+rdna2-sem = { path = "../rdna2-sem" }
+
+[lints]
+workspace = true
