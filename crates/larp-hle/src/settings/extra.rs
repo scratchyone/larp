@@ -173,6 +173,24 @@ pub(super) const STARTS: &[Start] = &[
     Start { key: "hdr", store: Store::Menu, values: OFF_ON, first: Some("LARP_HDR") },
     Start { key: "stretch", store: Store::Menu, values: OFF_ON, first: Some("LARP_STRETCH") },
     Start {
+        key: "shader_warmup",
+        store: Store::Menu,
+        values: &[("full", "look.warmup.full"), ("start", "look.warmup.start"), ("off", "menu.choice.off")],
+        first: Some("LARP_SHADER_WARMUP"),
+    },
+    Start {
+        key: "shader_threads",
+        store: Store::Menu,
+        values: &[
+            ("auto", "menu.choice.auto"),
+            ("low", "look.threads.low"),
+            ("medium", "look.threads.medium"),
+            ("high", "look.threads.high"),
+            ("max", "look.threads.max"),
+        ],
+        first: Some("LARP_PRELOAD_THREADS"),
+    },
+    Start {
         key: "stream_budget",
         store: Store::Menu,
         values: &[("", "menu.value.default"), ("2000", "2000 MB"), ("3000", "3000 MB"), ("4000", "4000 MB"), ("5000", "5000 MB"), ("6000", "6000 MB")],

@@ -779,6 +779,12 @@ fn menu_poll_state(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> (u32, 
 /// The settings menu's share of a poll (`crate::settings`): the actions
 /// held on the host's pads and keyboard. While the menu takes the input
 /// the title gets pads at rest and no keys.
+/// Whether a key or button that ends the shader warm-up early is held:
+/// Enter or Space, or a pad's A or Menu.
+fn warmup_skip_held(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> bool {
+    keys.iter().any(|k| matches!(k.virtual_key, 0x0D | 0x20)) || pads.iter().flatten().any(|p| p.buttons & (A | MENU) != 0)
+}
+
 fn menu_input(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> bool {
     use crate::settings as menu;
     let (held, pad_buttons, raw_vks) = menu_poll_state(pads, keys);
@@ -1218,7 +1224,11 @@ impl Hub {
         let keys = profile_key(keys);
         // Neutralise mapped mouse buttons as well as host keys/pads while
         // the settings overlay or pipeline prewarm owns input.
-        let blocked = menu_input(&pads, &keys) || larp_gpu::pipeline::holding_input();
+        let menu_open = menu_input(&pads, &keys);
+        if !menu_open {
+            larp_gpu::pipeline::warmup_skip_input(warmup_skip_held(&pads, &keys));
+        }
+        let blocked = menu_open || larp_gpu::pipeline::holding_input();
         if !blocked && pads.iter().flatten().any(PadState::pressed) {
             mouse::on_pad_activity();
         }

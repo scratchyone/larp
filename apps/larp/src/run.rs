@@ -1106,6 +1106,18 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
         }),
         ("advisor", "LARP_NO_ADVISOR", |v| (v == "0").then_some("1")),
         ("stretch", "LARP_STRETCH", |v| (v == "1").then_some("1")),
+        ("shader_warmup", "LARP_SHADER_WARMUP", |v| match v {
+            "start" => Some("start"),
+            "off" => Some("off"),
+            _ => None,
+        }),
+        ("shader_threads", "LARP_PRELOAD_THREADS", |v| match v {
+            "low" => Some("low"),
+            "medium" => Some("medium"),
+            "high" => Some("high"),
+            "max" => Some("max"),
+            _ => None,
+        }),
         ("display_mode", "LARP_DISPLAY_MODE", |v| (v == "borderless").then_some("borderless")),
         ("panel_corner", "LARP_PANEL_CORNER", |v| match v {
             "top-left" => Some("top-left"),
