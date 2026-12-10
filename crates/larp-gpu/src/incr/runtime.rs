@@ -70,7 +70,7 @@ impl PipelineFacts {
 
     /// Its program's class: of its one compute stage, or the least of its
     /// stages'. A replaced or reloaded program is not followed.
-    pub(crate) fn program(&self, p: &crate::pipeline::HostPipeline) -> Program {
+    pub(crate) fn program(&self, p: &crate::pipeline::host::HostPipeline) -> Program {
         *self.program.get_or_init(|| {
             let mut out = Program::WriteOnly;
             for stage in &p.stages {
@@ -536,10 +536,11 @@ pub(crate) fn submitted(list: &HostList) {
                 e.access.reads.len(),
                 e.access.writes.len(),
             );
+            let last = g.census_left == 0;
             if let Some(c) = g.census.as_mut() {
                 use std::io::Write;
                 let _ = c.write_all(line.as_bytes());
-                if g.census_left == 0 {
+                if last {
                     let _ = c.flush();
                 }
             }

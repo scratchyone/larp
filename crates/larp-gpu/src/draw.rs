@@ -3410,7 +3410,7 @@ impl State {
                 Root::View(at, size) => m.words([3, *at, *size]),
             };
         }
-        let mut view = |m: Mix, v: &View, outputs: &mut Vec<This>| -> Mix {
+        let view = |m: Mix, v: &View, outputs: &mut Vec<This>| -> Mix {
             if let View::Unordered(r, _, _) = v
                 && crate::resource::buffer_bytes(*r as This).is_none()
             {
