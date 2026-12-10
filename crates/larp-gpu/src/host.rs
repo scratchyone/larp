@@ -2401,10 +2401,13 @@ static CARD_CLOCK_WATCHED: [std::sync::atomic::AtomicBool; 2] =
 /// `None`, with no line, while the clock's threads do not watch both queues
 /// ([`CARD_CLOCK_WATCHED`]).
 fn card_clock_line(frames: f64, ms: f64) -> Option<f64> {
-    let [idle, behind, stood, both, graphics, compute] =
-        CARD_CLOCK_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
+    let us = CARD_CLOCK_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    let [idle, behind, stood, both, graphics, compute] = us.map(|us| us as f64 / 1000.0 / frames);
     if !CARD_CLOCK_WATCHED.iter().all(|w| w.load(Ordering::Relaxed)) {
         return None;
+    }
+    for (sum, us) in CARD_IDLE_LINE.iter().zip([us[0], us[1], us[2], frames as u64]) {
+        sum.fetch_add(us, Ordering::Relaxed);
     }
     let busy = if ms > 0.0 { (100.0 * (1.0 - idle / ms)).clamp(0.0, 100.0) } else { 0.0 };
     tracing::debug!(
@@ -2416,6 +2419,48 @@ fn card_clock_line(frames: f64, ms: f64) -> Option<f64> {
         busy
     );
     Some(busy)
+}
+
+/// [`CARD_CLOCK_US`]'s idle times summed over the seconds since the logged
+/// frame line, for [`card_idle_line`]: microseconds with nothing of ours
+/// queued, of them while the submitting thread was working, the
+/// submitting thread's waits for the card; and the frames counted.
+static CARD_IDLE_LINE: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// The frame line's continuation on who the card waited for: the card's
+/// clock's idle time split by what the CPU did meanwhile, and the
+/// submissions that found their queue drained (`LARP_OPT_SPLIT_IDLE`'s
+/// cuts with it on). `line_frames` the frames since the last line. None
+/// while the card's clock did not count.
+fn card_idle_line(line_frames: f64) -> Option<String> {
+    let [idle, behind, stood, frames] = CARD_IDLE_LINE.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    let split = IDLE_SPLIT_STATS.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / line_frames.max(1.0));
+    if frames == 0 {
+        return None;
+    }
+    let per_frame = [idle, behind, stood].map(|us| us as f64 / 1000.0 / frames as f64);
+    Some(card_idle_text(per_frame, split, crate::perf_flags::opt_split_idle()))
+}
+
+/// [`card_idle_line`]'s words: `[idle, behind, stood]` ms a frame,
+/// `split` [`IDLE_SPLIT_STATS`] a frame.
+fn card_idle_text([idle, behind, stood]: [f64; 3], split: [f64; 5], cutting: bool) -> String {
+    let behind = behind.min(idle);
+    let mut text = format!(
+        "  the card idle {idle:.1} ms a frame with nothing of ours queued: {behind:.1} ms of it while the layer prepared \
+         a submission (the card waiting on the layer), {:.1} ms before the title submitted (the card waiting on the title); \
+         the submitting thread waited for the card {stood:.1} ms; {:.1} of {:.1} submissions a frame found their queue drained",
+        idle - behind,
+        split[1],
+        split[0],
+    );
+    if cutting {
+        text.push_str(&format!(
+            "; cut there (LARP_OPT_SPLIT_IDLE) {:.1}, {:.1} lists sent ahead, {:.1} not cut (the rest would wait for them)",
+            split[2], split[3], split[4],
+        ));
+    }
+    text
 }
 
 /// The line after the frame line, indented as its continuation: the
@@ -7327,6 +7372,92 @@ fn split_detached<T>(lists: Vec<T>, order: &[usize], at: usize) -> Result<((Vec<
     Ok(((a, first), (b, second)))
 }
 
+/// [`Host::split_idle`]: the fewest lists a submission has for its first
+/// ones to go ahead, and the least preparing it has ([`idle_cost`]).
+const IDLE_SPLIT_MIN_LISTS: usize = 4;
+const IDLE_SPLIT_MIN_COST: u64 = 64;
+
+/// Since the last frame-rate line ([`Host::split_idle`]): submissions sent
+/// ahead; of them, those that found their host queue drained; submissions
+/// cut there (`LARP_OPT_SPLIT_IDLE`); lists sent ahead of the rest; cuts
+/// not made because the rest would have waited for the lists ahead.
+static IDLE_SPLIT_STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+thread_local! {
+    /// While the two parts of a submission cut by [`Host::split_idle`] are
+    /// sent: neither is cut or counted again.
+    static IDLE_SPLITTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A list's preparing, roughly ([`idle_cut`]): its steps on title memory
+/// and the textures it uses, each looked at once per submission.
+fn idle_cost(list: &HostList) -> u64 {
+    let deferred = list.deferred();
+    1 + deferred.copies.len() as u64 + deferred.textures.len() as u64
+}
+
+/// Whether host queue fences say the queue has run everything sent to it:
+/// the card's clock saw it idle, or the clock fence reached the last value
+/// signalled behind a send (`sent`, 0 before the first).
+fn queue_drained_at(idle: bool, sent: u64, completed: u64) -> bool {
+    idle || (sent > 0 && completed >= sent)
+}
+
+/// `LARP_OPT_SPLIT_IDLE`: where to cut a submission whose lists cost
+/// `costs` to prepare ([`idle_cost`]), with its queue drained: behind the
+/// fewest first lists that hold a third of the preparing, short of the
+/// last list. The card runs them while the rest is prepared, which with
+/// the card's time about twice the layer's preparing (the frame line's
+/// "ms preparing" against the card's busy time) covers the rest's
+/// preparing. None for a submission too small to be worth a second one.
+fn idle_cut(costs: &[u64]) -> Option<usize> {
+    let n = costs.len();
+    if n < IDLE_SPLIT_MIN_LISTS {
+        return None;
+    }
+    let total: u64 = costs.iter().sum();
+    if total < IDLE_SPLIT_MIN_COST {
+        return None;
+    }
+    let mut sum = 0u64;
+    for (i, &cost) in costs.iter().enumerate() {
+        sum += cost;
+        if sum.saturating_mul(3) >= total {
+            return Some((i + 1).min(n - 1));
+        }
+    }
+    Some(n - 1)
+}
+
+/// [`Host::split_idle`]'s check that the cut adds no wait: whether the rest
+/// of a submission would wait for the lists sent ahead of it to land.
+/// `written` and `by_copy` are the line's writes in the air now, `ahead`
+/// the writes the lists ahead put there (owner, from, to; owner 0 for
+/// read-backs), `rest_blocked` whether the rest's preparing reads what the
+/// given writes touch ([`blocked_by`]). Also a wait: the rest refreshes a
+/// host copy (`rest_refreshes`, by address) whose ranges the lists ahead
+/// write on the card (`ahead_writers`), which the submission settles for
+/// where the title's bytes cannot go in beside them ([`stale_under_flights`]).
+/// Already blocked without the lists ahead is a wait too: nothing is cut
+/// then, as before.
+fn ahead_blocks_rest(
+    written: &[(usize, usize)],
+    by_copy: &[(usize, usize, usize)],
+    ahead: &[(usize, usize, usize)],
+    rest_blocked: impl Fn(&[(usize, usize)], &[(usize, usize, usize)]) -> bool,
+    rest_refreshes: &[usize],
+    ahead_writers: &[usize],
+) -> bool {
+    if rest_refreshes.iter().any(|r| ahead_writers.contains(r)) {
+        return true;
+    }
+    let mut written = written.to_vec();
+    let mut by_copy = by_copy.to_vec();
+    join_ranges(&mut written, ahead.iter().map(|&(_, a, b)| (a, b)));
+    join_copy_ranges(&mut by_copy, ahead.iter().copied());
+    rest_blocked(&written, &by_copy)
+}
+
 /// `LARP_OPT_MERGE_GROUPS` ([`Host::send_groups`]): whether a submission's
 /// `groups` (its lists that end at a bottom-of-pipe write, short of its
 /// last) go with the rest in one call and one signal: only while the other
@@ -11908,6 +12039,103 @@ impl Host {
         crate::cardzones::behind(crate::queues::COMPUTE, crate::cardzones::WAIT_FETCH);
     }
 
+    /// Whether host queue `queue` has run everything of ours sent to it
+    /// (the card's clock: [`card_sent`](Host::card_sent) signals its fence
+    /// behind every send). Work the card was given by others on the queue
+    /// (Streamline's at a present) is not seen.
+    fn queue_drained(&self, queue: usize) -> bool {
+        let Some(clock) = self.card_clock() else {
+            return false;
+        };
+        let (idle, sent) = {
+            let state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
+            (state.idle[queue].is_some(), state.sent[queue])
+        };
+        if idle {
+            return true;
+        }
+        // SAFETY: a plain query.
+        queue_drained_at(false, sent, unsafe { clock.fences[queue].GetCompletedValue() })
+    }
+
+    /// `LARP_OPT_SPLIT_IDLE` ([`Host::execute_late`]): a submission whose
+    /// host queue is drained, cut behind its first lists ([`idle_cut`]):
+    /// the card would stand idle through all of its preparing, and runs
+    /// the lists ahead during the rest's. Not cut where the rest would then
+    /// wait for the lists ahead to land ([`ahead_blocks_rest`]), which the
+    /// whole submission prepared at once does not. Counts every submission
+    /// that finds its queue drained, with the option on or off.
+    #[allow(clippy::type_complexity)]
+    fn split_idle(
+        &self,
+        lists: Vec<crate::list::Detached>,
+        order: &[usize],
+        queue: usize,
+    ) -> Result<((Vec<crate::list::Detached>, Vec<usize>), (Vec<crate::list::Detached>, Vec<usize>)), Vec<crate::list::Detached>> {
+        IDLE_SPLIT_STATS[0].fetch_add(1, Ordering::Relaxed);
+        if !self.queue_drained(queue) {
+            return Err(lists);
+        }
+        IDLE_SPLIT_STATS[1].fetch_add(1, Ordering::Relaxed);
+        if !crate::perf_flags::opt_split_idle() {
+            return Err(lists);
+        }
+        let at = {
+            let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
+            let costs: Vec<u64> = runs.iter().map(|l| idle_cost(l)).collect();
+            let Some(at) = idle_cut(&costs) else {
+                return Err(lists);
+            };
+            let (ahead, rest) = runs.split_at(at);
+            let declared = declared_writes(ahead);
+            let mut writes: Vec<(usize, usize, usize)> = Vec::new();
+            for (shadow, ranges) in &declared {
+                let owner = std::sync::Arc::as_ptr(shadow) as usize;
+                writes.extend(ranges.iter().map(|&(a, b)| (owner, a, b)));
+            }
+            for list in ahead {
+                for &(_, at, [row, rows, pitch]) in &list.deferred().backs {
+                    if row > 0 && rows > 0 {
+                        let span = rows.saturating_sub(1).saturating_mul(pitch).saturating_add(row);
+                        writes.push((0, at, at.saturating_add(span)));
+                    }
+                }
+            }
+            let writers: Vec<usize> = declared.iter().map(|(s, _)| std::sync::Arc::as_ptr(s) as usize).collect();
+            let mut refreshes: Vec<usize> = Vec::new();
+            for list in rest {
+                for step in &list.deferred().copies {
+                    if let Step::Refresh(shadow, ..) | Step::Exact(shadow, ..) = step {
+                        refreshes.push(std::sync::Arc::as_ptr(shadow) as usize);
+                    }
+                }
+            }
+            let (written, by_copy) = {
+                let line = line();
+                (line.written.clone(), line.by_copy.clone())
+            };
+            // Nothing planned: every read of what is in the air counts.
+            PLANNED.with(|p| p.borrow_mut().clear());
+            let blocks = ahead_blocks_rest(
+                &written,
+                &by_copy,
+                &writes,
+                |written, by_copy| blocked_by(written, by_copy, rest, false).is_some(),
+                &refreshes,
+                &writers,
+            );
+            if blocks {
+                IDLE_SPLIT_STATS[4].fetch_add(1, Ordering::Relaxed);
+                return Err(lists);
+            }
+            at
+        };
+        let split = split_detached(lists, order, at)?;
+        IDLE_SPLIT_STATS[2].fetch_add(1, Ordering::Relaxed);
+        IDLE_SPLIT_STATS[3].fetch_add(split.0.1.len() as u64, Ordering::Relaxed);
+        Ok(split)
+    }
+
     /// A queue's submission with [`late`]: the host lists `lists`, taken
     /// from the title's, go to the card in `order` on host queue `queue`
     /// (`crate::queues`), behind the flights whose fence values `after`
@@ -11946,6 +12174,29 @@ impl Host {
             }
         } else {
             lists
+        };
+        // A submission that finds its queue drained: its first lists go now
+        // and the card runs them while the rest is prepared, as if the
+        // title had submitted them apart (`LARP_OPT_SPLIT_IDLE`).
+        let lists = if IDLE_SPLITTING.get() {
+            lists
+        } else {
+            match self.split_idle(lists, &order, queue) {
+                Ok(((ahead, ahead_order), (rest, rest_order))) => {
+                    struct Splitting;
+                    impl Drop for Splitting {
+                        fn drop(&mut self) {
+                            IDLE_SPLITTING.set(false);
+                        }
+                    }
+                    IDLE_SPLITTING.set(true);
+                    let _splitting = Splitting;
+                    self.execute_late(ahead, ahead_order, queue, after);
+                    self.execute_late(rest, rest_order, queue, after);
+                    return;
+                }
+                Err(lists) => lists,
+            }
         };
         // The profiler's zones of what is done here around the submission.
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Join);
@@ -16741,6 +16992,9 @@ impl Meter {
                 let line = card_memory_line(groups);
                 // Kept for the summary a crashed run ends with.
                 larp_core::runinfo::set("card memory", line.trim_start());
+                tracing::info!("{line}");
+            }
+            if let Some(line) = card_idle_line(line_frames) {
                 tracing::info!("{line}");
             }
             crate::reflex::line();
@@ -22193,6 +22447,130 @@ mod fault_address_tests {
         merge_refresh_span(&mut spans, 0x2000, 0x500, 0x10, 12);
         assert_eq!(spans.get(&0x1000), Some(&(0x100, 0x320, 3)));
         assert_eq!(spans.get(&0x2000), Some(&(0x500, 0x510, 12)));
+    }
+}
+
+#[cfg(test)]
+mod idle_split_tests {
+    use super::{IDLE_SPLIT_MIN_COST, ahead_blocks_rest, card_idle_text, idle_cut, queue_drained_at, touches};
+
+    #[test]
+    fn small_submissions_are_not_cut() {
+        assert_eq!(idle_cut(&[]), None);
+        assert_eq!(idle_cut(&[500]), None);
+        assert_eq!(idle_cut(&[500, 500, 500]), None);
+        assert_eq!(idle_cut(&[1, 1, 1, 1, 1]), None);
+        let n = IDLE_SPLIT_MIN_COST / 4;
+        assert_eq!(idle_cut(&[n, n, n, n - 1]), None);
+        assert!(idle_cut(&[n, n, n, n]).is_some());
+    }
+
+    #[test]
+    fn the_cut_goes_behind_a_third_of_the_preparing() {
+        assert_eq!(idle_cut(&[20; 6]), Some(2));
+        assert_eq!(idle_cut(&[10; 9]), Some(3));
+        assert_eq!(idle_cut(&[30, 10, 10, 10, 10, 10, 10]), Some(1));
+        assert_eq!(idle_cut(&[20, 10, 10, 10, 10, 10, 10]), Some(2));
+    }
+
+    #[test]
+    fn a_heavy_first_list_goes_alone_and_a_heavy_last_one_stays_behind() {
+        assert_eq!(idle_cut(&[300, 1, 1, 1]), Some(1));
+        assert_eq!(idle_cut(&[1, 1, 1, 300]), Some(3));
+        assert_eq!(idle_cut(&[1, 1, 300, 1, 1]), Some(3));
+    }
+
+    #[test]
+    fn every_cut_leaves_lists_on_both_sides() {
+        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..2000 {
+            let n = (next() % 40) as usize;
+            let costs: Vec<u64> = (0..n).map(|_| 1 + next() % 200).collect();
+            if let Some(at) = idle_cut(&costs) {
+                assert!(at >= 1 && at < n, "{costs:?} cut at {at}");
+                let total: u64 = costs.iter().sum();
+                let ahead: u64 = costs[..at].iter().sum();
+                // The fewest lists: one fewer would hold under a third,
+                // unless the last list is what holds it.
+                let fewer: u64 = costs[..at - 1].iter().sum();
+                assert!(fewer * 3 < total, "{costs:?} cut at {at}");
+                assert!(ahead * 3 >= total || at == n - 1, "{costs:?} cut at {at}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_queue_is_drained_once_its_last_signal_is_reached() {
+        assert!(queue_drained_at(true, 7, 3));
+        assert!(!queue_drained_at(false, 0, 0));
+        assert!(!queue_drained_at(false, 7, 6));
+        assert!(queue_drained_at(false, 7, 7));
+        // A removed device reads every fence as u64::MAX.
+        assert!(queue_drained_at(false, 7, u64::MAX));
+    }
+
+    #[test]
+    fn writes_ahead_that_the_rest_reads_keep_the_submission_whole() {
+        let rest_reads = |from: usize, to: usize| move |w: &[(usize, usize)], _: &[(usize, usize, usize)]| touches(w, from, to);
+        // The rest reads 100..120; the lists ahead write 300..400.
+        assert!(!ahead_blocks_rest(&[], &[], &[(1, 300, 400)], rest_reads(100, 120), &[], &[]));
+        // ... or 110..130.
+        assert!(ahead_blocks_rest(&[], &[], &[(1, 110, 130)], rest_reads(100, 120), &[], &[]));
+        // Read-backs ahead (owner 0) count as writes too.
+        assert!(ahead_blocks_rest(&[], &[], &[(0, 90, 101)], rest_reads(100, 120), &[], &[]));
+        // Nothing ahead writes, nothing in the air: no wait.
+        assert!(!ahead_blocks_rest(&[], &[], &[], rest_reads(100, 120), &[], &[]));
+    }
+
+    #[test]
+    fn a_rest_that_waits_already_is_not_cut() {
+        let rest_reads = |w: &[(usize, usize)], _: &[(usize, usize, usize)]| touches(w, 100, 120);
+        assert!(ahead_blocks_rest(&[(50, 105)], &[(2, 50, 105)], &[(1, 300, 400)], rest_reads, &[], &[]));
+    }
+
+    #[test]
+    fn a_rest_refreshing_a_copy_written_ahead_is_not_cut() {
+        let never = |_: &[(usize, usize)], _: &[(usize, usize, usize)]| false;
+        assert!(ahead_blocks_rest(&[], &[], &[(7, 0, 16)], never, &[3, 7], &[7]));
+        assert!(!ahead_blocks_rest(&[], &[], &[(7, 0, 16)], never, &[3, 5], &[7]));
+    }
+
+    #[test]
+    fn the_rest_is_judged_against_the_air_with_the_writes_ahead_joined() {
+        let seen = std::cell::RefCell::new((Vec::new(), Vec::new()));
+        let look = |w: &[(usize, usize)], c: &[(usize, usize, usize)]| {
+            *seen.borrow_mut() = (w.to_vec(), c.to_vec());
+            false
+        };
+        assert!(!ahead_blocks_rest(&[(0, 10), (40, 50)], &[(2, 0, 10), (2, 40, 50)], &[(1, 10, 20), (2, 50, 60)], look, &[], &[]));
+        let (written, by_copy) = seen.into_inner();
+        assert_eq!(written, vec![(0, 20), (40, 60)]);
+        assert_eq!(by_copy, vec![(1, 10, 20), (2, 0, 10), (2, 40, 60)]);
+    }
+
+    #[test]
+    fn the_idle_line_splits_the_cards_idle_time_by_who_it_waited_for() {
+        let text = card_idle_text([7.4, 2.1, 0.0], [8.0, 1.2, 0.0, 0.0, 0.0], false);
+        assert_eq!(
+            text,
+            "  the card idle 7.4 ms a frame with nothing of ours queued: 2.1 ms of it while the layer prepared a \
+             submission (the card waiting on the layer), 5.3 ms before the title submitted (the card waiting on the \
+             title); the submitting thread waited for the card 0.0 ms; 1.2 of 8.0 submissions a frame found their \
+             queue drained"
+        );
+        let cut = card_idle_text([3.0, 5.0, 0.5], [8.0, 1.0, 0.9, 5.4, 0.1], true);
+        assert!(cut.contains(": 3.0 ms of it while the layer prepared"), "{cut}");
+        assert!(cut.contains(", 0.0 ms before the title submitted"), "{cut}");
+        assert!(
+            cut.ends_with("; cut there (LARP_OPT_SPLIT_IDLE) 0.9, 5.4 lists sent ahead, 0.1 not cut (the rest would wait for them)"),
+            "{cut}"
+        );
     }
 }
 
