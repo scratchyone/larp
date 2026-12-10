@@ -1,0 +1,30 @@
+[package]
+name = "larp-vk-bridge"
+description = "Opt-in D3D12 <-> Vulkan compute bridge: shared memory and fences, and wave32 console compute programs run as SPIR-V through buffer device addresses (Vulkan Stage 3 prototype)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ash.workspace = true
+blake3.workspace = true
+tracing.workspace = true
+larp-core.workspace = true
+larp-shader.workspace = true
+larp-spirv.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Threading",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+] }
+
+[lints]
+workspace = true

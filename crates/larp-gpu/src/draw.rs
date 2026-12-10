@@ -5507,6 +5507,9 @@ impl State {
             }
             return;
         };
+        if let Some(id) = crate::pipeline::vk_program(self.pipeline as This) {
+            crate::vk_compute::route(id);
+        }
         self.dispatch_with(list, &p, [x, y, z], threads);
         crate::pipeline::give_back_host_pipeline(&mut self.ready, at, p);
     }

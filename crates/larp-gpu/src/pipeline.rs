@@ -823,6 +823,8 @@ struct Pipeline {
     quad: OnceLock<Arc<make::Pending>>,
     /// One of the ray-tracing structure builder's ([`of_builder`]): never made nor run.
     builder: bool,
+    /// Its compute program in the Vulkan bridge (`LARP_OPT_VK_COMPUTE`).
+    vk: Option<larp_vk_bridge::ProgramId>,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
@@ -869,6 +871,15 @@ pub(crate) fn host_pipeline_cached(this: This, cache: &mut make::ReadyCache) -> 
         return None;
     }
     cache.take(&pipeline(this).host)
+}
+
+/// A compute pipeline's program in the Vulkan bridge, when it has one.
+#[inline]
+pub(crate) fn vk_program(this: This) -> Option<larp_vk_bridge::ProgramId> {
+    if this.is_null() {
+        return None;
+    }
+    pipeline(this).vk
 }
 
 /// Gives back what [`host_pipeline_cached`] lent.
@@ -1155,12 +1166,17 @@ fn hand_out(
         make::created(host)
     };
     let quad = OnceLock::new();
+    let vk = match shaders.as_slice() {
+        [s] if s.stage == "compute" && !builder => crate::vk_compute::offer(s.container()),
+        _ => None,
+    };
     let pipeline = Box::new(Pipeline {
         object: Object::new(&FUNCTIONS),
         packet: [0; 8],
         host,
         quad,
         builder,
+        vk,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });

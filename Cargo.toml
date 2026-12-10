@@ -17,12 +17,17 @@ larp-loader = { path = "crates/larp-loader" }
 larp-hle = { path = "crates/larp-hle" }
 larp-gpu = { path = "crates/larp-gpu" }
 larp-shader = { path = "crates/larp-shader" }
+larp-spirv = { path = "crates/larp-spirv" }
+larp-vk-bridge = { path = "crates/larp-vk-bridge" }
 larp-formats = { path = "crates/larp-formats" }
 larp-pipeline = { path = "crates/larp-pipeline" }
 larp-game = { path = "crates/larp-game" }
 larp-tracy = { path = "crates/larp-tracy" }
 
 # External crates
+# Vulkan bindings (MIT/Apache-2.0), loader opened at run time, for the opt-in
+# Vulkan compute bridge (`larp-vk-bridge`).
+ash = { version = "0.38.0", default-features = false, features = ["loaded", "debug", "std"] }
 anyhow = "1.0.104"
 thiserror = "2.0.21"
 clap = { version = "4.6.9", features = ["derive"] }

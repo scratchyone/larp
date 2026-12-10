@@ -3411,6 +3411,9 @@ fn create() -> windows::core::Result<Host> {
             tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host device: wave lanes");
             larp_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
         }
+        if larp_vk_bridge::enabled() {
+            crate::vk_compute::open(&device, o1.WaveLaneCountMax);
+        }
         let mut o4 = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();
         if device
             .CheckFeatureSupport(
