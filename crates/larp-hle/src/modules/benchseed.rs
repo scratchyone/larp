@@ -58,11 +58,56 @@ pub(crate) const ANCHOR_TICKS: u64 = 3_600_000;
 /// Seconds from 1601-01-01 (FILETIME's epoch) to 1970-01-01.
 const FILETIME_TO_UNIX: i64 = 11_644_473_600;
 
-/// The seed, when `LARP_BENCH_SEED` gives one.
-pub(crate) fn seed() -> Option<u64> {
+/// The module's name in the registry.
+pub(crate) const NAME: &str = "benchseed";
+
+/// The title's imports bound to this module, by name.
+static BOUND: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+
+/// Notes an import (or a GetProcAddress) the registry gave this module.
+pub(crate) fn note_bound(name: &'static str) {
+    let mut bound = BOUND.lock().unwrap_or_else(|e| e.into_inner());
+    if !bound.contains(&name) {
+        bound.push(name);
+        tracing::debug!("bench seed: {name} bound");
+    }
+}
+
+/// How many of this module's functions the title has been bound to.
+pub fn bound() -> usize {
+    BOUND.lock().unwrap_or_else(|e| e.into_inner()).len()
+}
+
+/// The seed a benchmark started with the game (`LARP_BENCHMARK=<route>`)
+/// runs with when `LARP_BENCH_SEED` gives none: such runs are seeded by
+/// construction, so any two of them compare. `LARP_BENCH_SEED=off` runs one
+/// unseeded.
+pub const BENCHMARK_SEED: u64 = 1;
+
+/// The seed, when `LARP_BENCH_SEED` gives one, or [`BENCHMARK_SEED`] for a
+/// benchmark started with the game.
+pub fn seed() -> Option<u64> {
     static SEED: OnceLock<Option<u64>> = OnceLock::new();
     *SEED.get_or_init(|| {
-        let value = std::env::var("LARP_BENCH_SEED").ok()?;
+        seed_from(
+            std::env::var("LARP_BENCH_SEED").ok().as_deref(),
+            std::env::var("LARP_BENCHMARK").ok().as_deref(),
+        )
+    })
+}
+
+/// [`seed`] from `LARP_BENCH_SEED` and `LARP_BENCHMARK`.
+fn seed_from(value: Option<&str>, benchmark: Option<&str>) -> Option<u64> {
+    let benchmark_run = benchmark
+        .map(|b| b.trim().to_ascii_lowercase())
+        .is_some_and(|b| !matches!(b.as_str(), "" | "off" | "0" | "false" | "no"));
+    let value = match value.map(str::trim) {
+        None | Some("") if benchmark_run => return Some(BENCHMARK_SEED),
+        Some(v) if v.eq_ignore_ascii_case("off") => return None,
+        None => return None,
+        Some(v) => v.to_owned(),
+    };
+    {
         let parsed = parse_seed(&value);
         if parsed.is_none() && !value.trim().is_empty() {
             tracing::warn!(
@@ -70,7 +115,7 @@ pub(crate) fn seed() -> Option<u64> {
             );
         }
         parsed
-    })
+    }
 }
 
 fn parse_seed(value: &str) -> Option<u64> {
@@ -388,7 +433,7 @@ pub(crate) fn module() -> Option<HleModule> {
         "bench seed: the title's srand, std::random_device, BCryptGenRandom and CoCreateGuid come from the seed, its wall clock starts at 2026-06-01 12:00:00 UTC and its tick count at 1 h (QueryPerformanceCounter is not changed); do not save or go online"
     );
     Some(HleModule {
-        name: "benchseed",
+        name: NAME,
         dlls: &[
             "bcrypt.dll",
             "msvcp140.dll",
@@ -424,6 +469,18 @@ pub(crate) fn module() -> Option<HleModule> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_benchmark_started_with_the_game_is_seeded_by_construction() {
+        assert_eq!(seed_from(None, Some("downtown")), Some(BENCHMARK_SEED));
+        assert_eq!(seed_from(Some(" "), Some("shadows")), Some(BENCHMARK_SEED));
+        assert_eq!(seed_from(Some("7"), Some("downtown")), Some(7));
+        assert_eq!(seed_from(Some("off"), Some("downtown")), None);
+        assert_eq!(seed_from(None, None), None);
+        assert_eq!(seed_from(None, Some("off")), None);
+        assert_eq!(seed_from(None, Some("")), None);
+        assert_eq!(seed_from(Some("0x10"), None), Some(16));
+    }
+
     use super::*;
 
     #[test]

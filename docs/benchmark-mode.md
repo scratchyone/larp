@@ -12,9 +12,10 @@ and the settings it ran with. It saves the run as JSON and CSV. Game build
   first row after the Picture options; the new look: the HUD tab). The menu
   closes and the run starts. Pressing the row again during a run cancels it.
 - **At the start:** `LARP_BENCHMARK=downtown` (or another route) runs it once,
-  as soon as the player is in the world. Add `LARP_BENCH_SEED=<n>` for a world
-  whose randomness is pinned from the first frame. **Runs started this way are
-  the ones to compare between builds or settings.**
+  as soon as the player is in the world, with the world's randomness pinned
+  from the first frame: `LARP_BENCH_SEED` defaults to 1 for such a run (set
+  another number, or `off`). **Runs started this way are the ones to compare
+  between builds or settings.** Do not save or go online in a seeded session.
 
 A run:
 
@@ -80,8 +81,8 @@ bench result: avg 92.4 fps, 1% low 61.0, 0.1% low 44.8, frames 13860, 150.0 s, G
 ## Comparing runs
 
 - Compare runs of the same route, with the same warm-up and length.
-- **Started with the game** (`LARP_BENCHMARK`) and seeded (`LARP_BENCH_SEED`)
-  is the cleanest: the world's state before the run and its random draws are
+- **Started with the game** (`LARP_BENCHMARK`, seeded by default) is the
+  cleanest: the world's state before the run and its random draws are
   the same. Traffic still steps with the measured frame time, and streaming
   runs as fast as the disk allows, so runs are close, not identical.
 - **From the menu mid-session**, what is already streamed in, the traffic and
