@@ -1874,7 +1874,9 @@ fn pipeline_wait_budget() -> Option<Duration> {
 fn waits_for_all() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = HEARTBEAT.load(Ordering::Relaxed) != 0;
+        // A replay has no title watchdog, and a draw dropped there for a
+        // pipeline still being made is a draw the live run (which waits) drew.
+        let on = HEARTBEAT.load(Ordering::Relaxed) != 0 || crate::replay::replaying();
         tracing::info!(
             on,
             "pipelines: draws and dispatches wait for every pipeline being made, however long (where the title's \
