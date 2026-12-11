@@ -490,7 +490,22 @@ pub fn play(dir: &std::path::Path, options: &Options) -> anyhow::Result<Report> 
                 }
                 continue;
             }
-            if skip.skipped(r) || super::probe::skip(r) {
+            if skip.skipped(r) {
+                // A submission before the window sends none of the title's
+                // lists, but the layer's own copies queued ahead of it (the
+                // fed heap's, streamed levels') go to the card with an
+                // empty one and are retired: left queued, they filled the
+                // card's shared memory (cap14rep8c).
+                if skip.submits(r) {
+                    threads.run(r.thread, || {
+                        if let Some(host) = crate::host::host() {
+                            host.execute(&[]);
+                        }
+                    });
+                }
+                continue;
+            }
+            if super::probe::skip(r) {
                 continue;
             }
             // References: the title also counts them in its inlined code (the
@@ -792,6 +807,15 @@ struct Skip {
 }
 
 impl Skip {
+    /// A title submission before the window (left out, [`Skip::skipped`]).
+    fn submits(&self, r: &rec::Record<'_>) -> bool {
+        r.seq < self.window
+            && matches!(
+                (r.table, r.slot),
+                (rec::T_QUEUE, 10 | 33) | (rec::T_NEWER_QUEUE, 10 | 35)
+            )
+    }
+
     fn skipped(&mut self, r: &rec::Record<'_>) -> bool {
         if r.seq >= self.window {
             return false;
