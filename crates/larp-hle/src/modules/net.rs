@@ -11,8 +11,10 @@
 //!   numeric, or fail if a name is required, as with no network.
 //! * `WinHttpConnect` to a host that is not loopback fails with
 //!   `ERROR_WINHTTP_CANNOT_CONNECT`, so no request (or WebSocket) handle can
-//!   exist for one. Proxies are off and proxy auto-detection (WPAD, PAC
-//!   downloads) fails with `ERROR_WINHTTP_AUTODETECTION_FAILED`.
+//!   exist for one; one to the crash reporter's Backtrace host is logged at
+//!   info as `crash upload dropped`. Proxies are off and proxy
+//!   auto-detection (WPAD, PAC downloads) fails with
+//!   `ERROR_WINHTTP_AUTODETECTION_FAILED`.
 //! * A bind to all interfaces is narrowed to loopback, so nothing on the
 //!   network can connect in.
 #![allow(non_snake_case)]
@@ -733,6 +735,12 @@ pub extern "system" fn GetNameInfoW(
 
 // WinHTTP.
 
+/// The title's crash reporter (Breakpad) posts its minidump to Backtrace.
+fn crash_report_host(name: &str) -> bool {
+    let host = name.trim_end_matches('.').to_ascii_lowercase();
+    host == "backtrace.io" || host.ends_with(".backtrace.io")
+}
+
 /// The one door to a server: requests, uploads and WebSockets all hang off
 /// the handle this returns.
 pub extern "system" fn WinHttpConnect(
@@ -744,6 +752,9 @@ pub extern "system" fn WinHttpConnect(
     if let Some(name) = wide(server)
         && !loopback_name(&name)
     {
+        if crash_report_host(&name) {
+            tracing::info!(destination = %format!("{name}:{port}"), "network: crash upload dropped");
+        }
         once("HTTP connection blocked", format!("{name}:{port}"));
         // SAFETY: no pointers.
         unsafe { SetLastError(ERROR_WINHTTP_CANNOT_CONNECT) };
@@ -899,6 +910,21 @@ pub(crate) fn module() -> HleModule {
 mod tests {
     use super::*;
     use std::net::Ipv6Addr;
+
+    #[test]
+    fn crash_uploads_are_refused_a_connection() {
+        assert!(crash_report_host("submit.backtrace.io"));
+        assert!(crash_report_host("SUBMIT.Backtrace.IO."));
+        assert!(!crash_report_host("notbacktrace.io"));
+        assert!(!crash_report_host("backtrace.io.example.com"));
+        let server: Vec<u16> = "submit.backtrace.io\0".encode_utf16().collect();
+        assert!(WinHttpConnect(std::ptr::null_mut(), server.as_ptr(), 443, 0).is_null());
+        assert_eq!(
+            // SAFETY: no pointers.
+            unsafe { windows_sys::Win32::Foundation::GetLastError() },
+            ERROR_WINHTTP_CANNOT_CONNECT
+        );
+    }
 
     #[test]
     fn blocked_name_space_queries_clear_the_handle() {
