@@ -83,7 +83,15 @@ fn main() {
                         Err(e) => return Some(Err(format!("pixel stage: {e}"))),
                     };
                     let ms = larp_shader::emit::translate_mesh_for(c, Some(&ps)).map(|h| h.dxil).map_err(|e| e.to_string());
-                    Some(Ok((ms, larp_shader::emit::translate_mesh_split(c, Some(&ps)), String::new())))
+                    // The pixel-stage check one uncut split per mesh program serves pipelines with.
+                    let compat = match larp_shader::emit::translate(c) {
+                        Ok(full) => match larp_shader::emit::split_pixel_compatible(&full.dxil, &ps) {
+                            Ok(()) => "compat".to_string(),
+                            Err(e) => format!("incompat: {e}"),
+                        },
+                        Err(_) => "no-ms".to_string(),
+                    };
+                    Some(Ok((ms, larp_shader::emit::translate_mesh_split(c, Some(&ps)), compat)))
                 });
                 let h = &hashes[i];
                 let tag = pixel.map_or(String::new(), |p| format!("pair {}", hashes[p]));

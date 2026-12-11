@@ -59,9 +59,10 @@ pub fn translate_mesh_split(container: &[u8], pixel: Option<&[u8]>) -> Result<Me
     split_of(|| translate_mesh_for(container, pixel)).map(|(_, split)| split)
 }
 
-/// Whether the split of a mesh program made without a pixel stage
-/// ([`split_mesh_program`], `translate_mesh_split(ms, None)`) serves a
-/// pipeline with the pixel stage `pixel`, without translating anything:
+/// Whether the uncut split of a mesh program ([`split_mesh_program`]: every
+/// vertex output kept) serves a pipeline with the pixel stage `pixel`,
+/// without translating anything. Not `translate_mesh_split(ms, None)`: that
+/// is the split for a pipeline with no pixel stage, every varying cut. It makes
 /// the refusals [`translate_mesh_split`] makes for a pixel stage. `ms` is the
 /// mesh program's translation's container, `pixel` the pixel stage's. The
 /// vertex program keeps every output of the mesh program at its row and
