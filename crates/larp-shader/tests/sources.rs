@@ -339,7 +339,7 @@ const KEY_NEUTRAL_LINES: &[&str] = &[
     "mod mesh_split;",
     "mod split;",
     "pub(crate) use mesh_split::{INDEX_SLOT as SPLIT_INDEX_SLOT, INDEX_SPACE as SPLIT_INDEX_SPACE};",
-    "pub use mesh_split::{MeshSplit, SPLIT_BATCH_SPACE, SPLIT_INDEX_SLOT, SPLIT_INDEX_SPACE, mesh_position_class, split_mesh_program, translate_mesh_split};",
+    "pub use mesh_split::{MeshSplit, SPLIT_BATCH_SPACE, SPLIT_INDEX_SLOT, SPLIT_INDEX_SPACE, mesh_position_class, split_mesh_program, split_pixel_compatible, translate_mesh_split};",
     "pub(crate) use split::splitting;",
     "split::note_finish(&self);",
     "self.m.preserve_fp_contraction |= split::exact_fp();",

@@ -131,7 +131,7 @@ pub use lower::{
     set_host_hw_f16_rtz, set_host_max_wave, set_host_native16, set_host_nvidia,
 };
 // key-neutral begin
-pub use mesh_split::{MeshSplit, SPLIT_BATCH_SPACE, SPLIT_INDEX_SLOT, SPLIT_INDEX_SPACE, mesh_position_class, split_mesh_program, translate_mesh_split};
+pub use mesh_split::{MeshSplit, SPLIT_BATCH_SPACE, SPLIT_INDEX_SLOT, SPLIT_INDEX_SPACE, mesh_position_class, split_mesh_program, split_pixel_compatible, translate_mesh_split};
 // key-neutral end
 pub use rect::rect_list_gs;
 pub use shader::{

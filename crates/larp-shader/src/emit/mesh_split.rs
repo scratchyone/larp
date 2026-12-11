@@ -59,6 +59,32 @@ pub fn translate_mesh_split(container: &[u8], pixel: Option<&[u8]>) -> Result<Me
     split_of(|| translate_mesh_for(container, pixel)).map(|(_, split)| split)
 }
 
+/// Whether the split of a mesh program made without a pixel stage
+/// ([`split_mesh_program`], `translate_mesh_split(ms, None)`) serves a
+/// pipeline with the pixel stage `pixel`, without translating anything:
+/// the refusals [`translate_mesh_split`] makes for a pixel stage. `ms` is the
+/// mesh program's translation's container, `pixel` the pixel stage's. The
+/// vertex program keeps every output of the mesh program at its row and
+/// channels, as the uncut mesh program the host links with every pixel
+/// stage.
+pub fn split_pixel_compatible(ms: &[u8], pixel: &[u8]) -> Result<(), ShaderError> {
+    use crate::dxbc::{Container, FourCC};
+    let sig = |c: &[u8], part| -> Result<Vec<super::container::SigElement>, ShaderError> {
+        Container::parse(c)?.part(part).map_or(Ok(Vec::new()), |p| super::signature(p.data))
+    };
+    let prims = sig(ms, FourCC::PSG1)?;
+    for i in sig(pixel, FourCC::ISG1)? {
+        // render target and viewport array indices, the primitive's id
+        if matches!(i.kind, 4 | 5 | 10) {
+            return Err(refused("the pixel stage reads a primitive's system value"));
+        }
+        if prims.iter().any(|p| p.index == i.index && p.name.eq_ignore_ascii_case(&i.name)) {
+            return Err(refused("the pixel stage reads a per-primitive output"));
+        }
+    }
+    Ok(())
+}
+
 /// [`translate_mesh_split`] of the mesh program as [`super::translate`] makes it
 /// (every output kept: no pixel stage to cut them for), with that translation.
 pub fn split_mesh_program(container: &[u8]) -> Result<(HostShader, MeshSplit), ShaderError> {
