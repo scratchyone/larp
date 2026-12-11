@@ -283,15 +283,6 @@ pub fn status() -> String {
     said.join(" ")
 }
 
-/// The title's frame resets since the start (each makes its render
-/// targets again).
-static FRAME_RESETS: AtomicU64 = AtomicU64::new(0);
-
-/// The title's frame resets so far.
-pub fn frame_resets() -> u64 {
-    FRAME_RESETS.load(Relaxed)
-}
-
 /// What the title is answered with: at its first question what is asked,
 /// from then on what its last frame reset took ([`resetting`]).
 fn taken() -> u64 {
