@@ -20,7 +20,7 @@ use std::collections::HashMap;
 
 use larp_shader::emit::decomp_bridge::{BlockDef, Bridge, ConstDef, InstDef, OpDef, Snapshot, TermDef, Val};
 
-fn operands(op: &OpDef, mut f: impl FnMut(Val)) {
+pub fn operands(op: &OpDef, mut f: impl FnMut(Val)) {
     match op {
         OpDef::Bin(_, a, b) | OpDef::Cmp(_, a, b) | OpDef::Store(a, b) | OpDef::AtomicRmw(_, a, b) => {
             f(*a);
@@ -41,7 +41,7 @@ fn operands(op: &OpDef, mut f: impl FnMut(Val)) {
     }
 }
 
-fn targets(t: &Option<TermDef>) -> Vec<usize> {
+pub fn targets(t: &Option<TermDef>) -> Vec<usize> {
     match t {
         Some(TermDef::Br(b)) => vec![*b],
         Some(TermDef::CondBr(_, a, b)) => vec![*a, *b],
@@ -173,7 +173,7 @@ pub fn fold_joins(insts: &mut [InstDef], blocks: &mut [BlockDef]) -> usize {
     }
 }
 
-fn reachable(blocks: &[BlockDef]) -> Vec<bool> {
+pub fn reachable(blocks: &[BlockDef]) -> Vec<bool> {
     let mut seen = vec![false; blocks.len()];
     let mut stack = vec![0usize];
     while let Some(b) = stack.pop() {
@@ -187,7 +187,7 @@ fn reachable(blocks: &[BlockDef]) -> Vec<bool> {
 }
 
 /// Blocks a back edge enters (depth-first from the entry: an edge to a block on the stack).
-fn loop_headers(blocks: &[BlockDef]) -> Vec<bool> {
+pub fn loop_headers(blocks: &[BlockDef]) -> Vec<bool> {
     let n = blocks.len();
     let mut state = vec![0u8; n]; // 0 new, 1 on stack, 2 done
     let mut head = vec![false; n];
@@ -357,7 +357,7 @@ pub fn cfg(br: &mut Bridge<'_>) -> bool {
 
 /// Immediate dominators of the reachable blocks (Cooper, Harvey and Kennedy), `usize::MAX`
 /// for the entry and unreachable blocks; and the reverse post-order.
-fn dominators(blocks: &[BlockDef]) -> (Vec<usize>, Vec<usize>) {
+pub fn dominators(blocks: &[BlockDef]) -> (Vec<usize>, Vec<usize>) {
     let n = blocks.len();
     let mut post = Vec::with_capacity(n);
     let mut seen = vec![false; n];
@@ -634,7 +634,7 @@ pub fn branch_facts(br: &mut Bridge<'_>) -> usize {
 
 /// Removes instructions without uses and without effects (arithmetic, compares, casts,
 /// selects, parts of results, phis; calls only to functions marked readnone).
-fn dce(insts: &mut [InstDef], blocks: &mut [BlockDef]) {
+pub fn dce(insts: &mut [InstDef], blocks: &mut [BlockDef]) {
     let _ = insts;
     loop {
         let mut used = vec![false; insts.len()];
