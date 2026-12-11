@@ -5776,4 +5776,177 @@ void main(float4 pos : SV_Position) {
             });
         println!("split pipelines made: {split_ok} of {split_tried}; csv: {}", written.map_or_else(|| "nowhere".to_owned(), |p| p.display().to_string()));
     }
+
+    /// The prep program of the title's indirect mesh executions
+    /// (`crate::meshsplit::EI_PREP`) run on the card, on a device with the
+    /// debug layer, for every execution of a dump (`LARP_REPLAY_EI_DUMP`, the
+    /// `ei-dump.csv` of `LARP_MESH_EI_DUMP`), against its computation on the
+    /// CPU (`crate::meshsplit::ei_plan`): the counts, and every record of
+    /// the index program's and the draw's, word for word.
+    #[test]
+    #[ignore = "needs a D3D12 GPU and LARP_REPLAY_EI_DUMP (windy)"]
+    fn split_ei_replay() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+        let path = std::env::var("LARP_REPLAY_EI_DUMP").expect("LARP_REPLAY_EI_DUMP");
+        let text = std::fs::read_to_string(&path).expect("the dump");
+        // SAFETY: plain debug layer and device creation on the default adapter.
+        let (device, queue) = unsafe {
+            let mut debug: Option<ID3D12Debug> = None;
+            if D3D12GetDebugInterface(&mut debug).is_ok()
+                && let Some(debug) = &debug
+            {
+                debug.EnableDebugLayer();
+            } else {
+                println!("no debug layer");
+            }
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).expect("D3D12CreateDevice");
+            let device = device.unwrap();
+            let queue: Option<ID3D12InfoQueue> = device.cast().ok();
+            (device, queue)
+        };
+        let messages = || -> Vec<String> {
+            let Some(queue) = &queue else { return Vec::new() };
+            let mut out = Vec::new();
+            // SAFETY: each message read into a buffer of its reported size.
+            unsafe {
+                for i in 0..queue.GetNumStoredMessages() {
+                    let mut size = 0;
+                    if queue.GetMessage(i, None, &mut size).is_err() || size == 0 {
+                        continue;
+                    }
+                    let mut buffer = vec![0u64; size.div_ceil(8)];
+                    let m = buffer.as_mut_ptr().cast::<D3D12_MESSAGE>();
+                    if queue.GetMessage(i, Some(m), &mut size).is_ok() && (*m).Severity.0 <= D3D12_MESSAGE_SEVERITY_WARNING.0 {
+                        let m = &*m;
+                        out.push(String::from_utf8_lossy(std::slice::from_raw_parts(m.pDescription, m.DescriptionByteLength)).trim_end_matches('\0').to_owned());
+                    }
+                }
+                queue.ClearStoredMessages();
+            }
+            out
+        };
+        let prep = crate::meshsplit::ei_prep_for(&device).expect("the prep program");
+        println!("prep program made; messages: {:?}", messages());
+        let draw_args = D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED, ..Default::default() };
+        let mut draw_signature: Option<ID3D12CommandSignature> = None;
+        // SAFETY: one argument, no root arguments.
+        unsafe {
+            device.CreateCommandSignature(
+                &D3D12_COMMAND_SIGNATURE_DESC { ByteStride: crate::meshsplit::EI_DRAW_STRIDE, NumArgumentDescs: 1, pArgumentDescs: &draw_args, NodeMask: 0 },
+                None::<&ID3D12RootSignature>,
+                &mut draw_signature,
+            )
+        }
+        .expect("the draw signature");
+        let shared = |size: u64| -> (ID3D12Resource, *mut u8) {
+            let heap = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_CUSTOM,
+                CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+                MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+                ..Default::default()
+            };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: size.next_multiple_of(256),
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                ..Default::default()
+            };
+            let mut b: Option<ID3D12Resource> = None;
+            let mut at = std::ptr::null_mut();
+            // SAFETY: creation and mapping of a CPU-visible buffer.
+            unsafe {
+                device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut b).expect("buffer");
+                let b = b.unwrap();
+                b.Map(0, None, Some(&mut at)).expect("map");
+                std::ptr::write_bytes(at.cast::<u8>(), 0xcd, size.next_multiple_of(256) as usize);
+                (b, at.cast())
+            }
+        };
+        let (mut calls, mut equal, mut split_calls) = (0, 0, 0);
+        for line in text.lines().skip(1) {
+            let f: Vec<&str> = line.split(',').collect();
+            if f.len() < 10 {
+                continue;
+            }
+            let (stride, max): (u32, u32) = (f[4].parse().unwrap(), f[5].parse().unwrap());
+            let count: Option<u32> = (f[6] == "1").then(|| f[7].parse().unwrap_or(0));
+            let max_prims: u32 = f[8].parse().unwrap_or(0);
+            if max_prims == 0 || stride < 12 || max == 0 {
+                println!("{}: no split made at the dump ({} {}): skipped", f[0], f[2], f[3]);
+                continue;
+            }
+            let records: Vec<u8> = (0..f[9].len() / 2).map(|i| u8::from_str_radix(&f[9][2 * i..2 * i + 2], 16).unwrap()).collect();
+            let place = (u64::from(crate::meshsplit::ei_groups()) * u64::from(max_prims) * 12).next_multiple_of(256);
+            let base: u64 = 0x0000_0001_ffff_ff00;
+            let out_bytes = crate::meshsplit::EI_HEAD + u64::from(max) * u64::from(crate::meshsplit::EI_DISPATCH_STRIDE + crate::meshsplit::EI_DRAW_STRIDE);
+            let (rec, rec_at) = shared(records.len() as u64);
+            let (cnt, cnt_at) = shared(4);
+            let (out, out_at) = shared(out_bytes);
+            // SAFETY: within the mapped buffers.
+            unsafe {
+                std::ptr::copy_nonoverlapping(records.as_ptr(), rec_at, records.len());
+                std::ptr::copy_nonoverlapping(count.unwrap_or(0).to_le_bytes().as_ptr(), cnt_at, 4);
+            }
+            // SAFETY: plain creation of a direct queue, allocator, list and fence; an open list of live objects.
+            unsafe {
+                let q: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).unwrap();
+                let alloc: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+                let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).unwrap();
+                let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+                list.SetComputeRootSignature(&prep.root);
+                list.SetPipelineState(&prep.pso);
+                let consts = [stride, max, u32::from(count.is_some()), max_prims, place as u32, base as u32, (base >> 32) as u32, 0];
+                list.SetComputeRoot32BitConstants(0, 8, consts.as_ptr().cast(), 0);
+                list.SetComputeRootShaderResourceView(1, rec.GetGPUVirtualAddress());
+                list.SetComputeRootShaderResourceView(2, cnt.GetGPUVirtualAddress());
+                list.SetComputeRootUnorderedAccessView(3, out.GetGPUVirtualAddress());
+                list.SetComputeRootUnorderedAccessView(4, prep.stats.GetGPUVirtualAddress());
+                list.Dispatch(1, 1, 1);
+                list.Close().unwrap();
+                q.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+                q.Signal(&fence, 1).unwrap();
+                let event = CreateEventW(None, false, false, None).unwrap();
+                fence.SetEventOnCompletion(1, event).unwrap();
+                WaitForSingleObject(event, INFINITE);
+            }
+            let plan = crate::meshsplit::ei_plan(&records, stride, max, count, max_prims, place);
+            // SAFETY: the mapped output, the card done with it.
+            let got = unsafe { std::slice::from_raw_parts(out_at.cast_const(), out_bytes as usize).to_vec() };
+            let word = |at: usize| u32::from_le_bytes([got[at], got[at + 1], got[at + 2], got[at + 3]]);
+            let mut same = (word(0), word(4)) == (plan.split, plan.mesh);
+            for i in 0..plan.split as usize {
+                let d = 16 + i * 20;
+                let r = 16 + max as usize * 20 + i * 20;
+                let (at, groups) = plan.dispatches[i];
+                let (n, first) = plan.draws[i];
+                let va = base + at;
+                same &= [word(d), word(d + 4), word(d + 8), word(d + 12), word(d + 16)] == [va as u32, (va >> 32) as u32, groups, 1, 1];
+                same &= [word(r), word(r + 4), word(r + 8), word(r + 12), word(r + 16)] == [n, 1, first, 0, 0];
+            }
+            let groups: u64 = plan.dispatches.iter().map(|d| u64::from(d.1)).sum();
+            calls += 1;
+            equal += usize::from(same);
+            split_calls += usize::from(plan.split > 0);
+            println!(
+                "{} {} stride {stride} max {max} count {count:?}: plan split {} mesh {} groups {groups}; card {} {}: {}; messages {:?}",
+                f[0],
+                f[2],
+                plan.split,
+                plan.mesh,
+                word(0),
+                word(4),
+                if same { "EQUAL" } else { "DIFFERENT" },
+                messages()
+            );
+        }
+        println!("prep on the card equal to ei_plan: {equal} of {calls} executions ({split_calls} drawn split); run counts {:?}", prep.counts());
+        assert_eq!(equal, calls);
+    }
 }
