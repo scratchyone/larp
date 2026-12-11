@@ -17011,6 +17011,7 @@ impl Meter {
         crate::overlay::perf::frame();
         crate::cardzones::frame();
         crate::gpuprof::frame();
+        crate::meshsplit::frame();
         crate::shader_reload::frame();
         let elapsed = now.saturating_duration_since(self.since);
         if elapsed < std::time::Duration::from_secs(1) {

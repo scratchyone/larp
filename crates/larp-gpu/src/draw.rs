@@ -6939,11 +6939,8 @@ impl State {
             return Some(Prepare::MaskedOut);
         }
         let p = self.quad_pipeline(&p).unwrap_or(p);
-        let split = p.mesh_split.as_deref()?;
-        // A program is drawn one way in every pipeline (`crate::meshsplit::mesh_only`).
-        if crate::meshsplit::is_mesh_only(split.class) {
-            return None;
-        }
+        // Made, and its class drawn split this frame (`crate::meshsplit::Classes`).
+        let split = crate::meshsplit::route(&p)?;
         let (count, bytes) = match split.plan([x, 1, 1]) {
             Ok(plan) => plan,
             Err(why) => {
@@ -7041,12 +7038,12 @@ impl State {
         // the list; root arguments the graphics bind point had for these
         // root signatures' parameters; the index place is the list's.
         let set = |compute: bool, param: u32, arg: Saved| unsafe { crate::meshsplit::set_arg(l, &segment, compute, param, arg) };
-        let split_of = |e: usize| pipelines[e].0.mesh_split.as_deref().expect("a split pipeline");
+        let split_of = |e: usize| pipelines[e].0.mesh_split.as_deref().and_then(|l| l.ready()).expect("a split pipeline");
         let Some((buffer, offset)) = list.split_index_place(segment.bytes) else {
             for (e, entry) in segment.entries.iter().enumerate() {
                 crate::meshsplit::fell_back(crate::meshsplit::Fallback::NoPlace);
                 let p = &pipelines[e].0;
-                if let Some(split) = p.mesh_split.as_deref() {
+                if let Some(split) = p.mesh_split.as_deref().and_then(|l| l.ready()) {
                     crate::meshsplit::mesh_only(split.class, "a dispatch of it does not split");
                 }
                 // SAFETY: as above; the mesh pipeline's root signature has
@@ -7109,7 +7106,7 @@ impl State {
         }
         list.note_gpu_work();
         for p in &pipelines {
-            let split = p.0.mesh_split.as_deref().expect("a split pipeline");
+            let split = p.0.mesh_split.as_deref().and_then(|l| l.ready()).expect("a split pipeline");
             self.keep_unk(list, split.cs.as_raw() as usize, split.cs_unk.as_ref());
             self.keep_unk(list, split.cs_root.as_raw() as usize, split.cs_root_unk.as_ref());
             if let Some(b) = &split.batched {
@@ -9662,13 +9659,10 @@ impl State {
             ));
             return Prepare::Dropped;
         }
-        if kind == MESH
-            && crate::perf_flags::mesh_as_vs()
-            && let Some(split) = p.mesh_split.as_deref()
-        {
-            // The groups are on the card: the index place's size is not known here.
-            crate::meshsplit::fell_back(crate::meshsplit::Fallback::Indirect);
-            crate::meshsplit::mesh_only(split.class, "it is drawn indirectly");
+        if kind == MESH && crate::perf_flags::mesh_as_vs() {
+            // The groups are on the card: the index place's size is not known
+            // here. Drawn as its mesh program, which keeps its class there.
+            crate::meshsplit::indirect(&p);
         }
         let len = u64::from(stride) * u64::from(max.max(1));
         let Some(args) = self.memo.find(arguments, len, Asker::Indirect) else {

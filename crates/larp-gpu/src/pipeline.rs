@@ -69,8 +69,8 @@ pub(crate) struct Shader {
     /// of that stage's code ([`Shader::mesh_code_for`]).
     cuts: Mutex<HashMap<[u8; 32], Option<Arc<Vec<u8>>>>>,
     /// A mesh program's vertex split for a pixel stage, by the BLAKE3 of
-    /// that stage's code ([`Shader::mesh_split_for`]).
-    splits: Mutex<HashMap<[u8; 32], Option<Arc<larp_shader::emit::MeshSplit>>>>,
+    /// that stage's code ([`Shader::split_code`]).
+    splits: Mutex<HashMap<[u8; 32], Option<Arc<crate::meshsplit::SplitCode>>>>,
     /// A mesh program's invariance class ([`Shader::mesh_class`]).
     mesh_class: OnceLock<u64>,
     /// Cached legacy `95bc573` `VSH1` host shader + cache key (loaded from disk at most once
@@ -516,43 +516,88 @@ impl Shader {
             .clone()
     }
 
+    /// [`Self::mesh_class`] if it is known already (no translation).
+    pub(crate) fn known_mesh_class(&self) -> Option<u64> {
+        self.mesh_class.get().copied()
+    }
+
     /// A mesh program's invariance class (`crate::meshsplit::mesh_only`):
     /// the key of the computation of its position and depth outputs
     /// (`larp_shader::emit::mesh_position_class`), so programs that compute
     /// the same position bits (a depth pre-pass's and the pass after it) are
-    /// drawn the same way; its own hash when that has no key. Made once.
+    /// drawn the same way; its own hash when that has no key. Made once, and
+    /// kept on the disk beside the pipeline cache (`crate::meshsplit::cache_path`).
     pub(crate) fn mesh_class(&self) -> u64 {
         *self.mesh_class.get_or_init(|| {
+            let program = *blake3::hash(&self.container).as_bytes();
+            let path = crate::meshsplit::cache_path("class", &program, None);
+            if let Some(bytes) = path.as_deref().and_then(crate::meshsplit::cache_read)
+                && let Ok(class) = <[u8; 8]>::try_from(bytes.as_slice())
+            {
+                crate::meshsplit::FOUND.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return u64::from_le_bytes(class);
+            }
             let _zone = larp_tracy::zone!("shader translation (mesh position class)", "{}", self.hash);
-            match larp_shader::emit::mesh_position_class(&self.container) {
+            let class = match larp_shader::emit::mesh_position_class(&self.container) {
                 Some(key) => u64::from_le_bytes(key[..8].try_into().expect("8 bytes")),
                 None => crate::meshsplit::class_of(&self.hash),
+            };
+            if let Some(path) = path {
+                crate::meshsplit::cache_write(&path, &class.to_le_bytes());
             }
+            class
         })
     }
 
     /// A mesh program's vertex split for a pipeline whose pixel stage's code
-    /// is `pixel` (`larp_shader::emit::translate_mesh_split`), made once per
-    /// pixel stage. None for other stages, for a replacement's code, and for
-    /// a program the split refuses (the reason is counted and logged once).
-    pub(crate) fn mesh_split_for(&self, pixel: Option<&[u8]>) -> Option<Arc<larp_shader::emit::MeshSplit>> {
+    /// is `pixel` (`larp_shader::emit::translate_mesh_split`): kept in memory
+    /// per pixel stage and on the disk beside the pipeline cache
+    /// (`crate::meshsplit::cache_path`), so a split is translated once ever.
+    /// None for other stages, for a replacement's code, and for a program
+    /// the split refuses (the reason is counted and logged once).
+    pub(crate) fn split_code(&self, pixel: Option<&[u8]>) -> Option<Arc<crate::meshsplit::SplitCode>> {
+        use crate::meshsplit::SplitRecord;
         let t = self.translated()?;
         if self.stage != "mesh" || t.replaced {
             return None;
         }
-        let key = *blake3::hash(pixel.unwrap_or_default()).as_bytes();
+        let pixel_key = *blake3::hash(pixel.unwrap_or_default()).as_bytes();
         let mut splits = self.splits.lock().unwrap_or_else(|e| e.into_inner());
         splits
-            .entry(key)
+            .entry(pixel_key)
             .or_insert_with(|| {
-                let _zone = larp_tracy::zone!("shader translation (mesh vertex split)", "{}", self.hash);
-                match larp_shader::emit::translate_mesh_split(&self.container, pixel) {
-                    Ok(split) => {
-                        crate::meshsplit::translated(&self.hash, Ok(()));
-                        Some(Arc::new(split))
+                let program = *blake3::hash(&self.container).as_bytes();
+                let path = crate::meshsplit::cache_path("split", &program, Some(&pixel_key));
+                let kept = path.as_deref().and_then(crate::meshsplit::cache_read).and_then(|b| SplitRecord::decode(&b));
+                let record = match kept {
+                    Some(record) => {
+                        crate::meshsplit::FOUND.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        record
                     }
-                    Err(e) => {
-                        crate::meshsplit::translated(&self.hash, Err(&e));
+                    None => {
+                        let _zone = larp_tracy::zone!("shader translation (mesh vertex split)", "{}", self.hash);
+                        let record = match larp_shader::emit::translate_mesh_split(&self.container, pixel) {
+                            Ok(split) => SplitRecord::Split(crate::meshsplit::SplitCode {
+                                vs: split.vs.dxil,
+                                cs: split.index_cs.dxil,
+                                lanes: split.lanes,
+                                max_prims: split.max_prims,
+                            }),
+                            Err(e) => SplitRecord::Refused(e.to_string()),
+                        };
+                        if let Some(path) = &path {
+                            crate::meshsplit::cache_write(path, &record.encode());
+                        }
+                        record
+                    }
+                };
+                match record {
+                    SplitRecord::Split(code) => {
+                        crate::meshsplit::translated(&self.hash, Ok(()));
+                        Some(Arc::new(code))
+                    }
+                    SplitRecord::Refused(why) => {
+                        crate::meshsplit::refused(&self.hash, &why);
                         None
                     }
                 }
@@ -1525,6 +1570,11 @@ pub use make::configure_graphics_pipeline_residency;
 /// creates, in `dir` (a folder of the cache) across runs.
 pub fn use_pipeline_cache(dir: std::path::PathBuf) {
     blobs::use_pipeline_cache(dir);
+}
+
+/// The pipeline cache's folder, if any (where `crate::meshsplit` keeps splits too).
+pub(crate) fn cache_dir() -> Option<&'static std::path::PathBuf> {
+    blobs::dir()
 }
 
 /// The title's watchdog heartbeat is at `at` (`larp_loader::watchdog_heartbeat`):

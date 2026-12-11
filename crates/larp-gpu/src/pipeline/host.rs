@@ -779,7 +779,7 @@ pub(crate) struct HostPipeline {
     pub(crate) group_base: Option<(u32, u32)>,
     /// A mesh pipeline's vertex split (`crate::meshsplit`), made with it
     /// under `LARP_MESH_AS_VS`.
-    pub(crate) mesh_split: Option<Box<crate::meshsplit::SplitHost>>,
+    pub(crate) mesh_split: Option<Box<LazySplit>>,
 }
 
 static HOST_PIPELINES_ALIVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1144,13 +1144,12 @@ enum OldGenFastResult {
 ///   compilation to the post-load `THREAD_PRIORITY_LOWEST` background lane.
 #[allow(clippy::too_many_arguments)]
 /// Whether a mesh pipeline may be served from the old-gen caches (the
-/// zero-translation fast path, the rolling fallback): not under
-/// `LARP_MESH_AS_VS`, where every mesh pipeline is made new-gen so its
-/// program's split, refusal and invariance class are decided
-/// (`crate::meshsplit::mesh_only`), nor under `LARP_MESH_NULL_PS`, whose
-/// pipelines are made without their pixel stage.
-fn mesh_old_gen_allowed(as_vs: bool, null_ps: bool) -> bool {
-    !as_vs && !null_ps
+/// zero-translation fast path, the rolling fallback): always but under
+/// `LARP_MESH_NULL_PS`, whose pipelines are made without their pixel stage.
+/// Under `LARP_MESH_AS_VS` an old-gen pipeline draws as its mesh program and
+/// keeps its class on the mesh path (`crate::meshsplit::Classes`).
+fn mesh_old_gen_allowed(null_ps: bool) -> bool {
+    !null_ps
 }
 
 fn try_serve_old_gen_without_new_translation(
@@ -1169,7 +1168,7 @@ fn try_serve_old_gen_without_new_translation(
     let Some(pending_key) = pending_key_str.and_then(super::blobs::parse_hex_key_16) else {
         return OldGenFastResult::Miss;
     };
-    if is_mesh && !mesh_old_gen_allowed(crate::perf_flags::mesh_as_vs(), crate::perf_flags::mesh_null_ps()) {
+    if is_mesh && !mesh_old_gen_allowed(crate::perf_flags::mesh_null_ps()) {
         return OldGenFastResult::Miss;
     }
     let domain_kind = if is_compute {
@@ -1860,7 +1859,7 @@ impl HostPipeline {
             && super::rolling::enabled()
             && pending_key.is_some()
             && quad_stage.is_none()
-            && (mesh.is_none() || mesh_old_gen_allowed(crate::perf_flags::mesh_as_vs(), crate::perf_flags::mesh_null_ps()))
+            && (mesh.is_none() || mesh_old_gen_allowed(crate::perf_flags::mesh_null_ps()))
             && !stages.iter().all(|&(s, _, sq)| s.is_new_gen_cached(sq))
         {
             match try_serve_old_gen_without_new_translation(
@@ -2377,7 +2376,7 @@ impl HostPipeline {
                     .content_hits
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             } else if rolling_allowed
-                && mesh_old_gen_allowed(crate::perf_flags::mesh_as_vs(), null_ps)
+                && mesh_old_gen_allowed(null_ps)
                 && let Some(cand) = resolve_old_gen_fallback(
                     pending_key,
                     "mesh triangles",
@@ -2504,12 +2503,12 @@ impl HostPipeline {
             tracing::trace!(?shaders, "host mesh pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
             HOST_PIPELINES_ALIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // What its split is made from, at its first draw (`crate::meshsplit::route`).
             let mesh_split = match mesh {
-                Some(ms) if crate::perf_flags::mesh_as_vs() => mesh_split(
+                Some(ms) if crate::perf_flags::mesh_as_vs() => Some(Box::new(LazySplit::new(
                     &host.device,
                     ms,
-                    stages.get(1).and_then(|&(s, _, q)| translation(s, q)).map(|t| t.host.dxil.as_slice()),
-                    title_ps,
+                    stages.get(1).map(|&(s, _, q)| (s.clone(), q)),
                     &root_params_ref,
                     &root_samplers_ref,
                     first_stage_keys,
@@ -2518,15 +2517,9 @@ impl HostPipeline {
                     sample_mask,
                     &state,
                     shaders,
-                ),
+                ))),
                 _ => None,
             };
-            if let Some(ms) = mesh
-                && crate::perf_flags::mesh_as_vs()
-                && mesh_split.is_none()
-            {
-                crate::meshsplit::mesh_only(ms.mesh_class(), "a pipeline of it does not split");
-            }
             return Some(BuiltPipeline {
                 host: HostPipeline {
                     compute: false,
@@ -3200,67 +3193,195 @@ fn batched_root_keys(params: &[RootParamKey], samplers: &[StaticSamplerKey]) -> 
     (params, samplers.to_vec())
 }
 
-/// The vertex split of a mesh pipeline (`crate::meshsplit`): its mesh
-/// stage `ms`'s split for the pixel stage `pixel` (that stage's code as
-/// the pipeline has it, `ps`), the split's root signatures
-/// ([`split_root_keys`]), its index program's compute pipeline and its
-/// graphics pipeline (the vertex program, `ps`, the title's state). None,
-/// counted, when the program does not split or the host refuses a part.
-#[allow(clippy::too_many_arguments)]
-fn mesh_split(
-    device: &ID3D12Device,
-    ms: &Shader,
-    pixel: Option<&[u8]>,
-    ps: D3D12_SHADER_BYTECODE,
-    params: &[RootParamKey],
-    samplers: &[StaticSamplerKey],
+/// What a mesh pipeline's vertex split (`crate::meshsplit`) is made from,
+/// kept with the pipeline when it is made under `LARP_MESH_AS_VS`, and the
+/// split once made ([`LazySplit::build`], on the split builder's threads,
+/// queued at the pipeline's first draw): the pipeline's making never waits
+/// on a split.
+pub(crate) struct LazySplit {
+    device: ID3D12Device,
+    ms: Arc<Shader>,
+    /// The pixel stage and whether it runs its quad mask variant.
+    pixel: Option<(Arc<Shader>, bool)>,
+    params: Vec<RootParamKey>,
+    samplers: Vec<StaticSamplerKey>,
     first: (usize, usize),
-    bound: &[Stage],
-    g: &GraphicsState,
+    bound: Vec<Stage>,
+    blend: D3D12_BLEND_DESC,
+    targets: D3D12_RT_FORMAT_ARRAY,
+    rasterizer: D3D12_RASTERIZER_DESC,
+    depth: D3D12_DEPTH_STENCIL_DESC,
+    depth1: D3D12_DEPTH_STENCIL_DESC1,
+    depth_format: DXGI_FORMAT,
+    samples: DXGI_SAMPLE_DESC,
+    title_sample_mask: u32,
     sample_mask: u32,
-    state: &str,
-    shaders: &[Arc<Shader>],
-) -> Option<Box<crate::meshsplit::SplitHost>> {
+    state: String,
+    shaders: Vec<Arc<Shader>>,
+    queued: std::sync::atomic::AtomicBool,
+    made: OnceLock<Option<Box<crate::meshsplit::SplitHost>>>,
+}
+
+// SAFETY: D3D12 devices are free-threaded; the rest is plain data and
+// shared shaders, read only.
+unsafe impl Send for LazySplit {}
+// SAFETY: as above.
+unsafe impl Sync for LazySplit {}
+
+/// What [`mesh_split`] came to.
+enum Made {
+    Split(Box<crate::meshsplit::SplitHost>),
+    /// Not now (a blob the warm start passes over): asked again at a later draw.
+    Later,
+    Refused,
+}
+
+impl LazySplit {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        device: &ID3D12Device,
+        ms: &Arc<Shader>,
+        pixel: Option<(Arc<Shader>, bool)>,
+        params: &[RootParamKey],
+        samplers: &[StaticSamplerKey],
+        first: (usize, usize),
+        bound: &[Stage],
+        g: &GraphicsState,
+        sample_mask: u32,
+        state: &str,
+        shaders: &[Arc<Shader>],
+    ) -> LazySplit {
+        LazySplit {
+            device: device.clone(),
+            ms: ms.clone(),
+            pixel,
+            params: params.to_vec(),
+            samplers: samplers.to_vec(),
+            first,
+            bound: bound.to_vec(),
+            blend: g.blend,
+            targets: g.targets,
+            rasterizer: g.rasterizer,
+            depth: g.depth,
+            depth1: g.depth1(),
+            depth_format: g.depth_format,
+            samples: g.samples,
+            title_sample_mask: g.sample_mask,
+            sample_mask,
+            state: state.to_owned(),
+            shaders: shaders.to_vec(),
+            queued: std::sync::atomic::AtomicBool::new(false),
+            made: OnceLock::new(),
+        }
+    }
+
+    /// Whether this call is the one to queue the split's making (once, and
+    /// again after a [`Made::Later`]).
+    pub(crate) fn queue_once(&self) -> bool {
+        self.made.get().is_none() && !self.queued.swap(true, std::sync::atomic::Ordering::AcqRel)
+    }
+
+    /// The split, once made.
+    pub(crate) fn ready(&self) -> Option<&crate::meshsplit::SplitHost> {
+        self.made.get().and_then(|m| m.as_deref())
+    }
+
+    /// The mesh program's class if it is known already.
+    pub(crate) fn known_class(&self) -> Option<u64> {
+        self.ms.known_mesh_class()
+    }
+
+    /// Makes the split (on the split builder's threads): a refusal keeps the
+    /// program's class on the mesh path (`crate::meshsplit::mesh_only`).
+    pub(crate) fn build(&self) {
+        if self.made.get().is_some() {
+            return;
+        }
+        let pixel = self
+            .pixel
+            .as_ref()
+            .and_then(|(s, quad)| if *quad { s.quad_translated() } else { s.translated() })
+            .map(|t| t.host.dxil.as_slice());
+        // One split a mesh program (its outputs whole, which links with any
+        // pixel stage: a vertex stage has no output limit), and the pixel
+        // stage's own refusals checked against it.
+        let Some(ms) = self.ms.translated().map(|t| t.host.dxil.as_slice()) else {
+            return self.refuse();
+        };
+        if larp_shader::emit::mesh_outputs_over_limit(ms)
+            || pixel.is_some_and(|px| larp_shader::emit::split_pixel_compatible(ms, px).is_err())
+        {
+            return self.refuse();
+        }
+        match mesh_split(self, pixel) {
+            Made::Split(split) => {
+                crate::meshsplit::SEEN[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let _ = self.made.set(Some(split));
+            }
+            Made::Later => self.queued.store(false, std::sync::atomic::Ordering::Release),
+            Made::Refused => self.refuse(),
+        }
+    }
+
+    /// This pipeline does not split: its program's class stays on the mesh path.
+    fn refuse(&self) {
+        crate::meshsplit::SEEN[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        crate::meshsplit::mesh_only(self.ms.mesh_class(), "a pipeline of it does not split");
+        let _ = self.made.set(None);
+    }
+}
+
+/// The vertex split of a mesh pipeline (`crate::meshsplit`) from what it
+/// keeps for it (`l`): its mesh stage's split for the pixel stage's code
+/// `pixel` (`Shader::split_code`, kept on the disk), the split's root
+/// signatures ([`split_root_keys`]), its index program's compute pipeline
+/// and its graphics pipeline (the vertex program, the pixel stage, the
+/// title's state), each through the pipeline cache.
+fn mesh_split(l: &LazySplit, pixel: Option<&[u8]>) -> Made {
     use windows::core::Interface;
+    let (device, shaders, g_samples) = (&l.device, &l.shaders, l.samples);
     // The split's first-lane reads are proven for host waves of 32 that run
     // aligned runs of the group's threads.
     if !larp_shader::emit::host_uses_wave32() {
         crate::meshsplit::MADE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        return None;
+        return Made::Refused;
     }
-    let split = ms.mesh_split_for(pixel)?;
+    let Some(split) = l.ms.split_code(None) else {
+        return Made::Refused;
+    };
     let refused = |what: &str, e: Option<&windows::core::Error>| {
+        if super::blobs::passed_over() {
+            return Made::Later;
+        }
         if crate::meshsplit::MADE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
             tracing::warn!(what, error = ?e, ?shaders, "mesh as vs: split pipelines not made, the mesh pipeline draws (said once)");
         } else {
             tracing::debug!(what, error = ?e, ?shaders, "mesh as vs: split pipelines not made");
         }
-        None
+        Made::Refused
     };
-    let Some(((gp, gs), (cp, cs))) = split_root_keys(params, samplers, first) else {
+    let Some(((gp, gs), (cp, cs))) = split_root_keys(&l.params, &l.samplers, l.first) else {
         return refused("root parameters", None);
     };
-    let mirrored = first.0 as u32;
+    let mirrored = l.first.0 as u32;
     let out_param = cp.len() as u32 - 1;
     let key = |compute, params, samplers| RootSignatureKey { device: device.as_raw() as usize, compute, params, samplers };
     let groot = match cached_root_signature(device, key(false, gp, gs)) {
         Ok(r) => r,
         Err(e) => return refused("graphics root signature", Some(&e)),
     };
-    let batched_keys = batched_root_keys(&cp, &cs);
     let croot = match cached_root_signature(device, key(true, cp, cs)) {
         Ok(r) => r,
         Err(e) => return refused("compute root signature", Some(&e)),
     };
     let code = |b: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: b.as_ptr().cast(), BytecodeLength: b.len() };
-    let cs_code = code(&split.index_cs.dxil);
     let cs_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
         // SAFETY: a borrowed pointer the description never releases.
         pRootSignature: unsafe { std::mem::transmute_copy(&croot.root) },
-        CS: cs_code,
+        CS: code(&split.cs),
         ..Default::default()
     };
-    let cs_name = super::rolling::content_pso_name("mesh split index", &croot.blob, &[&split.index_cs.dxil], "");
+    let cs_name = super::rolling::content_pso_name("mesh split index", &croot.blob, &[&split.cs], "");
     let cs = super::blobs::pipeline_with_library(
         &cs_name,
         "compute",
@@ -3272,70 +3393,37 @@ fn mesh_split(
         Ok(cs) => cs,
         Err(e) => return refused("index program", Some(&e)),
     };
-    let vs = code(&split.vs.dxil);
-    // SAFETY: `ps` points into a translation's DXIL alive for this scope.
-    let ps_bytes = unsafe { code_slice(&ps) };
+    let ps_bytes = pixel.unwrap_or_default();
     let null_ps = crate::perf_flags::mesh_null_ps() && !ps_bytes.is_empty();
-    let blend = host_blend(&g.blend, &g.targets);
+    let blend = host_blend(&l.blend, &l.targets);
     let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
         // SAFETY: a borrowed pointer the description never releases.
         pRootSignature: unsafe { std::mem::transmute_copy(&groot.root) },
-        VS: vs,
-        PS: if null_ps { D3D12_SHADER_BYTECODE::default() } else { ps },
+        VS: code(&split.vs),
+        PS: if null_ps || ps_bytes.is_empty() { D3D12_SHADER_BYTECODE::default() } else { code(ps_bytes) },
         BlendState: if null_ps { crate::meshsplit::null_blend(blend) } else { blend },
-        SampleMask: sample_mask,
-        RasterizerState: g.rasterizer,
-        DepthStencilState: g.depth,
+        SampleMask: l.sample_mask,
+        RasterizerState: l.rasterizer,
+        DepthStencilState: l.depth,
         IBStripCutValue: D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED,
         PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
-        NumRenderTargets: g.targets.NumRenderTargets,
-        RTVFormats: g.targets.RTFormats,
-        DSVFormat: g.depth_format,
-        SampleDesc: g.samples,
+        NumRenderTargets: l.targets.NumRenderTargets,
+        RTVFormats: l.targets.RTFormats,
+        DSVFormat: l.depth_format,
+        SampleDesc: g_samples,
         ..Default::default()
     };
     let ps_named: &[u8] = if null_ps { &[] } else { ps_bytes };
-    let gfx_name = super::rolling::content_pso_name("mesh split graphics", &groot.blob, &[&split.vs.dxil, ps_named], state);
-    let gfx = match graphics_depth_bounds_pipeline(device, &groot.root, &desc, g.depth1(), &gfx_name) {
+    let gfx_name = super::rolling::content_pso_name("mesh split graphics", &groot.blob, &[&split.vs, ps_named], &l.state);
+    let gfx = match graphics_depth_bounds_pipeline(device, &groot.root, &desc, l.depth1, &gfx_name) {
         Ok(p) => p,
         Err(e) => return refused("graphics pipeline", Some(&e)),
     };
-    // The batched index program, when the split has one; without it (or
-    // refused) every dispatch takes its own.
-    let batched = split.index_cs_batched.as_ref().and_then(|b| {
-        let root = cached_root_signature(device, key(true, batched_keys.0, batched_keys.1)).ok()?;
-        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
-            // SAFETY: a borrowed pointer the description never releases.
-            pRootSignature: unsafe { std::mem::transmute_copy(&root.root) },
-            CS: code(&b.dxil),
-            ..Default::default()
-        };
-        let name = super::rolling::content_pso_name("mesh split batched index", &root.blob, &[&b.dxil], "");
-        let made = super::blobs::pipeline_with_library(
-            &name,
-            "compute",
-            super::blobs::LibraryLoad::Compute(device, &desc),
-            // SAFETY: the description points at live data; the cached blob outlives the call.
-            |cached| unsafe { device.CreateComputePipelineState(&*with_cached(&desc, cached, |d, c| d.CachedPSO = c)) },
-        );
-        match made {
-            Ok(cs) => Some(crate::meshsplit::Batched {
-                cs_unk: cs.cast::<windows::core::IUnknown>().ok(),
-                root_unk: root.root.cast::<windows::core::IUnknown>().ok(),
-                cs,
-                root: root.root.clone(),
-            }),
-            Err(e) => {
-                tracing::debug!(error = %e, ?shaders, "mesh as vs: batched index program not made, dispatches take their own");
-                None
-            }
-        }
-    });
     crate::host::name(&gfx, || format!("{shaders:?} split"));
     crate::host::name(&cs, || format!("{shaders:?} split index"));
     crate::meshsplit::MADE[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     HOST_PIPELINES_ALIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    Some(Box::new(crate::meshsplit::SplitHost {
+    Made::Split(Box::new(crate::meshsplit::SplitHost {
         gfx: HostPipeline {
             compute: false,
             mesh: false,
@@ -3343,14 +3431,14 @@ fn mesh_split(
             root_unk: groot.root.cast::<windows::core::IUnknown>().ok(),
             pso: gfx,
             root: groot.root.clone(),
-            stages: bound.to_vec(),
+            stages: l.bound.clone(),
             name: std::sync::Arc::from(format!("{shaders:?} split")),
             slots: 0,
             inputs: Vec::new(),
             rects: false,
             state: String::new(),
-            samples: g.samples.Count.max(1),
-            sample_mask: g.sample_mask,
+            samples: g_samples.Count.max(1),
+            sample_mask: l.title_sample_mask,
             quad_stage: false,
             split_signature: std::sync::OnceLock::new(),
             card_name: std::sync::OnceLock::new(),
@@ -3363,11 +3451,11 @@ fn mesh_split(
         cs_root: croot.root.clone(),
         mirrored,
         out_param,
-        params: params.len() as u32,
+        params: l.params.len() as u32,
         max_prims: split.max_prims,
-        class: ms.mesh_class(),
-        batched,
-        user_param: bound.first().and_then(|s| s.user_data).map(|(param, _)| param),
+        class: l.ms.mesh_class(),
+        batched: None,
+        user_param: l.bound.first().and_then(|s| s.user_data).map(|(param, _)| param),
     }))
 }
 
@@ -4858,11 +4946,11 @@ mod mesh_split_tests {
     use super::*;
 
     #[test]
-    fn mesh_split_no_mesh_pipeline_comes_from_old_gen_under_as_vs_or_null_ps() {
-        assert!(mesh_old_gen_allowed(false, false));
-        assert!(!mesh_old_gen_allowed(true, false));
-        assert!(!mesh_old_gen_allowed(false, true));
-        assert!(!mesh_old_gen_allowed(true, true));
+    fn mesh_split_flag_leaves_old_gen_mesh_pipelines_and_null_ps_does_not() {
+        // `LARP_MESH_AS_VS` leaves old-gen mesh pipelines as they are; only the
+        // diagnostic `LARP_MESH_NULL_PS` makes every mesh pipeline anew.
+        assert!(mesh_old_gen_allowed(false));
+        assert!(!mesh_old_gen_allowed(true));
     }
 
     const MESH: i32 = D3D12_SHADER_VISIBILITY_MESH.0;

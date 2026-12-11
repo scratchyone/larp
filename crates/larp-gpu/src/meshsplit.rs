@@ -93,6 +93,7 @@ pub(crate) fn mesh_only(class: u64, why: &str) {
 
 /// Whether mesh program `class` runs as a mesh program everywhere.
 #[inline]
+#[cfg(test)]
 pub(crate) fn is_mesh_only(class: u64) -> bool {
     MESH_ONLY_ANY.load(Relaxed) && MESH_ONLY.read().unwrap_or_else(|e| e.into_inner()).contains(&class)
 }
@@ -119,6 +120,13 @@ pub(crate) fn translated(hash: &str, result: Result<(), &larp_shader::ShaderErro
     }
 }
 
+/// The split of the mesh program `hash` was refused for `why` (from a
+/// translation or the disk).
+pub(crate) fn refused(hash: &str, why: &str) {
+    TRANSLATED[1].fetch_add(1, Relaxed);
+    tracing::debug!(hash, why, "mesh as vs: not split");
+}
+
 /// A split mesh dispatch was drawn: said at the first and every power of
 /// two after, with the counts so far.
 pub(crate) fn drawn() {
@@ -137,6 +145,155 @@ pub(crate) fn drawn() {
         );
     }
 }
+
+/// A mesh program's split as the host keeps it (`Shader::split_code`): the
+/// vertex and index programs' code and their shape. Their bindings are the
+/// mesh program's (`larp_shader::emit::mesh_split`'s contract).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SplitCode {
+    pub(crate) vs: Vec<u8>,
+    pub(crate) cs: Vec<u8>,
+    pub(crate) lanes: u32,
+    pub(crate) max_prims: u32,
+}
+
+/// What the disk keeps for a mesh program's split: the split, or why there is none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SplitRecord {
+    Split(SplitCode),
+    Refused(String),
+}
+
+const RECORD_MAGIC: &[u8; 8] = b"VICMSPL1";
+
+impl SplitRecord {
+    pub(crate) fn encode(&self) -> Vec<u8> {
+        let mut out = RECORD_MAGIC.to_vec();
+        let put = |out: &mut Vec<u8>, b: &[u8]| {
+            out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+            out.extend_from_slice(b);
+        };
+        match self {
+            SplitRecord::Split(c) => {
+                out.push(1);
+                out.extend_from_slice(&c.lanes.to_le_bytes());
+                out.extend_from_slice(&c.max_prims.to_le_bytes());
+                put(&mut out, &c.vs);
+                put(&mut out, &c.cs);
+            }
+            SplitRecord::Refused(why) => {
+                out.push(2);
+                put(&mut out, why.as_bytes());
+            }
+        }
+        out
+    }
+
+    pub(crate) fn decode(b: &[u8]) -> Option<SplitRecord> {
+        let rest = b.strip_prefix(RECORD_MAGIC)?;
+        let (&kind, mut rest) = rest.split_first()?;
+        let mut word = |rest: &mut &[u8]| -> Option<u32> {
+            let (w, r) = rest.split_at_checked(4)?;
+            *rest = r;
+            Some(u32::from_le_bytes(w.try_into().ok()?))
+        };
+        let take = |rest: &mut &[u8], n: u32| -> Option<Vec<u8>> {
+            let (v, r) = rest.split_at_checked(n as usize)?;
+            *rest = r;
+            Some(v.to_vec())
+        };
+        let record = match kind {
+            1 => {
+                let lanes = word(&mut rest)?;
+                let max_prims = word(&mut rest)?;
+                let n = word(&mut rest)?;
+                let vs = take(&mut rest, n)?;
+                let n = word(&mut rest)?;
+                let cs = take(&mut rest, n)?;
+                SplitRecord::Split(SplitCode { vs, cs, lanes, max_prims })
+            }
+            2 => {
+                let n = word(&mut rest)?;
+                SplitRecord::Refused(String::from_utf8(take(&mut rest, n)?).ok()?)
+            }
+            _ => return None,
+        };
+        rest.is_empty().then_some(record)
+    }
+}
+
+/// What a kept split follows from besides its program: the translator's
+/// and the split's sources (each whole, key-neutral regions included) and
+/// the host's translation settings. Made once.
+fn split_digest() -> &'static [u8; 32] {
+    static DIGEST: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+    DIGEST.get_or_init(|| {
+        use larp_shader::emit as e;
+        let mut h = blake3::Hasher::new();
+        h.update(b"mesh-split-cache-v1");
+        for s in larp_shader::sources().iter().chain(larp_shader::split_sources()) {
+            h.update(&(s.len() as u64).to_le_bytes());
+            h.update(s.as_bytes());
+        }
+        h.update(&e::loop_limit().to_le_bytes());
+        h.update(&e::view_heap_limit().to_le_bytes());
+        h.update(&e::view_title_limit().to_le_bytes());
+        h.update(&[u8::from(e::host_uses_wave32()), u8::from(e::host_uses_hw_f16_rtz())]);
+        h.update(&[u8::from(e::host_native16()), u8::from(e::host_nvidia())]);
+        h.update(&e::host_float_bits().to_le_bytes());
+        h.update(&e::shader_opt().to_le_bytes());
+        for name in larp_shader::SWITCHES {
+            h.update(name.as_bytes());
+            h.update(b"=");
+            if let Some(v) = std::env::var_os(name) {
+                h.update(v.as_encoded_bytes());
+            }
+            h.update(&[0]);
+        }
+        *h.finalize().as_bytes()
+    })
+}
+
+/// The file a kept split (`kind` "split", with the pixel stage's code
+/// digest) or position class (`kind` "class") of the program `program`
+/// (its container's digest) is in, under the pipeline cache's folder.
+pub(crate) fn cache_path(kind: &str, program: &[u8; 32], pixel: Option<&[u8; 32]>) -> Option<std::path::PathBuf> {
+    let dir = crate::pipeline::cache_dir()?;
+    let mut h = blake3::Hasher::new();
+    h.update(split_digest());
+    h.update(kind.as_bytes());
+    h.update(program);
+    h.update(pixel.unwrap_or(&[0; 32]));
+    Some(dir.join("mesh-split-v1").join(format!("{}.bin", &h.finalize().to_hex()[..32])))
+}
+
+/// The bytes kept at `path`, if any.
+pub(crate) fn cache_read(path: &std::path::Path) -> Option<Vec<u8>> {
+    std::fs::read(path).ok()
+}
+
+/// Keeps `bytes` at `path` (written beside and renamed over, so a reader
+/// never sees half a file). A failure is said at debug level only.
+pub(crate) fn cache_write(path: &std::path::Path, bytes: &[u8]) {
+    let write = || -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+        std::fs::write(&tmp, bytes)?;
+        std::fs::rename(&tmp, path)
+    };
+    match write() {
+        Ok(()) => {
+            KEPT.fetch_add(1, Relaxed);
+        }
+        Err(e) => tracing::debug!(error = %e, path = %path.display(), "mesh as vs: a split not kept"),
+    }
+}
+
+/// Splits and classes written to the disk, and found there.
+pub(crate) static KEPT: AtomicU64 = AtomicU64::new(0);
+pub(crate) static FOUND: AtomicU64 = AtomicU64::new(0);
 
 /// The host pipelines of a mesh pipeline's split.
 pub(crate) struct SplitHost {
@@ -262,6 +419,258 @@ pub(crate) enum Pair {
     UserData,
     /// The same program; a root view or table differs.
     Views,
+}
+
+/// Work for the split builder, off the pipeline makers and the recording
+/// threads ([`queue`]).
+type Job = Box<dyn FnOnce() + Send>;
+
+/// Builder jobs queued and not finished.
+pub(crate) static PENDING: AtomicU64 = AtomicU64::new(0);
+
+/// Runs `job` on the split builder's threads (two, below normal priority,
+/// made at the first job).
+pub(crate) fn queue(job: Job) {
+    static SEND: std::sync::OnceLock<std::sync::Mutex<std::sync::mpsc::Sender<Job>>> = std::sync::OnceLock::new();
+    let send = SEND.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<Job>();
+        let rx = std::sync::Arc::new(std::sync::Mutex::new(rx));
+        for n in 0..2 {
+            let rx = rx.clone();
+            let _ = std::thread::Builder::new().name(format!("larp mesh split {n}")).spawn(move || {
+                // SAFETY: this thread's own priority.
+                unsafe {
+                    use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                }
+                loop {
+                    let job = rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                    let Ok(job) = job else { return };
+                    job();
+                    PENDING.fetch_sub(1, Relaxed);
+                }
+            });
+        }
+        std::sync::Mutex::new(tx)
+    });
+    PENDING.fetch_add(1, Relaxed);
+    if send.lock().unwrap_or_else(|e| e.into_inner()).send(job).is_err() {
+        PENDING.fetch_sub(1, Relaxed);
+    }
+}
+
+/// Frames a mesh program drawn through an old translator's pipeline keeps
+/// its class on the mesh path ([`Classes::frame`]).
+pub(crate) const OLD_GEN_FRAMES: u64 = 120;
+
+/// What the classes of mesh programs are drawn as: the record the draws
+/// keep and the decision each frame takes from it. A class is drawn split
+/// in a frame when, at that frame's start, no pipeline of it drawn in the
+/// last [`OLD_GEN_FRAMES`] frames was an old translator's (the split equals
+/// the current translator's mesh program only), no old translator's mesh
+/// pipeline of a class not yet known was (it may be any class's), and no
+/// pipeline or dispatch of it refused the split ([`mesh_only`]). The
+/// decision holds the whole frame, so every draw of a class in a frame
+/// goes one way, but for a pipeline drawn first in that frame: its draws
+/// there take the mesh path (counted, [`Classes::mixed`]).
+#[derive(Default)]
+pub(crate) struct Classes {
+    /// The frame now (presents seen).
+    pub(crate) frame: u64,
+    /// The last frame an old translator's pipeline of each class was drawn.
+    old_drawn: std::collections::HashMap<u64, u64>,
+    /// The last frame an old translator's pipeline of a class not yet known
+    /// was drawn.
+    unknown_old: Option<u64>,
+    /// This frame's decision: classes kept on the mesh path, and whether all are.
+    kept: std::collections::HashSet<u64>,
+    hold: bool,
+    /// A draw of this frame took the mesh path in a class drawn split.
+    mixed_now: bool,
+    /// Frames with such a draw.
+    pub(crate) mixed: u64,
+}
+
+impl Classes {
+    /// An old translator's pipeline of `class` (None: not yet known) was drawn.
+    pub(crate) fn old_gen_drawn(&mut self, class: Option<u64>) {
+        match class {
+            Some(c) => {
+                self.old_drawn.insert(c, self.frame);
+                if !self.hold && !self.kept.contains(&c) {
+                    self.mixed_now = true;
+                }
+            }
+            None => {
+                self.unknown_old = Some(self.frame);
+                if !self.hold {
+                    self.mixed_now = true;
+                }
+            }
+        }
+    }
+
+    /// A pipeline of `class` without its split yet was drawn (as a mesh program).
+    pub(crate) fn unsplit_drawn(&mut self, class: u64) {
+        if self.split(class) {
+            self.mixed_now = true;
+        }
+    }
+
+    /// Whether `class` is drawn split this frame.
+    pub(crate) fn split(&self, class: u64) -> bool {
+        !self.hold && !self.kept.contains(&class)
+    }
+
+    /// A frame begins: its decision, from what was drawn up to now and the
+    /// classes refused (`refused`).
+    pub(crate) fn frame(&mut self, refused: &[u64]) {
+        if std::mem::take(&mut self.mixed_now) {
+            self.mixed += 1;
+        }
+        self.frame += 1;
+        let recent = |at: u64| self.frame.saturating_sub(at) <= OLD_GEN_FRAMES;
+        self.old_drawn.retain(|_, at| self.frame.saturating_sub(*at) <= OLD_GEN_FRAMES);
+        self.kept = self.old_drawn.keys().copied().chain(refused.iter().copied()).collect();
+        self.hold = self.unknown_old.is_some_and(recent);
+    }
+
+    /// Classes kept on the mesh path by an old translator's pipeline now.
+    pub(crate) fn old_gen_classes(&self) -> usize {
+        self.old_drawn.len()
+    }
+
+    /// Whether every class is held on the mesh path now.
+    pub(crate) fn held(&self) -> bool {
+        self.hold
+    }
+}
+
+/// The run's [`Classes`].
+pub(crate) static CLASSES: std::sync::LazyLock<std::sync::Mutex<Classes>> = std::sync::LazyLock::new(Default::default);
+
+/// Old translators' mesh pipelines drawn (by address) and their classes,
+/// once known.
+static OLD_GEN: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<usize, Option<u64>>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Mesh pipelines of the current translator drawn, those of an old one,
+/// splits made and refused (pipelines).
+pub(crate) static SEEN: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// How a mesh dispatch through `p` is drawn: its split, when the split is
+/// made and its class is drawn split this frame; else None (the mesh
+/// pipeline). Queues the split's making at the pipeline's first draw, and
+/// keeps the record [`Classes`] decides from.
+pub(crate) fn route(p: &std::sync::Arc<crate::pipeline::host::HostPipeline>) -> Option<&SplitHost> {
+    match p.mesh_split.as_deref() {
+        Some(lazy) => {
+            if lazy.queue_once() {
+                SEEN[0].fetch_add(1, Relaxed);
+                let held = Held(p.clone());
+                queue(Box::new(move || {
+                    let held = held;
+                    if let Some(lazy) = held.0.mesh_split.as_deref() {
+                        lazy.build();
+                    }
+                }));
+            }
+            let mut classes = CLASSES.lock().unwrap_or_else(|e| e.into_inner());
+            match lazy.ready() {
+                Some(split) if classes.split(split.class) => Some(split),
+                Some(_) => None,
+                None => {
+                    if let Some(class) = lazy.known_class() {
+                        classes.unsplit_drawn(class);
+                    }
+                    None
+                }
+            }
+        }
+        None => {
+            let id = std::sync::Arc::as_ptr(p) as usize;
+            let mut old = OLD_GEN.lock().unwrap_or_else(|e| e.into_inner());
+            let class = match old.get(&id) {
+                Some(class) => *class,
+                None => {
+                    old.insert(id, None);
+                    SEEN[1].fetch_add(1, Relaxed);
+                    let held = Held(p.clone());
+                    queue(Box::new(move || {
+                        let held = held;
+                        let class = held.0.stages.first().map(|s| s.shader.mesh_class());
+                        OLD_GEN.lock().unwrap_or_else(|e| e.into_inner()).insert(id, class);
+                    }));
+                    None
+                }
+            };
+            drop(old);
+            CLASSES.lock().unwrap_or_else(|e| e.into_inner()).old_gen_drawn(class);
+            None
+        }
+    }
+}
+
+/// An indirect mesh dispatch through `p` (drawn as its mesh program: its
+/// groups are on the card): its program's class stays on the mesh path
+/// (`mesh_only`, from the builder's threads where the class is not known yet).
+pub(crate) fn indirect(p: &std::sync::Arc<crate::pipeline::host::HostPipeline>) {
+    static SEEN_INDIRECT: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<usize>>> =
+        std::sync::LazyLock::new(Default::default);
+    let _ = route(p);
+    let id = std::sync::Arc::as_ptr(p) as usize;
+    if !SEEN_INDIRECT.lock().unwrap_or_else(|e| e.into_inner()).insert(id) {
+        return;
+    }
+    fell_back(Fallback::Indirect);
+    let held = Held(p.clone());
+    queue(Box::new(move || {
+        let held = held;
+        if let Some(stage) = held.0.stages.first() {
+            mesh_only(stage.shader.mesh_class(), "it is drawn indirectly");
+        }
+    }));
+}
+
+/// At each present (`crate::host`): the next frame's decision of the
+/// classes ([`Classes::frame`]), and every 10 s the line a warm-up waits
+/// on (`pending_split=0`, `pending_upgrade=0`).
+pub(crate) fn frame() {
+    if !crate::perf_flags::mesh_as_vs() {
+        return;
+    }
+    let refused: Vec<u64> = MESH_ONLY.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let mut classes = CLASSES.lock().unwrap_or_else(|e| e.into_inner());
+    classes.frame(&refused);
+    static SAID: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if said.is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(10)) {
+        return;
+    }
+    *said = Some(std::time::Instant::now());
+    let old_now = classes.old_gen_classes();
+    let (held, mixed) = (classes.held(), classes.mixed);
+    drop(classes);
+    tracing::info!(
+        "mesh_split: drawn_mesh={} new_gen={} old_gen={} split_made={} split_refused={} ms_classes={} \
+         refused_classes={} held={} pending_split={} pending_upgrade={} mixed_frames={} kept={} found={} \
+         split_pso={} split_pso_refused={}",
+        SEEN[0].load(Relaxed) + SEEN[1].load(Relaxed),
+        SEEN[0].load(Relaxed),
+        SEEN[1].load(Relaxed),
+        SEEN[2].load(Relaxed),
+        SEEN[3].load(Relaxed),
+        old_now,
+        refused.len(),
+        held,
+        PENDING.load(Relaxed),
+        old_now,
+        mixed,
+        KEPT.load(Relaxed),
+        FOUND.load(Relaxed),
+        MADE[0].load(Relaxed),
+        MADE[1].load(Relaxed),
+    );
 }
 
 /// Split dispatches a segment holds at most before it is recorded.
@@ -1044,5 +1453,61 @@ mod tests {
         assert!(per_dispatch(&s));
         // Without table memory nothing batches.
         assert!(!two_batched(IDS, &[4, 3, 2]).plan_with(false).iter().any(|c| matches!(c, Cmd::Batch { .. })));
+    }
+
+    #[test]
+    fn mesh_split_classes_decide_per_frame_from_old_gen_draws_unknown_old_gen_and_refusals() {
+        let mut c = Classes::default();
+        c.frame(&[]);
+        assert!(c.split(7) && c.split(8));
+        // An old translator's pipeline of class 7 drawn mid-frame: the frame
+        // keeps its decision (and counts the mix), the next keeps 7 on the mesh path.
+        c.old_gen_drawn(Some(7));
+        assert!(c.split(7));
+        c.frame(&[]);
+        assert_eq!(c.mixed, 1);
+        assert!(!c.split(7) && c.split(8));
+        // Upgraded: no old draw of 7 for OLD_GEN_FRAMES frames frees it.
+        for _ in 0..OLD_GEN_FRAMES {
+            c.frame(&[]);
+            assert!(!c.split(7));
+        }
+        c.frame(&[]);
+        assert!(c.split(7));
+        // An old pipeline of a class not yet known holds every class from the next frame.
+        c.old_gen_drawn(None);
+        c.frame(&[]);
+        assert!(!c.split(8) && c.held());
+        for _ in 0..=OLD_GEN_FRAMES {
+            c.frame(&[]);
+        }
+        assert!(c.split(8) && !c.held());
+        // A refused class stays on the mesh path.
+        c.frame(&[8]);
+        assert!(!c.split(8) && c.split(9));
+        // A pipeline of a split class drawn before its split is made: a mix, counted.
+        let before = c.mixed;
+        c.unsplit_drawn(9);
+        c.frame(&[8]);
+        assert_eq!(c.mixed, before + 1);
+        // Not counted when the class is on the mesh path anyway.
+        c.unsplit_drawn(8);
+        c.frame(&[8]);
+        assert_eq!(c.mixed, before + 1);
+    }
+
+    #[test]
+    fn mesh_split_records_round_trip_and_refuse_damage() {
+        let split = SplitRecord::Split(SplitCode { vs: vec![1, 2, 3], cs: vec![4; 9], lanes: 128, max_prims: 124 });
+        let refused = SplitRecord::Refused("a wave op".into());
+        for r in [&split, &refused] {
+            assert_eq!(SplitRecord::decode(&r.encode()).as_ref(), Some(r));
+        }
+        let bytes = split.encode();
+        assert_eq!(SplitRecord::decode(&bytes[..bytes.len() - 1]), None);
+        let mut extra = bytes.clone();
+        extra.push(0);
+        assert_eq!(SplitRecord::decode(&extra), None);
+        assert_eq!(SplitRecord::decode(b"VICMSPL0\x01"), None);
     }
 }
