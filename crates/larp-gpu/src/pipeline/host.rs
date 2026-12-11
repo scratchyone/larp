@@ -5566,6 +5566,12 @@ void main(float4 pos : SV_Position) {
                 let line = match &record {
                     crate::meshsplit::SplitRecord::Split(code) => {
                         let equal = read("vs.dxil").as_ref() == Some(&code.vs) && read("cs.dxil").as_ref() == Some(&code.cs);
+                        if let Ok(out) = std::env::var("LARP_REPLAY_DUMP") {
+                            let out = std::path::Path::new(&out).join(case.file_name().unwrap());
+                            let _ = std::fs::create_dir_all(&out);
+                            let _ = std::fs::write(out.join("vs.dxil"), &code.vs);
+                            let _ = std::fs::write(out.join("cs.dxil"), &code.cs);
+                        }
                         same += usize::from(equal);
                         format!("vs and cs equal the case's: {equal}")
                     }
