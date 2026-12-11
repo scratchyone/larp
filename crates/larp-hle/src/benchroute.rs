@@ -78,6 +78,7 @@ use std::time::{Duration, Instant};
 pub mod benchmark;
 mod cinema;
 mod scene;
+mod unstick;
 
 use cinema::{Camera, Cinema, Placed, Subject, View};
 use larp_loader::callhook::{self, Regs};
@@ -1998,8 +1999,12 @@ unsafe extern "C" fn on_player_ped_id(regs: *mut Regs) {
     let ctx = unsafe { (*regs).rcx } as *const NativeContext;
     // SAFETY: the title's native context, mapped for the call.
     let query = ctx.is_null() || unsafe { (*ctx).argc } < 0;
+    // With the route done (or the menu's benchmark idle), the free-roam
+    // weather watch may look instead.
+    let route = !DONE.load(Relaxed);
+    let watch = !route && unstick::armed() && !benchmark::running();
     if query
-        || DONE.load(Relaxed)
+        || !(route || watch)
         || TICKING
             .compare_exchange(false, true, std::sync::atomic::Ordering::Acquire, Relaxed)
             .is_err()
@@ -2007,8 +2012,12 @@ unsafe extern "C" fn on_player_ped_id(regs: *mut Regs) {
         return;
     }
     let _ticking = Ticking;
-    if std::panic::catch_unwind(tick).is_err() {
-        stop(&RouteError::Failed("a step panicked".into()));
+    if route {
+        if std::panic::catch_unwind(tick).is_err() {
+            stop(&RouteError::Failed("a step panicked".into()));
+        }
+    } else if std::panic::catch_unwind(unstick::tick).is_err() {
+        unstick::disarm("a step panicked");
     }
 }
 
@@ -2076,6 +2085,12 @@ unsafe fn install_route(blake3_hex: &str, base: usize, size: usize) -> &'static 
                     playlist = rest;
                     (route, start)
                 }
+                // The benchmark is off: the hook is still wanted for the
+                // free-roam weather watch, unless that is off too.
+                Ok(None) if unstick::mode() != unstick::Mode::Off => match builtin(benchmark::DEFAULT_ROUTE) {
+                    Some(s) => (Route::Fly(s), benchmark::Start::Watch),
+                    None => return "none",
+                },
                 Ok(None) => return "none",
                 Err(why) => {
                     tracing::warn!("benchmark: off: {why}");
@@ -2091,10 +2106,12 @@ unsafe fn install_route(blake3_hex: &str, base: usize, size: usize) -> &'static 
     let (route, start) = route;
     // Asked for by name, a route says why it is off; the menu's benchmark,
     // there unless asked not to be, says so at info.
-    let off_label = if start == benchmark::Start::Menu { "none" } else { "off" };
+    let off_label = if matches!(start, benchmark::Start::Menu | benchmark::Start::Watch) { "none" } else { "off" };
     let off = |why: &str| {
         if start == benchmark::Start::Menu {
             tracing::info!("benchmark: not in the menu: {why}");
+        } else if start == benchmark::Start::Watch {
+            tracing::info!("weather unstick: off: {why}");
         } else {
             tracing::warn!("bench route: off: {why}");
         }
@@ -2107,6 +2124,29 @@ unsafe fn install_route(blake3_hex: &str, base: usize, size: usize) -> &'static 
     let mut extra = extra_natives(&route);
     if start != benchmark::Start::Route {
         extra.extend_from_slice(benchmark::NATIVES);
+    }
+    // The free-roam weather watch, beside the benchmark (never beside a
+    // lapping route, which holds the clock and the weather itself).
+    let watch_mode = if start == benchmark::Start::Route { unstick::Mode::Off } else { unstick::mode() };
+    let watch = match watch_mode {
+        unstick::Mode::Off => None,
+        _ => match unstick::table(blake3_hex, base, size) {
+            Ok(table) => {
+                for n in unstick::NATIVES {
+                    if !extra.iter().chain(ALL).any(|e| e.name == n.name) {
+                        extra.push(*n);
+                    }
+                }
+                Some(table)
+            }
+            Err(why) => {
+                tracing::info!("weather unstick: off: {why}");
+                None
+            }
+        },
+    };
+    if start == benchmark::Start::Watch && watch.is_none() {
+        return "none";
     }
     for s in &playlist {
         for n in extra_natives(&Route::Fly(s.clone())) {
@@ -2160,7 +2200,7 @@ unsafe fn install_route(blake3_hex: &str, base: usize, size: usize) -> &'static 
         );
     }
     let camera = match &route {
-        _ if start == benchmark::Start::Menu => "none",
+        _ if matches!(start, benchmark::Start::Menu | benchmark::Start::Watch) => "none",
         Route::Fly(s) => s.cinema.camera.mode(),
         Route::Scout => "scout",
     };
@@ -2168,7 +2208,7 @@ unsafe fn install_route(blake3_hex: &str, base: usize, size: usize) -> &'static 
     set_route(route);
     BASE.store(base, Relaxed);
     SIZE.store(size, Relaxed);
-    if start == benchmark::Start::Menu {
+    if matches!(start, benchmark::Start::Menu | benchmark::Start::Watch) {
         // Nothing runs until the menu asks for a benchmark.
         DONE.store(true, Relaxed);
     } else {
@@ -2183,7 +2223,14 @@ unsafe fn install_route(blake3_hex: &str, base: usize, size: usize) -> &'static 
             on_player_ped_id,
         )
     } {
-        Ok(()) if start != benchmark::Start::Route => benchmark::installed(start, &name),
+        Ok(()) if start != benchmark::Start::Route => {
+            if let Some(table) = watch {
+                unstick::arm(table, base, watch_mode);
+            }
+            if start != benchmark::Start::Watch {
+                benchmark::installed(start, &name);
+            }
+        }
         Ok(()) if scouting => tracing::info!(
             natives = ALL.len() + extra.len(),
             vehicle_models = SCOUT_MODELS.load(Relaxed),
