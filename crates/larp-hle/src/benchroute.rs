@@ -2304,7 +2304,8 @@ mod tests {
                 "windshield_rt",
                 "car_paint_orbit",
                 "vice_timelapse",
-                "character_hair_shadows"
+                "character_hair_shadows",
+                "autoq_still"
             ]
         );
         for s in &presets {
