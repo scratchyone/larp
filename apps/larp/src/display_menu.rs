@@ -337,7 +337,7 @@ fn choice_to_toggle(choice: Option<usize>, off_idx: usize, on_idx: usize, defaul
 /// Installs the narrow `Settings -> Display` hook on known builds whose
 /// function prologues match the checked signatures. Refuses cleanly otherwise.
 pub fn install(blake3_hex: &str, base: usize) {
-    if !larp_core::switch::flag("LARP_NATIVE_SETTINGS", true) {
+    if !larp_core::switch::flag("LARP_NATIVE_SETTINGS", false) {
         tracing::info!("display_menu: LARP_NATIVE_SETTINGS=0: no PC tab, the game's own Settings as they are");
         return;
     }

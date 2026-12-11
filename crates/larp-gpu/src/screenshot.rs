@@ -19,13 +19,13 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
-/// `LARP_SCREENSHOT_EXTRAS` (on by default): HDR frames also kept as shown
+/// `LARP_SCREENSHOT_EXTRAS` (off by default in this build; `1` turns it on): HDR frames also kept as shown
 /// ([`Shot::hdr_png`], [`Shot::jxr`]), the note at the top when a shot is
 /// saved, and the take answering before the files are written. Off, a shot
 /// is one SDR PNG, saved before the take answers, with no note.
 pub fn extras() -> bool {
     static EXTRAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *EXTRAS.get_or_init(|| larp_core::switch::flag("LARP_SCREENSHOT_EXTRAS", true))
+    *EXTRAS.get_or_init(|| larp_core::switch::flag("LARP_SCREENSHOT_EXTRAS", false))
 }
 
 /// A screenshot taken: the PNG file's bytes.
