@@ -83,7 +83,17 @@ pub(crate) fn run(
         ),
         trim: std::env::var_os("LARP_REPLAY_TRIM").is_some_and(|v| v == "1"),
         window: std::env::var("LARP_REPLAY_WINDOW_INDEX").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
+        // `LARP_REPLAY_LOOPS=<n>` with `--frames a:b`: frames a..b played
+        // n more times in this process (timing mode's tight loop).
+        loops: std::env::var("LARP_REPLAY_LOOPS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0),
+        first: frames.map_or(0, |(first, _)| first),
     };
+    tracing::info!(
+        mode = ?larp_gpu::replay::bench::mode(),
+        shots = ?larp_gpu::replay::bench::shots(),
+        loops = options.loops,
+        "replay: what this play is for"
+    );
     let played = larp_gpu::replay::play::play(dir, &options);
     let written = larp_gpu::replay::bench::finish();
     let report = played?;

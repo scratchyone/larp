@@ -22,6 +22,51 @@ pub struct Options {
     pub trim: bool,
     /// Which window of a multi-window capture a trimmed play starts at.
     pub window: u32,
+    /// Frames `[first, last_frame)` are played this many times more, in this
+    /// process (`LARP_REPLAY_LOOPS`): their records are kept as the first
+    /// play reads them and played again, with no object made again, the
+    /// card drained and the fences put back to the first frame's values
+    /// before each pass. The card's other state is not put back.
+    pub loops: u32,
+    /// The loop's first frame.
+    pub first: u64,
+}
+
+/// Where the player's time went in the frame being played (calls include
+/// the present's, and so the frame's end, [`super::bench`]).
+#[derive(Clone, Copy, Default)]
+pub(crate) struct FrameCpu {
+    pub calls: std::time::Duration,
+    pub count: u64,
+    pub longest: std::time::Duration,
+    pub longest_name: &'static str,
+    pub memory: std::time::Duration,
+    pub memory_bytes: u64,
+    pub side: std::time::Duration,
+}
+
+static FRAME_CPU: Mutex<FrameCpu> = Mutex::new(FrameCpu {
+    calls: std::time::Duration::ZERO,
+    count: 0,
+    longest: std::time::Duration::ZERO,
+    longest_name: "",
+    memory: std::time::Duration::ZERO,
+    memory_bytes: 0,
+    side: std::time::Duration::ZERO,
+});
+
+fn frame_cpu_add(f: impl FnOnce(&mut FrameCpu)) {
+    f(&mut FRAME_CPU.lock().unwrap_or_else(|e| e.into_inner()));
+}
+
+/// The frame's [`FrameCpu`] so far, and a new frame's begun. The present's
+/// own call is still being played: it counts in the next frame.
+pub(crate) fn frame_cpu() -> FrameCpu {
+    std::mem::take(&mut *FRAME_CPU.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+fn method_name(t: u8, slot: u16) -> &'static str {
+    super::methods::METHODS.iter().find(|m| m.0 == t && m.1 == slot).map_or("?", |m| m.2)
 }
 
 /// What a play did.
@@ -223,9 +268,20 @@ pub fn play(dir: &std::path::Path, options: &Options) -> anyhow::Result<Report> 
     let (mut calls, mut count) = (0u64, 0u64);
     let mut kind_counts: BTreeMap<(u8, u16), (u64, u64)> = BTreeMap::new();
     let mut whole = map.as_ref().map(Mapped::bytes);
+    let mut keep = Loop::new(options);
+    let mut kept_bytes: Vec<u8> = Vec::new();
+    let mut loop_bytes: Vec<u8> = Vec::new();
     'play: loop {
         let block;
         let data: &[u8] = match (whole.take(), unpacker.as_mut()) {
+            _ if keep.passing() => {
+                pending.clear();
+                if keep.pass_begins() {
+                    &loop_bytes
+                } else {
+                    break;
+                }
+            }
             (Some(bytes), _) => {
                 anyhow::ensure!(bytes.len() >= 8 && &bytes[..8] == rec::MAGIC, "not a replay capture stream");
                 bytes
@@ -240,7 +296,7 @@ pub fn play(dir: &std::path::Path, options: &Options) -> anyhow::Result<Report> 
             (None, None) => break,
         };
         let mut records = Vec::new();
-        rec::records_from(data, if packed { 0 } else { 8 }, &mut records)?;
+        rec::records_from(data, if packed || keep.passing() { 0 } else { 8 }, &mut records)?;
         for r in &records {
             let e = kind_counts.entry((r.table, if r.table == rec::T_EVENT { r.slot } else { 0 })).or_default();
             e.0 += 1;
@@ -248,6 +304,7 @@ pub fn play(dir: &std::path::Path, options: &Options) -> anyhow::Result<Report> 
         }
         for r in &records {
             count += 1;
+            keep.keep(r, &mut kept_bytes);
             if r.table == rec::T_EVENT {
                 let mut rd = Rd::new(r.payload);
                 match r.slot {
@@ -272,6 +329,7 @@ pub fn play(dir: &std::path::Path, options: &Options) -> anyhow::Result<Report> 
                         pending.entry(r.thread).or_default().push_back((at as usize, len as usize));
                     }
                     s if s == Ev::Memory as u16 => {
+                        let started = std::time::Instant::now();
                         let at: u64 = rd.v();
                         let len: u32 = rd.v();
                         let bytes = &rd.left()[..len as usize];
@@ -285,6 +343,10 @@ pub fn play(dir: &std::path::Path, options: &Options) -> anyhow::Result<Report> 
                             translate_records(from, part.len() as u64);
                         }
                         memory_bytes += u64::from(len);
+                        frame_cpu_add(|c| {
+                            c.memory += started.elapsed();
+                            c.memory_bytes += u64::from(len);
+                        });
                     }
                     s if s == Ev::Journal as u16 => {
                         // Each journaled read is a record wherever it lies
@@ -296,6 +358,7 @@ pub fn play(dir: &std::path::Path, options: &Options) -> anyhow::Result<Report> 
                         }
                     }
                     s if s == Ev::Side as u16 => {
+                        let started = std::time::Instant::now();
                         let blocks = pending.remove(&r.thread).unwrap_or_default();
                         let (payload, buffers) = (Raw::of(r.payload), Raw(&raw mut side_buffers as usize));
                         let (result, left) = threads.run(r.thread, move || {
@@ -313,6 +376,7 @@ pub fn play(dir: &std::path::Path, options: &Options) -> anyhow::Result<Report> 
                             });
                         }
                         report(|rep| rep.blocks_left += left as u64);
+                        frame_cpu_add(|c| c.side += started.elapsed());
                     }
                     s if s == Ev::Fence as u16 && options.trim => {
                         let (run, value): (u64, u64) = (rd.v(), rd.v());
@@ -366,6 +430,7 @@ pub fn play(dir: &std::path::Path, options: &Options) -> anyhow::Result<Report> 
             *PLAYING.lock().unwrap_or_else(|e| e.into_inner()) = (r.seq, r.table, r.slot);
             let blocks = pending.remove(&r.thread).unwrap_or_default();
             let (payload, table, slot) = (Raw::of(r.payload), r.table, r.slot);
+            let started = std::time::Instant::now();
             // On the thread that stands for the run's: the layer keeps
             // state per thread (a fill's note for its bind, a thread's
             // target views, its zones).
@@ -375,6 +440,15 @@ pub fn play(dir: &std::path::Path, options: &Options) -> anyhow::Result<Report> 
                 let mut rd = Rd::new(unsafe { payload.slice() });
                 let result = super::methods::play(table, slot, &mut rd);
                 (result, BLOCKS.with(|b| std::mem::take(&mut *b.borrow_mut())).len())
+            });
+            let took = started.elapsed();
+            frame_cpu_add(|c| {
+                c.calls += took;
+                c.count += 1;
+                if took > c.longest {
+                    c.longest = took;
+                    c.longest_name = method_name(table, slot);
+                }
             });
             if let Err(why) = result {
                 report(|rep| {
@@ -386,6 +460,12 @@ pub fn play(dir: &std::path::Path, options: &Options) -> anyhow::Result<Report> 
                 report(|rep| rep.blocks_left += left as u64);
             }
             if options.last_frame != 0 && FRAMES.load(Ordering::Relaxed) >= options.last_frame {
+                if keep.window_played() {
+                    if loop_bytes.is_empty() {
+                        loop_bytes = std::mem::take(&mut kept_bytes);
+                    }
+                    continue 'play;
+                }
                 break 'play;
             }
         }
@@ -401,6 +481,104 @@ pub fn play(dir: &std::path::Path, options: &Options) -> anyhow::Result<Report> 
         out.notes.insert("title memory pages committed on first touch", COMMITTED_ON_TOUCH.load(Ordering::Relaxed));
     }
     Ok(out)
+}
+
+/// A loop of frames `[first, last_frame)` ([`Options::loops`]).
+struct Loop {
+    first: u64,
+    end: u64,
+    loops: u32,
+    /// Passes played after the first.
+    passes: u32,
+    /// Keeping the window's records (the first pass).
+    keeping: bool,
+    /// The first pass is over: the kept records play.
+    replaying: bool,
+    /// The fences' values (the player's) as the window began.
+    fences: Vec<(u64, u64)>,
+}
+
+impl Loop {
+    fn new(options: &Options) -> Loop {
+        let on = options.loops > 0 && options.last_frame > options.first;
+        if options.loops > 0 && !on {
+            tracing::warn!(first = options.first, last = options.last_frame, "replay: a loop needs `--frames a:b`; played once");
+        }
+        Loop {
+            first: options.first,
+            end: options.last_frame,
+            loops: if on { options.loops } else { 0 },
+            passes: 0,
+            keeping: false,
+            replaying: false,
+            fences: Vec::new(),
+        }
+    }
+
+    fn passing(&self) -> bool {
+        self.replaying
+    }
+
+    /// Before a record of the first pass is played: the window's records are
+    /// kept (as the stream had them), from the first frame's first record.
+    fn keep(&mut self, r: &rec::Record<'_>, out: &mut Vec<u8>) {
+        if self.loops == 0 || self.replaying {
+            return;
+        }
+        if !self.keeping {
+            if FRAMES.load(Ordering::Relaxed) < self.first {
+                return;
+            }
+            self.keeping = true;
+            self.fences = FENCES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .values()
+                .map(|&ours| (ours, crate::fence::value(ours as This)))
+                .collect();
+            super::bench::window_begins();
+            tracing::info!(first = self.first, end = self.end, loops = self.loops, fences = self.fences.len(), "replay: the loop's frames are kept as they play");
+        }
+        let len = (rec::HEADER + r.payload.len()) as u32;
+        out.reserve(4 + len as usize);
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&r.seq.to_le_bytes());
+        out.extend_from_slice(&r.thread.to_le_bytes());
+        out.push(r.table);
+        out.extend_from_slice(&r.slot.to_le_bytes());
+        out.extend_from_slice(r.payload);
+    }
+
+    /// The last frame of a pass was presented: whether another pass plays.
+    fn window_played(&mut self) -> bool {
+        if self.loops == 0 || (!self.keeping && !self.replaying) {
+            return false;
+        }
+        self.keeping = false;
+        self.replaying = self.passes < self.loops;
+        self.replaying
+    }
+
+    /// The next pass begins: the card drained, the fences put back, the
+    /// frame count at the window's first. False once every pass played.
+    fn pass_begins(&mut self) -> bool {
+        if self.passes >= self.loops {
+            self.replaying = false;
+            return false;
+        }
+        self.passes += 1;
+        let started = std::time::Instant::now();
+        if let Some(host) = crate::host::host() {
+            host.replay_drain();
+        }
+        for &(ours, value) in &self.fences {
+            crate::fence::set(ours as This, value);
+        }
+        FRAMES.store(self.first, Ordering::Relaxed);
+        super::bench::pass_begins(self.first, self.passes);
+        tracing::info!(pass = self.passes, of = self.loops, ms = format_args!("{:.1}", started.elapsed().as_secs_f64() * 1e3), "replay: the loop plays its frames again");
+        true
+    }
 }
 
 /// Threads that decompress a packed stream ahead of the player.
@@ -786,39 +964,111 @@ impl RawSlice {
 
 /// One thread of the player's for each thread of the run: a call plays on
 /// its run thread's, one at a time, in the stream's order (the player waits
-/// for each).
+/// for each). The hand-over spins a little before either side sleeps: a
+/// frame is hundreds of calls, and two sleeps and wakes a call cost
+/// milliseconds a frame.
 #[derive(Default)]
 struct RunThreads {
-    map: HashMap<u32, (std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>, std::sync::mpsc::Receiver<()>)>,
+    map: HashMap<u32, std::sync::Arc<Hand>>,
+}
+
+type Job = Box<dyn FnOnce() + Send>;
+
+/// One run thread's hand-over.
+struct Hand {
+    job: Mutex<Option<Job>>,
+    posted: std::sync::atomic::AtomicBool,
+    done: std::sync::atomic::AtomicBool,
+    quit: std::sync::atomic::AtomicBool,
+    worker: std::sync::OnceLock<std::thread::Thread>,
+    player: std::thread::Thread,
+}
+
+/// How long a side spins for the other before it sleeps.
+const SPIN: std::time::Duration = std::time::Duration::from_micros(50);
+
+/// Waits for `flag` (and lowers it): spins for [`SPIN`], then sleeps until
+/// woken (`unpark`), looking again at least every millisecond.
+fn wait_for(flag: &std::sync::atomic::AtomicBool) {
+    let mut started: Option<std::time::Instant> = None;
+    let mut n = 0u32;
+    while !flag.swap(false, Ordering::Acquire) {
+        n = n.wrapping_add(1);
+        if n % 64 != 0 {
+            std::hint::spin_loop();
+            continue;
+        }
+        let since = *started.get_or_insert_with(std::time::Instant::now);
+        if since.elapsed() < SPIN {
+            std::hint::spin_loop();
+        } else {
+            std::thread::park_timeout(std::time::Duration::from_millis(1));
+        }
+    }
 }
 
 impl RunThreads {
     fn run<R: Send + 'static>(&mut self, thread: u32, job: impl FnOnce() -> R + Send + 'static) -> R {
-        let (tx, done) = self.map.entry(thread).or_insert_with(|| {
-            let (tx, rx) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();
-            let (dtx, drx) = std::sync::mpsc::channel();
-            std::thread::Builder::new()
-                .name(format!("replay-run-{thread}"))
-                .spawn(move || {
-                    while let Ok(job) = rx.recv() {
-                        job();
-                        if dtx.send(()).is_err() {
-                            break;
+        let hand = self
+            .map
+            .entry(thread)
+            .or_insert_with(|| {
+                let hand = std::sync::Arc::new(Hand {
+                    job: Mutex::new(None),
+                    posted: std::sync::atomic::AtomicBool::new(false),
+                    done: std::sync::atomic::AtomicBool::new(false),
+                    quit: std::sync::atomic::AtomicBool::new(false),
+                    worker: std::sync::OnceLock::new(),
+                    player: std::thread::current(),
+                });
+                let theirs = hand.clone();
+                let worker = std::thread::Builder::new()
+                    .name(format!("replay-run-{thread}"))
+                    .spawn(move || {
+                        loop {
+                            wait_for(&theirs.posted);
+                            if theirs.quit.load(Ordering::Acquire) {
+                                break;
+                            }
+                            let job = theirs.job.lock().unwrap_or_else(|e| e.into_inner()).take();
+                            // A call that panics leaves no result: the
+                            // player says so instead of waiting for good.
+                            if let Some(job) = job {
+                                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                            }
+                            theirs.done.store(true, Ordering::Release);
+                            theirs.player.unpark();
                         }
-                    }
-                })
-                .expect("replay: a run thread could not be made");
-            (tx, drx)
-        });
+                    })
+                    .expect("replay: a run thread could not be made");
+                let _ = hand.worker.set(worker.thread().clone());
+                hand
+            })
+            .clone();
         let out = std::sync::Arc::new(Mutex::new(None));
         let put = out.clone();
-        tx.send(Box::new(move || {
+        *hand.job.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(move || {
             let r = job();
             *put.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
-        }))
-        .expect("replay: a run thread is gone");
-        done.recv().expect("replay: a run thread ended in a call");
+        }));
+        hand.posted.store(true, Ordering::Release);
+        if let Some(w) = hand.worker.get() {
+            w.unpark();
+        }
+        wait_for(&hand.done);
         out.lock().unwrap_or_else(|e| e.into_inner()).take().expect("replay: a call gave nothing back")
+    }
+}
+
+impl Drop for RunThreads {
+    fn drop(&mut self) {
+        for hand in self.map.values() {
+            hand.quit.store(true, Ordering::Release);
+            hand.posted.store(true, Ordering::Release);
+            if let Some(w) = hand.worker.get() {
+                w.unpark();
+            }
+        }
     }
 }
 
