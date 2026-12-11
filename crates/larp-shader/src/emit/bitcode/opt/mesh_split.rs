@@ -942,6 +942,9 @@ impl Module {
                 region.insert(top);
                 // A join in no loop is made again at the first thread (by the
                 // ways its branches go there); one in a loop must be alike.
+                if looped && !strict {
+                    debug_split(|| format!("join {i} in block {b} is in a loop (top {top}); region {:?}", { let mut r: Vec<_> = region.iter().copied().collect(); r.sort(); r }));
+                }
                 let strict = strict || looped;
                 for r in region {
                     if let Some(Term::CondBr(c, ..)) = self.blocks[r].term {
