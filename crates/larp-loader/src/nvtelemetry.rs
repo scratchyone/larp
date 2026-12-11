@@ -391,7 +391,7 @@ mod tests {
     #[test]
     fn a_thread_starting_in_the_named_module_goes_to_idle_priority_once() {
         let module = crate::crash::locate(
-            a_thread_starting_in_the_named_module_goes_to_idle_priority_once as usize,
+            a_thread_starting_in_the_named_module_goes_to_idle_priority_once as *const () as usize,
         )
         .split('+')
         .next()
