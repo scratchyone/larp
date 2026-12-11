@@ -53,6 +53,7 @@ pub struct SpliceEnv {
     /// the lowering put around a block of output stores (its one predecessor's branch).
     block_of: Vec<u32>,
     gates: HashMap<u32, Val>,
+    counts_done: bool,
     /// Reference instructions copied, DIR instructions spliced.
     pub copied_insts: usize,
     pub spliced: usize,
@@ -103,6 +104,7 @@ impl SpliceEnv {
         SpliceEnv {
             block_of,
             gates,
+            counts_done: false,
             snap,
             in_entry,
             origins,
@@ -345,6 +347,7 @@ impl Env for SpliceEnv {
     }
 
     fn reset(&mut self) {
+        self.counts_done = false;
         self.copied.clear();
         self.copied_insts = 0;
         self.spliced = 0;
@@ -407,11 +410,15 @@ impl SpliceEnv {
             let no_barrier = || {
                 !self.snap.insts.iter().any(|d| matches!(d.op, OpDef::Call(f, _) if self.snap.funcs[f as usize].name.starts_with("dx.op.barrier")))
             };
-            // A mesh program's allocation request (`s_sendmsg`): the reference's clean-up
-            // planned its output counts and the culled primitives where the counts are known
-            // (`opt::exact_mesh_counts`), with no instruction of their own; they go here.
-            if calls.is_empty() && matches!(inst.op, Op::Message { .. }) && !self.gates.is_empty() {
-                calls = self.mesh_count_calls();
+            // A mesh program's output counts and culled primitives: the reference planned them
+            // where the counts are known (`opt::exact_mesh_counts`), for no instruction.
+            // They go before the first output write, where the reference puts them (one
+            // call dominating every output write).
+            if matches!(inst.op, Op::Export { .. }) && !self.gates.is_empty() && !self.counts_done {
+                self.counts_done = true;
+                let mut counts = self.mesh_count_calls();
+                counts.extend(calls);
+                calls = counts;
             }
             if calls.is_empty()
                 && (matches!(inst.op, Op::Message { .. } | Op::Fence(_) | Op::Export { .. }) || matches!(inst.op, Op::Barrier) && no_barrier())
