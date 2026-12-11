@@ -1,3 +1,4 @@
+// (census-gate demo: a comment-only change to a keyed source)
 //! Immediate samplers: the console's four sampler words (the GPU's public
 //! `SQ_IMG_SAMP_WORD0-3` layout) as a D3D12 static sampler.
 //!
