@@ -457,7 +457,7 @@ impl Pending {
         // (`super::manifest`): no translation, no root signature.
         let expected = if warming { super::manifest::expected(&self.key) } else { None };
         let decision = super::manifest::warm_decision(
-            super::manifest::mode(),
+            super::manifest::mode_for(self.blob_kind()),
             warming,
             expected.is_some(),
             expected.as_deref().is_some_and(|name| super::blobs::warm_passes_over(name, self.blob_kind())),
@@ -473,7 +473,7 @@ impl Pending {
                 let name = super::blobs::take_last_name();
                 let checked = match (decision, expected.as_deref()) {
                     (super::manifest::Warm::Verify, Some(expected)) => {
-                        super::manifest::verified(&self.key, expected, name.as_deref())
+                        super::manifest::verified(&self.key, expected, name.as_deref(), self.blob_kind())
                     }
                     _ => true,
                 };

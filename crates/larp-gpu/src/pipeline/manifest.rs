@@ -6,8 +6,11 @@
 //!
 //! A blob's name is a hash of the host description, which follows from the
 //! title pipeline's key only for one build of everything between them: the
-//! executable and the engine module it loads (translator, root signatures, the host's description of the
-//! state), the translation's settings ([`translation_settings`]), the
+//! executable, the code that makes a description ([`codegen`]: the
+//! translator's sources, `larp_shader::sources`, the shader cache's key
+//! stream, and the larp-gpu sources a description is made by,
+//! [`DESCRIPTION_SOURCES`], not the whole engine module, so a build that
+//! changes only what runs keeps the manifest), the translation's settings ([`translation_settings`]), the
 //! shader replacements, the driver, the static samplers' places
 //! (`super::samplers`), the host's D3D12 runtime and the environment's
 //! switches. The file holds a hash of all of them ([`Parts`]); a file of
@@ -16,8 +19,14 @@
 //! passed over by the manifest still has its blob checked on disk
 //! (`super::blobs::on_disk`), so a missing or deleted blob is made as before.
 //!
-//! The file, `warm-manifest-v1.bin` beside the blobs: [`MAGIC`], the
-//! identity (32 bytes), then records of 32 bytes: the title pipeline's key
+//! A manifest written by another engine module of the same identity is
+//! trusted only after a canary ([`Canary`]): the first pipelines of each
+//! kind it would pass over are described and their names checked; one that
+//! differs drops the manifest for the run.
+//!
+//! The file, `warm-manifest-v2.bin` beside the blobs: [`MAGIC`], the
+//! identity (32 bytes), the engine module's hash that wrote it (32 bytes),
+//! then records of 32 bytes: the title pipeline's key
 //! and its blob's name, 16 bytes each (both are 32 hex digits). A torn last
 //! record is ignored; of two records of one key the later wins. It is written
 //! whole, to a temporary name renamed over it, by whoever saves the list of
@@ -34,16 +43,17 @@ use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-const FILE: &str = "warm-manifest-v1.bin";
-const MAGIC: &[u8; 8] = b"VICMAN01";
+const FILE: &str = "warm-manifest-v2.bin";
+const MAGIC: &[u8; 8] = b"VICMAN02";
 /// The first of the identity's parts: a change of the format or of what a
 /// name follows from changes it.
-const VERSION: &[u8] = b"warm-manifest-v1";
+const VERSION: &[u8] = b"warm-manifest-v2";
 const IDENTITY: usize = 32;
-const HEADER: usize = MAGIC.len() + IDENTITY;
+const ENGINE: usize = 32;
+const HEADER: usize = MAGIC.len() + IDENTITY + ENGINE;
 const RECORD: usize = 32;
 /// [`load`]'s word for a manifest of another identity.
 const STALE: &str = "another build's, replaced at the next save";
@@ -355,6 +365,8 @@ struct Loaded {
     mode: Mode,
     path: PathBuf,
     identity: [u8; IDENTITY],
+    /// This run's engine module's hash, written with the entries.
+    engine: [u8; ENGINE],
     state: Mutex<State>,
 }
 
@@ -389,11 +401,15 @@ pub(crate) fn load() {
         return;
     };
     let began = std::time::Instant::now();
-    let Some(identity) = identity_now(dir) else { return };
+    let Some((identity, engine)) = identity_now(dir) else { return };
     let path = dir.join(FILE);
+    let mut other_engine = false;
     let (entries, found) = match std::fs::read(&path) {
         Ok(bytes) => match decode(&bytes, &identity) {
-            Some(entries) => (entries, "this build's"),
+            Some((entries, written_by)) => {
+                other_engine = written_by != engine;
+                (entries, "this build's")
+            }
             None => (Entries::new(), STALE),
         },
         Err(e) if e.kind() == io::ErrorKind::NotFound => (Entries::new(), "none"),
@@ -403,9 +419,24 @@ pub(crate) fn load() {
         }
     };
     let count = entries.len();
-    let loaded = Loaded { mode, path, identity, state: Mutex::new(State { entries, dirty: false }) };
+    // Another engine module's: rewritten under this one's once it is trusted.
+    let dirty = other_engine && count > 0;
+    // Armed before the manifest is seen, so nothing is passed over unchecked.
+    let canary = dirty && mode == Mode::On;
+    if canary {
+        CANARY.arm();
+    }
+    let loaded = Loaded { mode, path, identity, engine, state: Mutex::new(State { entries, dirty }) };
     if MANIFEST.set(loaded).is_err() {
         return;
+    }
+    if canary {
+        tracing::info!(
+            entries = count,
+            per_kind = CANARY_PER_KIND,
+            "pipeline warm manifest: written by another engine module of the same pipeline code; \
+             the first pipelines of each kind are described and checked before it passes any over"
+        );
     }
     let ms = began.elapsed().as_millis() as u64;
     if count > 0 {
@@ -426,6 +457,79 @@ pub(crate) fn load() {
 /// The mode of a loaded manifest; [`Mode::Off`] without one.
 pub(crate) fn mode() -> Mode {
     MANIFEST.get().map_or(Mode::Off, |loaded| loaded.mode)
+}
+
+/// [`mode`] for a pipeline of blob `kind` (`compute`, `graphics`, `mesh`),
+/// under the [`Canary`]: `Verify` until it has checked enough of the kind,
+/// `Off` once it found a name that differs.
+pub(crate) fn mode_for(kind: &str) -> Mode {
+    CANARY.mode(mode(), kind_index(kind))
+}
+
+/// Pipelines of each kind a manifest of another engine module must name
+/// right before it passes any of that kind over.
+const CANARY_PER_KIND: u64 = 24;
+
+const KINDS: [&str; 3] = ["compute", "graphics", "mesh"];
+
+fn kind_index(kind: &str) -> usize {
+    KINDS.iter().position(|&k| k == kind).unwrap_or(1)
+}
+
+/// The check of a manifest that another engine module wrote: its identity
+/// says the code that makes a description is the same ([`codegen`]); the
+/// canary checks that on real pipelines, so a description input left out
+/// of [`DESCRIPTION_SOURCES`] costs one run's manifest, never a pass over
+/// for a stale blob.
+struct Canary {
+    armed: AtomicBool,
+    distrusted: AtomicBool,
+    named_right: [AtomicU64; KINDS.len()],
+}
+
+static CANARY: Canary = Canary::new();
+
+impl Canary {
+    const fn new() -> Self {
+        Canary {
+            armed: AtomicBool::new(false),
+            distrusted: AtomicBool::new(false),
+            named_right: [const { AtomicU64::new(0) }; KINDS.len()],
+        }
+    }
+
+    fn arm(&self) {
+        self.armed.store(true, Ordering::Relaxed);
+    }
+
+    fn mode(&self, mode: Mode, kind: usize) -> Mode {
+        if mode != Mode::On || !self.armed.load(Ordering::Relaxed) {
+            mode
+        } else if self.distrusted.load(Ordering::Relaxed) {
+            Mode::Off
+        } else if self.named_right[kind].load(Ordering::Relaxed) < CANARY_PER_KIND {
+            Mode::Verify
+        } else {
+            Mode::On
+        }
+    }
+
+    /// A pipeline of `kind` checked: whether this is the first wrong name
+    /// (the manifest is then dropped).
+    fn checked(&self, kind: usize, right: bool) -> bool {
+        if !self.armed.load(Ordering::Relaxed) {
+            return false;
+        }
+        if right {
+            let n = self.named_right[kind].fetch_add(1, Ordering::Relaxed) + 1;
+            if n == CANARY_PER_KIND {
+                tracing::info!(kind = KINDS[kind], checked = n, "pipeline warm manifest: the canary found every name right for this kind");
+            }
+            false
+        } else {
+            !self.distrusted.swap(true, Ordering::Relaxed)
+        }
+    }
 }
 
 /// The blob's name the manifest has for the title pipeline with `key`.
@@ -475,8 +579,23 @@ pub(crate) fn forget(key: &str) {
 
 /// `verify`: whether the name the pipeline with `key` was described under
 /// (`actual`) is the one the manifest has; a mismatch is counted and said.
-pub(crate) fn verified(key: &str, expected: &str, actual: Option<&str>) -> bool {
-    if actual == Some(expected) {
+pub(crate) fn verified(key: &str, expected: &str, actual: Option<&str>, kind: &str) -> bool {
+    let right = actual == Some(expected);
+    if CANARY.checked(kind_index(kind), right) {
+        tracing::warn!(
+            pipeline = key,
+            expected,
+            actual = actual.unwrap_or("none"),
+            "pipeline warm manifest: another engine module's manifest names another blob than this one describes; \
+             not used this run, written anew"
+        );
+        if let Some(loaded) = MANIFEST.get() {
+            let mut state = state(loaded);
+            state.entries.clear();
+            state.dirty = true;
+        }
+    }
+    if right {
         return true;
     }
     let n = MISMATCHED.fetch_add(1, Ordering::Relaxed);
@@ -506,7 +625,7 @@ pub(crate) fn flush() -> Option<io::Result<usize>> {
         state.entries.iter().map(|(k, v)| (*k, *v)).collect()
     };
     let count = entries.len();
-    let bytes = encode(&loaded.identity, entries);
+    let bytes = encode(&loaded.identity, &loaded.engine, entries);
     match write_whole(&loaded.path, &bytes) {
         Ok(()) => {
             tracing::debug!(
@@ -524,11 +643,14 @@ pub(crate) fn flush() -> Option<io::Result<usize>> {
     }
 }
 
-/// The file's entries, if it is a manifest of `identity`.
-fn decode(bytes: &[u8], identity: &[u8; IDENTITY]) -> Option<Entries> {
-    if bytes.len() < HEADER || &bytes[..MAGIC.len()] != MAGIC || bytes[MAGIC.len()..HEADER] != identity[..] {
+/// The file's entries and the engine module's hash that wrote it, if it is
+/// a manifest of `identity`.
+fn decode(bytes: &[u8], identity: &[u8; IDENTITY]) -> Option<(Entries, [u8; ENGINE])> {
+    let id_end = MAGIC.len() + IDENTITY;
+    if bytes.len() < HEADER || &bytes[..MAGIC.len()] != MAGIC || bytes[MAGIC.len()..id_end] != identity[..] {
         return None;
     }
+    let engine: [u8; ENGINE] = bytes[id_end..HEADER].try_into().ok()?;
     let mut entries = Entries::new();
     // `chunks_exact` leaves a torn last record out.
     for record in bytes[HEADER..].chunks_exact(RECORD) {
@@ -537,15 +659,16 @@ fn decode(bytes: &[u8], identity: &[u8; IDENTITY]) -> Option<Entries> {
             entries.insert(key, name);
         }
     }
-    Some(entries)
+    Some((entries, engine))
 }
 
 /// The file of `entries` (in sorted order, so that one content is one file).
-fn encode(identity: &[u8; IDENTITY], mut entries: Vec<([u8; 16], [u8; 16])>) -> Vec<u8> {
+fn encode(identity: &[u8; IDENTITY], engine: &[u8; ENGINE], mut entries: Vec<([u8; 16], [u8; 16])>) -> Vec<u8> {
     entries.sort_unstable();
     let mut bytes = Vec::with_capacity(HEADER + entries.len() * RECORD);
     bytes.extend_from_slice(MAGIC);
     bytes.extend_from_slice(identity);
+    bytes.extend_from_slice(engine);
     for (key, name) in entries {
         bytes.extend_from_slice(&key);
         bytes.extend_from_slice(&name);
@@ -556,7 +679,7 @@ fn encode(identity: &[u8; IDENTITY], mut entries: Vec<([u8; 16], [u8; 16])>) -> 
 /// Writes `bytes` to a temporary name beside `path`, renamed over it when
 /// whole: the file under `path` is always a whole one.
 fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let tmp = path.with_file_name(format!("warm-manifest-v1.{}.tmp", std::process::id()));
+    let tmp = path.with_file_name(format!("warm-manifest-v2.{}.tmp", std::process::id()));
     let written = File::create(&tmp)
         .and_then(|mut file| {
             file.write_all(bytes)?;
@@ -602,13 +725,12 @@ struct Parts {
     /// vkd3d-proton's host), not the cache's place: a cache copied or moved
     /// elsewhere keeps its manifest ([`scope_of`]).
     dir: Vec<u8>,
-    /// The executable's hash and the engine module's (`larp_engine.dll`,
-    /// the module this code is linked into, [`engine_hash`]): the
-    /// translator, the host's description of a pipeline and every other
-    /// compiled part. `larp.exe` is a thin host that loads the engine, so
-    /// its hash alone stays the same across engine builds.
+    /// The executable's hash (`larp.exe`, a thin host that loads the
+    /// engine).
     exe: [u8; 32],
-    engine: [u8; 32],
+    /// The code a description is made by ([`codegen`]): the translator's
+    /// and the description's sources, not the whole engine module.
+    codegen: [u8; 32],
     /// The translation's settings ([`translation_settings`]); its sources
     /// are in [`Parts::exe`].
     translation: [u8; 32],
@@ -639,7 +761,7 @@ impl Parts {
         part(VERSION);
         part(&self.dir);
         part(&self.exe);
-        part(&self.engine);
+        part(&self.codegen);
         part(&self.translation);
         part(&[u8::from(self.diagnostics)]);
         part(&self.replacements);
@@ -660,8 +782,9 @@ impl Parts {
     }
 }
 
-/// This run's identity, `None` (no manifest) if the executable cannot be read.
-fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
+/// This run's identity and its engine module's hash, `None` (no manifest)
+/// if the executable or the engine module cannot be read.
+fn identity_now(dir: &Path) -> Option<([u8; IDENTITY], [u8; ENGINE])> {
     let exe = match exe_hash() {
         Ok(exe) => exe,
         Err(e) => {
@@ -680,7 +803,7 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
     let parts = Parts {
         dir: scope_of(dir),
         exe,
-        engine,
+        codegen: codegen(),
         translation: translation_settings(),
         diagnostics: cfg!(feature = "diagnostics"),
         replacements: crate::shader_replace::identity(),
@@ -691,7 +814,55 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
         modules: [module("d3d12.dll"), module("D3D12Core.dll")],
         env: blob_env(std::env::vars_os()),
     };
-    Some(parts.identity())
+    Some((parts.identity(), engine))
+}
+
+/// The larp-gpu sources a host description is made by, beyond the
+/// translator (`larp_shader::sources`): the title's pipelines and their
+/// shaders (`pipeline.rs`), the description and its blob's name
+/// (`pipeline/host.rs`, `blobs.rs`, `rolling.rs`), the static samplers'
+/// places, the listed creations read back, this manifest, the root
+/// signatures, the shader cache, the shader replacements, the halves and
+/// the view heap's limits. A source a description comes to depend on is to
+/// be added here; one left out is caught by the [`Canary`] (a run without
+/// the manifest), never by a stale pass over.
+const DESCRIPTION_SOURCES: [&str; 15] = [
+    include_str!("../pipeline.rs"),
+    include_str!("host.rs"),
+    include_str!("blobs.rs"),
+    include_str!("rolling.rs"),
+    include_str!("samplers.rs"),
+    include_str!("samplers/wine.rs"),
+    include_str!("created.rs"),
+    include_str!("manifest.rs"),
+    include_str!("../root.rs"),
+    include_str!("../shader_cache.rs"),
+    include_str!("../shader_cache/legacy.rs"),
+    include_str!("../shader_replace.rs"),
+    include_str!("../halves.rs"),
+    include_str!("../descriptor/host.rs"),
+    include_str!("../descriptor/host/stripes.rs"),
+];
+
+/// The code a description is made by: the translator's sources (the
+/// stream the shader cache's key hashes) and [`DESCRIPTION_SOURCES`].
+fn codegen() -> [u8; 32] {
+    static CODEGEN: OnceLock<[u8; 32]> = OnceLock::new();
+    *CODEGEN.get_or_init(|| codegen_of(larp_shader::sources(), &DESCRIPTION_SOURCES))
+}
+
+/// [`codegen`] of the streams given, each source length-delimited and each
+/// stream counted, so a byte moved between sources or streams changes it.
+fn codegen_of(translator: &[&str], description: &[&str]) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    for stream in [translator, description] {
+        hash.update(&(stream.len() as u64).to_le_bytes());
+        for source in stream {
+            hash.update(&(source.len() as u64).to_le_bytes());
+            hash.update(source.as_bytes());
+        }
+    }
+    *hash.finalize().as_bytes()
 }
 
 /// The settings a translation runs with, as the shader cache's identity
@@ -705,9 +876,8 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
 /// every switch a translation reads
 /// (`larp_shader::SWITCHES`) and the clean-up passes (`shader_opt`). This
 /// hashes the same settings, by the same accessors, the switches by name
-/// whatever their prefix, so none is left to [`blob_env`]; the sources, that
-/// file are in the executable's hash
-/// ([`Parts::exe`]). Not `build`'s hash itself: that file is left as it is.
+/// whatever their prefix, so none is left to [`blob_env`]; the sources and
+/// that file are in [`codegen`]. Not `build`'s hash itself: that file is left as it is.
 /// An input added to `build` is to be added here.
 fn translation_settings() -> [u8; 32] {
     translation_settings_for(larp_shader::emit::host_float_bits())
@@ -872,7 +1042,7 @@ mod tests {
         Parts {
             dir: b"blobs-windows-v1-x".to_vec(),
             exe: [1; 32],
-            engine: [4; 32],
+            codegen: [4; 32],
             translation: [2; 32],
             diagnostics: false,
             replacements: [3; 32],
@@ -927,7 +1097,7 @@ mod tests {
         let flips: [(&str, Flip); 16] = [
             ("dir", |p| p.dir.push(b'2')),
             ("exe", |p| p.exe[31] ^= 1),
-            ("engine", |p| p.engine[0] ^= 1),
+            ("codegen", |p| p.codegen[0] ^= 1),
             ("translation settings", |p| p.translation[0] ^= 1),
             ("diagnostics", |p| p.diagnostics = true),
             ("replacements", |p| p.replacements[5] ^= 1),
@@ -1156,18 +1326,22 @@ mod tests {
     #[test]
     fn the_file_round_trips_and_reads_safely() {
         let identity = [7u8; IDENTITY];
+        let engine = [5u8; ENGINE];
         let entries = vec![(name(1), name(2)), (name(3), name(4)), (name(5), name(6))];
-        let bytes = encode(&identity, entries.clone());
+        let bytes = encode(&identity, &engine, entries.clone());
         assert_eq!(bytes.len(), HEADER + 3 * RECORD);
         let expected: Entries = entries.iter().copied().collect();
-        assert_eq!(decode(&bytes, &identity), Some(expected.clone()));
+        assert_eq!(decode(&bytes, &identity), Some((expected.clone(), engine)));
         // Sorted: one content is one file.
-        assert_eq!(bytes, encode(&identity, entries.iter().rev().copied().collect()));
+        assert_eq!(bytes, encode(&identity, &engine, entries.iter().rev().copied().collect()));
+        // The engine module that wrote it is read back, and is not the identity.
+        let other = encode(&identity, &[6u8; ENGINE], entries.clone());
+        assert_eq!(decode(&other, &identity), Some((expected.clone(), [6u8; ENGINE])));
 
         // A torn last record is left out.
         let mut torn = bytes.clone();
         torn.extend_from_slice(&[9; RECORD - 1]);
-        assert_eq!(decode(&torn, &identity), Some(expected.clone()));
+        assert_eq!(decode(&torn, &identity), Some((expected.clone(), engine)));
 
         // Another build's, another format's, or no manifest at all.
         assert_eq!(decode(&bytes, &[8u8; IDENTITY]), None);
@@ -1175,13 +1349,13 @@ mod tests {
         magic[0] ^= 1;
         assert_eq!(decode(&magic, &identity), None);
         assert_eq!(decode(&bytes[..HEADER - 1], &identity), None);
-        assert_eq!(decode(&bytes[..HEADER], &identity), Some(Entries::new()));
+        assert_eq!(decode(&bytes[..HEADER], &identity), Some((Entries::new(), engine)));
 
         // Of two records of one key, the later wins.
         let mut twice = bytes.clone();
         twice.extend_from_slice(&name(3));
         twice.extend_from_slice(&name(9));
-        assert_eq!(decode(&twice, &identity).unwrap().get(&name(3)), Some(&name(9)));
+        assert_eq!(decode(&twice, &identity).unwrap().0.get(&name(3)), Some(&name(9)));
 
         // Written whole and read back.
         let nonce = std::time::UNIX_EPOCH.elapsed().unwrap_or_default().as_nanos();
@@ -1285,5 +1459,83 @@ mod tests {
         for name in MANIFEST_AFFECTING {
             assert!(affects_blobs(OsStr::new(name)), "{name} is listed as manifest-affecting but affects_blobs skips it");
         }
+    }
+
+    /// Any change to what a description is made by, the translator's
+    /// stream or one of the description's sources, is another identity; a
+    /// build that changes neither keeps it whatever else it changes.
+    #[test]
+    fn any_change_to_the_pipeline_code_changes_the_identity_and_nothing_else_does() {
+        let translator = larp_shader::sources();
+        let description: Vec<&str> = DESCRIPTION_SOURCES.to_vec();
+        let base = codegen_of(translator, &description);
+        assert_eq!(base, codegen(), "codegen() is the translator's stream and the description's sources");
+        assert_eq!(base, codegen_of(translator, &description), "deterministic");
+        let mut seen = std::collections::HashSet::from([base]);
+        for i in 0..translator.len() {
+            let edited = format!("{} ", translator[i]);
+            let mut t = translator.to_vec();
+            t[i] = &edited;
+            assert!(seen.insert(codegen_of(&t, &description)), "translator source {i} did not change it");
+        }
+        for i in 0..description.len() {
+            let edited = format!("{} ", description[i]);
+            let mut d = description.clone();
+            d[i] = &edited;
+            assert!(seen.insert(codegen_of(translator, &d)), "description source {i} did not change it");
+        }
+        // A source moved from one stream to the other is a change.
+        let mut t = translator.to_vec();
+        let moved = t.pop().unwrap();
+        let mut d = vec![moved];
+        d.extend(description.iter().copied());
+        assert!(seen.insert(codegen_of(&t, &d)));
+        // And through the identity.
+        let mut p = parts();
+        p.codegen = codegen_of(translator, &description);
+        let mut q = p.clone();
+        q.codegen = codegen_of(&t, &d);
+        assert_ne!(p.identity(), q.identity());
+        // The description's sources include the shader cache's own source,
+        // whose bytes are in its key (the key stream HOME-3015 checks).
+        assert!(DESCRIPTION_SOURCES.contains(&include_str!("../shader_cache.rs")));
+        assert!(DESCRIPTION_SOURCES.contains(&include_str!("host.rs")));
+        let distinct: std::collections::HashSet<&str> = DESCRIPTION_SOURCES.iter().copied().collect();
+        assert_eq!(distinct.len(), DESCRIPTION_SOURCES.len(), "no source listed twice");
+    }
+
+    #[test]
+    fn another_engines_manifest_is_checked_per_kind_before_it_passes_anything_over() {
+        // Not armed (this engine wrote it, or no manifest): the mode as set.
+        let c = Canary::new();
+        for mode in [Mode::Off, Mode::On, Mode::Verify] {
+            assert_eq!(c.mode(mode, 0), mode);
+        }
+        assert!(!c.checked(0, false), "a check without a canary drops nothing");
+
+        let c = Canary::new();
+        c.arm();
+        for kind in 0..KINDS.len() {
+            assert_eq!(c.mode(Mode::On, kind), Mode::Verify);
+        }
+        assert_eq!(c.mode(Mode::Off, 0), Mode::Off);
+        assert_eq!(c.mode(Mode::Verify, 0), Mode::Verify);
+        for n in 0..CANARY_PER_KIND {
+            assert_eq!(c.mode(Mode::On, 0), Mode::Verify, "after {n}");
+            assert!(!c.checked(0, true));
+        }
+        // Compute is trusted; the other kinds are still checked.
+        assert_eq!(c.mode(Mode::On, 0), Mode::On);
+        assert_eq!(c.mode(Mode::On, 1), Mode::Verify);
+        assert_eq!(c.mode(Mode::On, 2), Mode::Verify);
+        // One wrong name drops it for every kind, said once.
+        assert!(c.checked(2, false));
+        assert!(!c.checked(1, false));
+        for kind in 0..KINDS.len() {
+            assert_eq!(c.mode(Mode::On, kind), Mode::Off);
+        }
+        assert_eq!(kind_index("compute"), 0);
+        assert_eq!(kind_index("graphics"), 1);
+        assert_eq!(kind_index("mesh"), 2);
     }
 }
