@@ -5427,7 +5427,7 @@ void main(float4 pos : SV_Position) {
     /// The bindings of a translated program from its `{:#?}` print
     /// (`<stage>.host.txt` of a replay case) and its DXIL.
     fn printed_host(text: &str, dxil: Vec<u8>) -> larp_shader::emit::HostShader {
-        let p = Printed::parse(text.split("\n(dxil").next().unwrap_or(text).trim_start_matches("HostShader"));
+        let p = Printed::parse(text.split("\n(dxil").next().unwrap_or(text));
         let bytes = |name: &str| p.field(name).list().iter().map(Printed::num::<u8>).collect::<Vec<u8>>();
         let stage = match p.field("stage") {
             Printed::Word(w) => match w.as_str() {
