@@ -35,13 +35,24 @@ Exactness tiers (``--tier``; HOME-3054's classes, HOME-3061's thresholds):
   typeless targets, depth twins, anything whose format is unknown) must
   match. Float/unorm colour targets and the picture may differ; the picture
   must pass perc-verify (PASS; REVIEW goes to Rachel's eyes; FAIL never
-  ships). An exact piece that first differs after a colour target differed
-  is reported as propagated (REVIEW), one that differs first FAILs; depth
-  and depth twins FAIL always (geometry).
+  ships). Depth and depth twins FAIL always (geometry). HOME-3054's rulings
+  (2026-12-10): an exact piece may differ only as propagation, i.e. its
+  writer read something that already differed (REVIEW); otherwise it is a
+  translator bug (FAIL). Until the tape gives per-pass read sets, order
+  stands in (an exact piece first differing after a colour target did) and
+  is marked ``propagated-unproven``. Temporal feedback: over the frames,
+  the picture's error must plateau (perc-verify's drift test: sustained
+  growth FAILs; a plateau needs >= 60 frames to be judged).
 - ``fix``: a correctness fix is meant to change output. Nothing is gated on
   equality; the report says what changed, where it first changed (pass,
   draw) and how much. FAIL only on new NaN/Inf in the picture, or when the
   base replay is not deterministic.
+
+Trivial pictures (HOME-3048 / captain, 2026-12-11): a frame whose picture on
+either side is at least 99% black (r=g=b=0) or has a mean Rec.709 luminance
+under 2.0 of 255 (``larp_gpu::replay::png::{ZERO_SHARE, DARK_MEAN}``) is
+TRIVIAL, never EXACT or PASS: black on black proves nothing. A frame whose
+picture could not be checked (no numpy/Pillow) is INCONCLUSIVE at best.
 
 Game data stays where the plays are: this writes metrics (JSON, CSV, MD) and,
 with ``--maps``, heatmaps beside them; neither goes to git.
@@ -308,6 +319,52 @@ def dump_meta(run: Path, frame: int, key: tuple) -> dict | None:
     return json.loads(p.read_text()) if p.is_file() else None
 
 
+ZERO_SHARE = 0.99
+DARK_MEAN = 2.0
+
+
+def trivial_rgb(px) -> str | None:
+    """``larp_gpu::replay::png::Image::trivial`` on an (h, w, >=3) uint8 array."""
+    import numpy as np
+
+    rgb = np.asarray(px)[..., :3].astype(np.float64)
+    n = rgb.shape[0] * rgb.shape[1]
+    if n == 0:
+        return "no pixels"
+    share = float((rgb == 0).all(-1).sum()) / n
+    mean = float((rgb @ np.array([0.2126, 0.7152, 0.0722])).sum()) / n
+    if share >= ZERO_SHARE:
+        return f"{share * 100:.2f}% of its pixels black"
+    if mean < DARK_MEAN:
+        return f"mean luminance {mean:.2f} of 255"
+    return None
+
+
+def picture_trivial(run: Path, frame: int) -> tuple[str, str | None]:
+    """(``trivial`` | ``ok`` | ``none`` | ``unchecked``, why) for the run's ``present/<frame>.png``."""
+    p = run / "present" / f"{frame:06}.png"
+    if not p.is_file():
+        return "none", None
+    try:
+        try:
+            from PIL import Image as PImage
+            import numpy as np
+
+            px = np.asarray(PImage.open(p).convert("RGB"))
+        except ImportError:
+            sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "perc-verify"))
+            import perc_verify as pv  # noqa: E402
+
+            img = pv.read_png(p)
+            if img.codes is None or img.kind != "sdr8":
+                return "unchecked", f"{p.name}: not an 8-bit picture"
+            px = img.codes
+        why = trivial_rgb(px)
+    except ImportError as e:
+        return "unchecked", f"no numpy ({e})"
+    return ("trivial", why) if why else ("ok", None)
+
+
 def piece_class(key: tuple, meta: dict | None) -> str:
     """``picture``, ``colour`` (may differ under the perceptual tier), ``depth`` (geometry: never),
     or ``exact``."""
@@ -411,7 +468,7 @@ def verdict(args) -> dict:
     probe = compare_runs(Path(args.probe_a), Path(args.probe_b)) if args.probe_a and args.probe_b else None
     bis = json.loads(Path(args.bisect).read_text()) if args.bisect and Path(args.bisect).is_file() else None
     worst = "EXACT"
-    rank = {"EXACT": 0, "PASS": 1, "CHANGED": 1, "REVIEW": 2, "INCONCLUSIVE": 3, "FAIL": 4}
+    rank = {"EXACT": 0, "PASS": 1, "CHANGED": 1, "REVIEW": 2, "INCONCLUSIVE": 3, "TRIVIAL": 4, "FAIL": 4}
     rows = []
     for fr, f in sorted(cmp["frames"].items()):
         fv: dict = {"state": f["state"], "picture": f.get("picture")}
@@ -425,6 +482,16 @@ def verdict(args) -> dict:
             roots = ([base] + ([Path(args.probe_a)] if args.probe_a else []),
                      [cand] + ([Path(args.probe_b)] if args.probe_b else []))
             fv.update(frame_verdict(fr, f, roots, base, cand, tier, out, args.maps, probe))
+        sides = {"base": picture_trivial(base, fr), "cand": picture_trivial(cand, fr)}
+        fv["picture_check"] = {k: v[0] for k, v in sides.items()}
+        triv = [f"{k} picture: {v[1]}" for k, v in sides.items() if v[0] == "trivial"]
+        unchecked = [f"{k} picture unchecked: {v[1]}" for k, v in sides.items() if v[0] == "unchecked"]
+        if triv and fv["verdict"] != "FAIL":
+            fv["verdict"], fv["why"] = "TRIVIAL", triv + list(fv.get("why", []))
+        elif triv:
+            fv["why"] = triv + list(fv["why"])
+        elif unchecked and fv["verdict"] in ("EXACT", "PASS", "CHANGED"):
+            fv["verdict"], fv["why"] = "INCONCLUSIVE", unchecked + list(fv.get("why", []))
         if bis and bis.get("frame") == fr:
             fv["first_difference"] = {"checkpoint": bis.get("first_checkpoint"), "submission": bis.get("submission"),
                                       "result": bis.get("result"), "steps": len(bis.get("steps", []))}
@@ -436,6 +503,10 @@ def verdict(args) -> dict:
                      **{k: pic.get(k) for k in ("pixels_changed", "flip_mean", "flip_p99", "flip_max",
                                                 "pq_codes_max", "pq_codes_p999", "nits_abs_max", "new_nonfinite",
                                                 "geometry_shift_tiles", "verdict")}})
+    if tier == "perceptual":
+        rep["temporal"] = temporal(rep["frames"])
+        if rep["temporal"].get("drift"):
+            worst = "FAIL"
     rep["verdict"] = worst
     (out / "verdict.json").write_text(json.dumps(rep, indent=1, default=str))
     with (out / "frames.csv").open("w", newline="") as fh:
@@ -502,7 +573,7 @@ def frame_verdict(fr: int, f: dict, roots: tuple[list[Path], list[Path]], base: 
                 at = pos.get(first_seen.get(k), None)
                 if colour_first is None or at is None or at <= colour_first:
                     exact_first.append(k)
-            r["propagated"] = [key_str(k) for k in classes["exact"] if k not in exact_first]
+            r["propagated_unproven"] = [key_str(k) for k in classes["exact"] if k not in exact_first]
         elif classes["exact"]:
             exact_first = classes["exact"]
         if exact_first:
@@ -514,15 +585,38 @@ def frame_verdict(fr: int, f: dict, roots: tuple[list[Path], list[Path]], base: 
             r["verdict"] = "FAIL"
         elif pv == "FAIL":
             r["verdict"], why = "FAIL", list(pm.get("reasons", []))
-        elif pv == "REVIEW" or r.get("propagated"):
+        elif pv == "REVIEW" or r.get("propagated_unproven"):
             r["verdict"] = "REVIEW"
             why += list(pm.get("reasons", []))
-            if r.get("propagated"):
-                why.append(f"exact pieces differ downstream of colour: {len(r['propagated'])}")
+            if r.get("propagated_unproven"):
+                why.append(f"propagated-unproven: exact pieces differ after colour did (order only, no read sets): "
+                           f"{len(r['propagated_unproven'])}")
         else:
             r["verdict"] = "PASS"
     r["why"] = why
     return r
+
+
+PLATEAU_FRAMES = 60
+
+
+def temporal(frames: dict) -> dict:
+    """The picture's error over the frames (an EXACT frame is 0): sustained growth means compounding
+    temporal feedback (FAIL); a plateau is judged only over >= 60 frames."""
+    rows = [{"flip_mean": (f.get("picture_metrics") or {}).get("flip_mean", 0.0) or 0.0}
+            for _, f in sorted(frames.items(), key=lambda x: int(x[0]))]
+    if len(rows) < 4 or not any(r["flip_mean"] for r in rows):
+        return {"frames": len(rows), "judged": False, "note": "no picture error to follow"}
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "perc-verify"))
+    try:
+        import perc_verify as pv  # noqa: E402  (HOME-3061)
+    except ImportError as e:
+        return {"frames": len(rows), "judged": False, "note": f"no numpy: {e}"}
+    d = pv.drift(rows)
+    d["judged"] = bool(d["drift"]) or len(rows) >= PLATEAU_FRAMES
+    if not d["judged"]:
+        d["note"] = f"no growth seen, but a plateau needs >= {PLATEAU_FRAMES} frames"
+    return d
 
 
 def render_md(rep: dict) -> str:
@@ -555,6 +649,10 @@ def render_md(rep: dict) -> str:
             where = str(fd["checkpoint"])
         L.append(f"| {fr} | {f['verdict']} | {nd} | {f.get('picture') or '-'} | {flip} | "
                  f"{pm.get('pq_codes_max', '-') if pm else '-'} | {pm.get('nits_abs_max', '-') if pm else '-'} | {where} |")
+    t = rep.get("temporal")
+    if t:
+        L += ["", f"Temporal (picture error over frames): drift={t.get('drift')} judged={t.get('judged')} "
+                  f"rho={t.get('spearman_rho', '-')} growth={t.get('growth', '-')} {t.get('note', '')}"]
     bad = {fr: f["why"] for fr, f in rep["frames"].items() if f.get("why")}
     if bad:
         L += ["", "## Why"] + [f"- frame {fr}: " + "; ".join(map(str, w)) for fr, w in bad.items()]
@@ -562,7 +660,7 @@ def render_md(rep: dict) -> str:
 
 
 def summary(root: Path) -> dict:
-    rank = {"EXACT": 0, "PASS": 1, "CHANGED": 1, "REVIEW": 2, "INCONCLUSIVE": 3, "FAIL": 4}
+    rank = {"EXACT": 0, "PASS": 1, "CHANGED": 1, "REVIEW": 2, "INCONCLUSIVE": 3, "TRIVIAL": 4, "FAIL": 4}
     caps = {}
     for v in sorted(root.glob("*/verdict/verdict.json")):
         r = json.loads(v.read_text())

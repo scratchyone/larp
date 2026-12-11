@@ -245,7 +245,7 @@ class Pictures(unittest.TestCase):
         r = oracle.verdict(Args(base=str(a), cand=str(b), tier="perceptual", out=str(self.root / "v"),
                                 probe_a=str(a), probe_b=str(b)))
         self.assertEqual(r["frames"][1]["verdict"], "REVIEW", r["frames"][1])
-        self.assertEqual(r["frames"][1]["propagated"], ["buffer:0x1000:0:0x0"])
+        self.assertEqual(r["frames"][1]["propagated_unproven"], ["buffer:0x1000:0:0x0"])
         up = ({(1, "s0000"): {RT: "r", BUF: "b"}}, {(1, "s0000"): {RT: "X", BUF: "Y"}})
         for f in ("checkpoints.tsv",):
             (a / f).unlink()
@@ -255,6 +255,67 @@ class Pictures(unittest.TestCase):
         r = oracle.verdict(Args(base=str(a), cand=str(b), tier="perceptual", out=str(self.root / "v2"),
                                 probe_a=str(a), probe_b=str(b)))
         self.assertEqual(r["frames"][1]["verdict"], "FAIL")
+
+    def test_growing_picture_error_over_frames_is_compounding_feedback(self):
+        fa, fb = {}, {}
+        for f in range(8):
+            fa[f] = {PIC: "p%d" % f}
+            fb[f] = {PIC: "q%d" % f}
+        a, b = make_run(self.root, "a", fa), make_run(self.root, "b", fb)
+        for f in range(8):
+            px = self.px.copy()
+            px[8:40, 8:40] *= 1 + 0.004 * 1.6 ** f
+            write_present(a, f, self.px)
+            write_present(b, f, px)
+        r = oracle.verdict(Args(base=str(a), cand=str(b), tier="perceptual", out=str(self.root / "v")))
+        self.assertTrue(r["temporal"]["drift"], r["temporal"])
+        self.assertEqual(r["verdict"], "FAIL")
+
+
+
+@unittest.skipUnless(HAVE_FLIP, "numpy + Pillow")
+class Trivial(unittest.TestCase):
+    """HOME-3048's rule: black (or nearly black) on black is TRIVIAL, never EXACT."""
+
+    def setUp(self):
+        self.t = tempfile.TemporaryDirectory()
+        self.root = Path(self.t.name)
+
+    def tearDown(self):
+        self.t.cleanup()
+
+    def test_the_same_cases_as_larp_gpu_png_trivial(self):
+        img = lambda px: np.array([px], np.uint8)  # noqa: E731
+        self.assertIsNotNone(oracle.trivial_rgb(img([[0, 0, 0]] * 100)))
+        mostly = [[0, 0, 0]] * 100
+        mostly[0] = [255, 255, 255]
+        self.assertIsNotNone(oracle.trivial_rgb(img(mostly)))
+        self.assertIsNotNone(oracle.trivial_rgb(img([[1, 1, 1]] * 100)))
+        self.assertIsNone(oracle.trivial_rgb(img([[i, (i * 2) % 256, 200] for i in range(100)])))
+
+    def pngs(self, px_a, px_b):
+        from PIL import Image as PImage
+
+        fr = {1: {BUF: "a", PIC: "p"}}
+        a, b = make_run(self.root, "a", fr), make_run(self.root, "b", fr)
+        PImage.fromarray(px_a).save(a / "present" / "000001.png")
+        PImage.fromarray(px_b).save(b / "present" / "000001.png")
+        return a, b
+
+    def test_black_on_black_is_trivial_not_exact(self):
+        black = np.zeros((32, 48, 3), np.uint8)
+        a, b = self.pngs(black, black)
+        r = oracle.verdict(Args(base=str(a), cand=str(b), tier="exact", out=str(self.root / "v")))
+        self.assertEqual(r["frames"][1]["verdict"], "TRIVIAL")
+        self.assertEqual(r["verdict"], "TRIVIAL")
+
+    def test_a_real_picture_on_both_sides_is_exact(self):
+        rng = np.random.default_rng(3)
+        px = rng.integers(10, 250, (32, 48, 3), dtype=np.uint8)
+        a, b = self.pngs(px, px)
+        r = oracle.verdict(Args(base=str(a), cand=str(b), tier="exact", out=str(self.root / "v")))
+        self.assertEqual(r["frames"][1]["verdict"], "EXACT")
+        self.assertEqual(r["frames"][1]["picture_check"], {"base": "ok", "cand": "ok"})
 
 
 if __name__ == "__main__":

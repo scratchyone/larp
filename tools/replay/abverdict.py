@@ -27,6 +27,12 @@ its mean over the frames it timed. Per-frame tables follow (frame totals
 by queue, and the largest per-frame per-pass changes); the JSON holds
 every key.
 
+A trivial picture never counts as equal (HOME-3048's rule, the constants of
+larp_gpu::replay::png): a frame's picture (present/<frame>.png) that is at
+least ZERO_SHARE black (r=g=b=0) or has a mean Rec.709 luminance under
+DARK_MEAN (0..255) on either side of a compare makes that compare TRIVIAL,
+not equal; the summary line counts those frames.
+
 Exit status: 0 the verdict was written, 1 bad input.
 """
 
@@ -39,11 +45,15 @@ import math
 import os
 import re
 import statistics
+import struct
 import sys
+import zlib
 
 HEADER = ["frame", "repeat", "queue", "list", "pass", "name", "calls", "begin_us", "end_us", "ms"]
 PRESENT_KIND = 0xFFFF
 NONE_PASS = "(none)"
+ZERO_SHARE = 0.99
+DARK_MEAN = 2.0
 ALL_PASSES = "(all)"
 
 
@@ -124,6 +134,84 @@ def oracle_digests(root):
             h.update(("%s\n" % "\t".join(str(x) for x in k)).encode())
         state[frame] = (h.hexdigest(), len(keys))
     return state, present
+
+
+def png_rgb(path):
+    """(width, height, channels, pixel bytes) of an 8-bit RGB/RGBA PNG, as
+    larp writes them; Pillow when present, else a plain decoder."""
+    try:
+        from PIL import Image
+
+        im = Image.open(path).convert("RGB")
+        return im.width, im.height, 3, im.tobytes()
+    except ImportError:
+        pass
+    with open(path, "rb") as fh:
+        b = fh.read()
+    if b[:8] != b"\x89PNG\r\n\x1a\n":
+        raise ValueError("%s: not a PNG" % path)
+    at, idat, head = 8, bytearray(), None
+    while at < len(b):
+        n = struct.unpack_from(">I", b, at)[0]
+        kind, data = b[at + 4:at + 8], b[at + 8:at + 8 + n]
+        if kind == b"IHDR":
+            head = struct.unpack(">IIBBBBB", data)
+        elif kind == b"IDAT":
+            idat += data
+        at += 12 + n
+    w, h, depth, ctype, _, _, interlace = head
+    if depth != 8 or ctype not in (2, 6) or interlace:
+        raise ValueError("%s: only 8-bit RGB/RGBA, not interlaced" % path)
+    ch = 3 if ctype == 2 else 4
+    stride = w * ch
+    raw = zlib.decompress(bytes(idat))
+    out = bytearray(stride * h)
+    prev = bytearray(stride)
+    for y in range(h):
+        f = raw[y * (stride + 1)]
+        line = bytearray(raw[y * (stride + 1) + 1:(y + 1) * (stride + 1)])
+        if f == 1:
+            for x in range(ch, stride):
+                line[x] = (line[x] + line[x - ch]) & 0xFF
+        elif f == 2:
+            line = bytearray((u + p) & 0xFF for u, p in zip(line, prev))
+        elif f == 3:
+            for x in range(stride):
+                a = line[x - ch] if x >= ch else 0
+                line[x] = (line[x] + ((a + prev[x]) >> 1)) & 0xFF
+        elif f == 4:
+            for x in range(stride):
+                a = line[x - ch] if x >= ch else 0
+                c = prev[x - ch] if x >= ch else 0
+                up = prev[x]
+                pa, pb, pc = abs(up - c), abs(a - c), abs(a + up - 2 * c)
+                line[x] = (line[x] + (a if pa <= pb and pa <= pc else (up if pb <= pc else c))) & 0xFF
+        out[y * stride:(y + 1) * stride] = line
+        prev = line
+    return w, h, ch, bytes(out)
+
+
+def trivial(path):
+    """Why the picture at `path` is trivial (larp_gpu::replay::png::Image::
+    trivial), or None; None too when there is no such file."""
+    if not os.path.isfile(path):
+        return None
+    w, h, ch, px = png_rgb(path)
+    n = w * h
+    if n == 0:
+        return "no pixels"
+    zero, luma = 0, 0.0
+    r, g, b = px[0::ch], px[1::ch], px[2::ch]
+    for x, y, z in zip(r, g, b):
+        if not (x or y or z):
+            zero += 1
+        luma += 0.2126 * x + 0.7152 * y + 0.0722 * z
+    share, mean = zero / n, luma / n
+    if share >= ZERO_SHARE:
+        return "%.2f%% of its pixels black" % (share * 100)
+    if mean < DARK_MEAN:
+        return "mean luminance %.2f of 255" % mean
+    return None
 
 
 def present_hashes(root):
@@ -327,8 +415,22 @@ def equality(runs_a, runs_b, golden):
             frames |= set(st)
     frames |= set(g_state) | set(g_present)
     rows = []
+
+    def pic_path(root, f):
+        return os.path.join(root, "present", "%06d.png" % f)
+
     for f in sorted(frames):
         row = {"frame": f}
+        # Pictures are decoded only where a compare would say equal (the plain
+        # decoder is slow on 4K frames without Pillow).
+        roots = {"a": runs_a[0]["dir"] if runs_a else None, "b": runs_b[0]["dir"] if runs_b else None, "golden": golden}
+        seen = {}
+
+        def triv(side):
+            if side not in seen:
+                seen[side] = trivial(pic_path(roots[side], f)) if roots[side] else None
+                row["%s_trivial" % side] = seen[side]
+            return seen[side]
         for arm in sides:
             pics = {h for ph in pres[arm] for (fr, _), h in ph.items() if fr == f}
             sts = {st[f][0] for st in state[arm] if f in st}
@@ -337,21 +439,33 @@ def equality(runs_a, runs_b, golden):
         fa, fb = first_of("A").get(f), first_of("B").get(f)
         sa = state["A"][0].get(f, (None, 0))[0] if state["A"] else None
         sb = state["B"][0].get(f, (None, 0))[0] if state["B"] else None
-        row["present_a_eq_b"] = None if fa is None or fb is None else fa == fb
-        row["state_a_eq_b"] = None if sa is None or sb is None else sa == sb
+        def eq(x, y, *sides):
+            # A compare with a trivial picture on either side is never equal.
+            if x is None or y is None:
+                return None
+            if x != y:
+                return False
+            return "trivial" if any([triv(s_) for s_ in sides]) else True
+
+        row["present_a_eq_b"] = eq(fa, fb, "a", "b")
+        row["state_a_eq_b"] = eq(sa, sb, "a", "b")
         if golden:
             gp, gs = g_present.get(f), g_state.get(f, (None, 0))[0]
-            row["present_a_eq_golden"] = None if fa is None or gp is None else fa == gp
-            row["present_b_eq_golden"] = None if fb is None or gp is None else fb == gp
-            row["state_a_eq_golden"] = None if sa is None or gs is None else sa == gs
-            row["state_b_eq_golden"] = None if sb is None or gs is None else sb == gs
+            row["present_a_eq_golden"] = eq(fa, gp, "a", "golden")
+            row["present_b_eq_golden"] = eq(fb, gp, "b", "golden")
+            row["state_a_eq_golden"] = eq(sa, gs, "a", "golden")
+            row["state_b_eq_golden"] = eq(sb, gs, "b", "golden")
         rows.append(row)
     return rows
 
 
 def count(rows, key):
     vals = [r[key] for r in rows if r.get(key) is not None]
-    return {"equal": sum(1 for v in vals if v), "different": sum(1 for v in vals if not v), "frames": len(vals)}
+    out = {"equal": sum(1 for v in vals if v is True), "different": sum(1 for v in vals if v is False), "frames": len(vals)}
+    trivial_n = sum(1 for v in vals if v == "trivial")
+    if trivial_n:
+        out["trivial"] = trivial_n
+    return out
 
 
 def diff_summary(report_path):
@@ -469,6 +583,7 @@ def verdict(runs_a, runs_b, diffs, golden, alpha, min_ms, top, runs_in_order=Non
         "frame_span": [dict(frame=f, **c) for f, c in spans.items()],
         "frame_pass": [dict(frame=k[0], queue=k[1], pass_=k[2], **c) for k, c in per_pass.items()],
         "significant_passes": len(sig),
+        "trivial_frames": sum(1 for r in eq if r.get("a_trivial") or r.get("b_trivial") or r.get("golden_trivial")),
         "equality": {"summary": eq_summary, "nondeterministic_frames": nondet, "frames": eq},
         "replay_diff": diff_results,
         "runs": [{"id": r.get("id"), "arm": r.get("arm"), "exit": r.get("exit"), "wall_s": r.get("wall_s"),
@@ -572,15 +687,15 @@ def markdown(v, title, top):
 
     w("## Output equality")
     w("")
-    w("| compare | frames equal | frames different | frames compared |")
-    w("|---|---:|---:|---:|")
+    w("| compare | frames equal | frames different | frames TRIVIAL (never equal) | frames compared |")
+    w("|---|---:|---:|---:|---:|")
     names = {"present_a_eq_b": "present A vs B", "state_a_eq_b": "card state A vs B",
              "present_a_eq_golden": "present A vs golden", "present_b_eq_golden": "present B vs golden",
              "state_a_eq_golden": "card state A vs golden", "state_b_eq_golden": "card state B vs golden"}
     for k, label in names.items():
         s = v["equality"]["summary"][k]
         if s["frames"]:
-            w("| %s | %d | %d | %d |" % (label, s["equal"], s["different"], s["frames"]))
+            w("| %s | %d | %d | %d | %d |" % (label, s["equal"], s["different"], s.get("trivial", 0), s["frames"]))
     nd = v["equality"]["nondeterministic_frames"]
     w("")
     w("Frames whose output differs between repeats of the same arm: A %d, B %d." % (nd["A"], nd["B"]))
@@ -681,7 +796,8 @@ def main(argv=None):
         with open(js_path, "w", encoding="utf-8") as f:
             f.write(to_json(v))
     sig = v["significant_passes"]
-    print("abverdict: %s, %d significant pass changes; %s" % ("VALID" if v["valid"] else "NOT VALID", sig, md_path or "stdout"),
+    triv = ", %d TRIVIAL frames" % v["trivial_frames"] if v["trivial_frames"] else ""
+    print("abverdict: %s, %d significant pass changes%s; %s" % ("VALID" if v["valid"] else "NOT VALID", sig, triv, md_path or "stdout"),
           file=sys.stderr)
     return 0
 

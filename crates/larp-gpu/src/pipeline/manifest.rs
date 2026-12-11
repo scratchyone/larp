@@ -76,8 +76,9 @@ const RUNTIME_ONLY: [&str; 22] = [
     "LARP_REPLAY_PACK",
 ];
 /// Nor do those with these prefixes (the bench routes move the player and
-/// the clock, never a pipeline).
-const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_BENCH_"];
+/// the clock, never a pipeline; the replay lab's capture, play and probe
+/// switches say what is recorded, played or hashed, never a pipeline).
+const RUNTIME_ONLY_PREFIXES: [&str; 4] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_BENCH_", "LARP_REPLAY_"];
 /// Nor do these folders and files, which say where larp keeps or finds
 /// things outside the title's pipelines: its data, the blobs' folder (which
 /// is in the identity as the folder itself), captures, the input script,
@@ -780,6 +781,9 @@ mod tests {
             ("LARP_BENCH_ROUTE", "reflections"),
             ("LARP_BENCH_SCENE_FILE", "D:\\scenes\\mine.ini"),
             ("LARP_BENCH_FRAME_LOCK", "60"),
+            ("LARP_REPLAY_CHECKPOINTS", "8"),
+            ("LARP_REPLAY_CUT", "100:3,200:0"),
+            ("LARP_REPLAY_TRIM", "1"),
         ] {
             let mut recording = base.clone();
             recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));

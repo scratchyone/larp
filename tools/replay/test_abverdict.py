@@ -48,6 +48,36 @@ def write_run(d, frames, cost, repeat=0, golden_state=None, present=None):
             fh.write("%d\t%d\t1920\t1080\t%s\n" % (f, repeat, pic(f)))
 
 
+def write_png(path, rows, filters=None):
+    """An 8-bit RGB PNG of `rows` (lists of (r, g, b)), each row with its filter (default None)."""
+    import struct
+    import zlib
+
+    h, w = len(rows), len(rows[0])
+    raw, prev = bytearray(), bytes(w * 3)
+    for y, row in enumerate(rows):
+        cur = bytes(c for p in row for c in p)
+        f = filters[y] if filters else 0
+        out = bytearray()
+        for x in range(w * 3):
+            a = cur[x - 3] if x >= 3 else 0
+            b = prev[x]
+            c = prev[x - 3] if x >= 3 else 0
+            pa, pb, pc = abs(b - c), abs(a - c), abs(a + b - 2 * c)
+            pred = [0, a, b, (a + b) >> 1, a if pa <= pb and pa <= pc else (b if pb <= pc else c)][f]
+            out.append((cur[x] - pred) & 0xFF)
+        raw += bytes([f]) + out
+        prev = cur
+
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as fh:
+        fh.write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+                 + chunk(b"IDAT", zlib.compress(bytes(raw))) + chunk(b"IEND", b""))
+
+
 class Verdict(unittest.TestCase):
     def setUp(self):
         self.root = tempfile.mkdtemp(prefix="abverdict-")
@@ -120,6 +150,58 @@ class Verdict(unittest.TestCase):
         self.assertEqual(s["present_b_eq_golden"]["different"], 1)
         self.assertEqual(s["state_b_eq_golden"], {"equal": 5, "different": 0, "frames": 5})
         self.assertEqual(v["equality"]["nondeterministic_frames"], {"A": 0, "B": 0})
+
+    def test_a_trivial_picture_is_never_equal(self):
+        """HOME-3048's rule (larp_gpu::replay::png): black on black is TRIVIAL, not equal."""
+        golden = os.path.join(self.root, "golden")
+        write_run(golden, range(1, 6), lambda f, q_, p: 1.0)
+        runs = self.runs(2, self.noisy(), self.noisy())
+        black = [[(0, 0, 0)] * 12 for _ in range(8)]
+        real = [[((x * 20) % 256, (y * 30) % 256, 200) for x in range(12)] for y in range(8)]
+        for d in [r["dir"] for r in runs] + [golden]:
+            write_png(os.path.join(d, "present", "000001.png"), black)
+            write_png(os.path.join(d, "present", "000002.png"), real)
+        a = [r for r in runs if r["arm"] == "A"]
+        b = [r for r in runs if r["arm"] == "B"]
+        v = av.verdict(a, b, [], golden, 0.05, 0.01, 40, runs)
+        rows = {r["frame"]: r for r in v["equality"]["frames"]}
+        self.assertEqual(rows[1]["present_a_eq_b"], "trivial")
+        self.assertEqual(rows[1]["state_a_eq_golden"], "trivial")
+        self.assertIs(rows[2]["present_a_eq_b"], True)
+        self.assertEqual(v["equality"]["summary"]["present_a_eq_b"]["trivial"], 1)
+        self.assertEqual(v["equality"]["summary"]["present_a_eq_b"]["equal"], 4)
+        self.assertEqual(v["trivial_frames"], 1)
+        self.assertIn("TRIVIAL", av.markdown(v, "t", 40))
+
+    def test_the_trivial_thresholds_are_larp_gpus(self):
+        path = os.path.join(self.root, "p.png")
+
+        def triv(px):
+            write_png(path, [px])
+            return av.trivial(path)
+
+        self.assertIsNotNone(triv([(0, 0, 0)] * 100))
+        self.assertIsNotNone(triv([(255, 255, 255)] + [(0, 0, 0)] * 99))
+        self.assertIsNotNone(triv([(1, 1, 1)] * 100))
+        self.assertIsNone(triv([(i, (i * 2) % 256, 200) for i in range(100)]))
+        self.assertIsNone(av.trivial(os.path.join(self.root, "missing.png")))
+
+    def test_the_plain_png_reader_undoes_every_filter(self):
+        rng = random.Random(3)
+        px = [[(rng.randrange(256), rng.randrange(256), rng.randrange(256)) for _ in range(9)] for _ in range(10)]
+        path = os.path.join(self.root, "f.png")
+        write_png(path, px, filters=[0, 1, 2, 3, 4, 4, 3, 2, 1, 0])
+        real_pil = sys.modules.get("PIL")
+        sys.modules["PIL"] = None  # the plain decoder, even where Pillow is installed
+        try:
+            w, h, ch, data = av.png_rgb(path)
+        finally:
+            if real_pil is None:
+                del sys.modules["PIL"]
+            else:
+                sys.modules["PIL"] = real_pil
+        self.assertEqual((w, h, ch), (9, 10, 3))
+        self.assertEqual(data, bytes(c for row in px for p in row for c in p))
 
     def test_an_arm_that_differs_from_itself_is_not_valid(self):
         runs = self.runs(2, self.noisy(), self.noisy())
