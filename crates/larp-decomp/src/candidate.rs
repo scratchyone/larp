@@ -145,7 +145,7 @@ impl EmitHook {
                 }
             }
             let mut refused = None;
-            if let Some(mode) = opt {
+            if let Some(mode) = opt.filter(|_| std::env::var_os("EMIT_NO_MIDIR").is_none()) {
                 let snap = br.snapshot();
                 let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| larp_midir::run(br, mode)));
                 match ran {
