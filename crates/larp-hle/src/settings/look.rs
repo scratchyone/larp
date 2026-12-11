@@ -1149,6 +1149,7 @@ fn gdi_paints() -> bool {
 fn probe_view() -> View {
     let word = String::new;
     View {
+        layout: ListLayout::new(&[], 0, 0.0),
         chinese: false,
         title: word(),
         tabs: vec![word()],

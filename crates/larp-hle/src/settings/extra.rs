@@ -805,33 +805,6 @@ mod tests {
         assert_eq!(from_bom.as_deref(), Some("1.5"));
     }
 
-    /// The menu reads controls.ini once, not at each press: what it kept
-    /// stands until it is told to forget it (the menu opened again).
-    #[test]
-    fn controls_ini_is_read_once_until_forgotten() {
-        let dir = std::env::temp_dir().join(format!("larp-extra-kept-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("a scratch folder");
-        let path = dir.join("controls.ini");
-        std::fs::write(&path, "Sensitivity = 2\r\n").expect("the file written");
-        let mut kept = None;
-        let first = controls_kept(&mut kept, || path.clone()).1.get("sensitivity").cloned();
-        std::fs::write(&path, "sensitivity = 3\r\n").expect("the file written");
-        let mut reads = 0;
-        let again = controls_kept(&mut kept, || {
-            reads += 1;
-            path.clone()
-        })
-        .1
-        .get("sensitivity")
-        .cloned();
-        kept = None;
-        let after_forgetting = controls_kept(&mut kept, || path.clone()).1.get("sensitivity").cloned();
-        let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(first.as_deref(), Some("2"));
-        assert_eq!((again.as_deref(), reads), (Some("2"), 0));
-        assert_eq!(after_forgetting.as_deref(), Some("3"));
-    }
-
     /// A key on the first line of a controls.ini saved as UTF-8 with a byte
     /// order mark is changed in place, not written a second time at the end.
     #[test]

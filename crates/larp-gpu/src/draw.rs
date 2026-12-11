@@ -11429,55 +11429,6 @@ mod tests {
         assert!(!state.tables_gone);
     }
 
-    #[test]
-    #[ignore = "microbenchmark: compares State::clear + reset vs clear_for_recycle + reset in release"]
-    fn bench_recycled_clean_reset() {
-        use std::hint::black_box;
-        use std::time::Instant;
-        use super::{Built, State};
-
-        const ITERS: usize = 50_000;
-        let pipe = 0x1234_usize as crate::object::This;
-
-        let make_warm_state = || {
-            let mut s = Box::<State>::default();
-            for slot in 0..8u32 {
-                s.set_table(true, slot, 0x1000 + u64::from(slot) * 0x100);
-                s.set_constants(true, slot, &[slot, slot + 1, slot + 2, slot + 3], 0);
-            }
-            for _ in 0..4 {
-                s.built_pool.push(Box::new(Built::default()));
-            }
-            s.clear();
-            s
-        };
-
-        let mut s_base = make_warm_state();
-        let t0 = Instant::now();
-        for _ in 0..ITERS {
-            s_base.clear();
-            s_base.reset(pipe);
-        }
-        let base_dt = t0.elapsed();
-        black_box(&s_base);
-
-        let mut s_opt = make_warm_state();
-        let t1 = Instant::now();
-        for _ in 0..ITERS {
-            s_opt.clear_for_recycle();
-            s_opt.reset(pipe);
-        }
-        let opt_dt = t1.elapsed();
-        black_box(&s_opt);
-
-        eprintln!(
-            "recycled_clean benchmark ({ITERS} cycles): baseline (2x clear)={:.2} us ({:.1} ns/cycle) | recycled_clean (1x clear)={:.2} us ({:.1} ns/cycle)",
-            base_dt.as_secs_f64() * 1e6,
-            base_dt.as_secs_f64() * 1e9 / ITERS as f64,
-            opt_dt.as_secs_f64() * 1e6,
-            opt_dt.as_secs_f64() * 1e9 / ITERS as f64,
-        );
-    }
 }
 
 fn map_hud_scissors_into(

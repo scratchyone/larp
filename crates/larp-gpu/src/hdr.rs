@@ -127,7 +127,7 @@ fn asked_on(value: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+mod ask_tests {
     use super::{
         HDR_ASKED, MAX_NITS_RANGE, PAPER_WHITE_RANGE, ask_hdr, asked_bits, asked_nits, asked_on, env_max_nits, env_paper_white,
         hdr_wanted, nits_wanted,

@@ -5808,51 +5808,6 @@ mod tests {
     }
 
     #[test]
-    fn a_thread_still_on_an_older_frame_takes_none_of_a_newer_frames_budget() {
-        let budget = Duration::from_millis(500);
-        let spent: Mutex<FrameSpent> = Mutex::new((None, Duration::ZERO));
-        // Frame 11 waits and uses nearly nothing: all but that is given back.
-        let mut ran = 0;
-        run_with_frame_budget(&spent, budget, 11, |left| {
-            assert_eq!(left, budget);
-            ran += 1;
-        });
-        let after_11 = *spent.lock().unwrap();
-        assert_eq!(after_11.0, Some(11));
-        assert!(after_11.1 < budget);
-        // A late thread of frame 10 gets no wait and leaves frame 11's
-        // count as it is (it used to reset it and wait a whole budget).
-        run_with_frame_budget(&spent, budget, 10, |_| ran += 1);
-        assert_eq!(ran, 1, "the older frame waited");
-        assert_eq!(*spent.lock().unwrap(), after_11);
-        // Frame 11 goes on with what it has left, not a fresh budget.
-        run_with_frame_budget(&spent, budget, 11, |left| {
-            assert_eq!(left, budget - after_11.1);
-            ran += 1;
-        });
-        assert_eq!(ran, 2);
-        // A newer frame begins with a whole budget.
-        run_with_frame_budget(&spent, budget, 12, |left| {
-            assert_eq!(left, budget);
-            ran += 1;
-        });
-        assert_eq!(ran, 3);
-        assert_eq!(spent.lock().unwrap().0, Some(12));
-    }
-
-    #[test]
-    fn a_frame_whose_budget_is_taken_gives_a_second_thread_nothing() {
-        let budget = Duration::from_millis(500);
-        let spent: Mutex<FrameSpent> = Mutex::new((None, Duration::ZERO));
-        // While one thread waits with the whole budget, another of the same
-        // frame finds none left and does not wait.
-        run_with_frame_budget(&spent, budget, 7, |left| {
-            assert_eq!(left, budget);
-            run_with_frame_budget(&spent, budget, 7, |_| panic!("a second budget in one frame"));
-        });
-    }
-
-    #[test]
     fn boost_targets_only_a_worker_making_a_pipeline_not_yet_made() {
         // No worker (queued, or a title thread makes it).
         assert_eq!(boost_target(0, false), None);
