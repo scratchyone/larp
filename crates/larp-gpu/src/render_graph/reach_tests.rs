@@ -282,12 +282,21 @@ fn corpus_refusals() {
     };
     let mut rows = String::new();
     let mut counts: std::collections::BTreeMap<(&str, &str), u32> = Default::default();
+    // `LARP_REACH_ONLY=<file>`: only the programs whose hash starts a line.
+    let only: Option<std::collections::HashSet<String>> = std::env::var("LARP_REACH_ONLY")
+        .ok()
+        .map(|f| std::fs::read_to_string(f).expect("only").lines().filter_map(|l| l.split('\t').next()).map(str::to_owned).collect());
     let mut at = 8;
     while at + 4 <= data.len() {
         let n = u32::from_le_bytes(data[at..at + 4].try_into().unwrap()) as usize;
         at += 4;
         let Some(c) = data.get(at..at + n) else { break };
         at += n;
+        if let Some(only) = &only
+            && !only.contains(&blake3::hash(c).to_hex()[..16])
+        {
+            continue;
+        }
         let compute = larp_shader::Container::parse(c)
             .ok()
             .and_then(|k| k.part(larp_shader::FourCC::DXIL).map(|p| larp_shader::native_programs(p.data)))
