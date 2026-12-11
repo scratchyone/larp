@@ -17252,6 +17252,11 @@ impl Meter {
         {
             crate::benchrec::frame(r);
         }
+        if let Some(r) = self.retro.newest()
+            && r.at_us == at_us
+        {
+            crate::hotab::frame(r);
+        }
         if crate::gpuprof::armed() {
             crate::gpuprof::keep_retro(self.retro.snapshot(at_us));
         }

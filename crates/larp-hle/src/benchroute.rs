@@ -212,6 +212,32 @@ const CLEAR_FOCUS: Native = Native {
 };
 const PATH_NATIVES: &[Native] = &[SET_ENTITY_VISIBLE, SET_FOCUS_POS_AND_VEL, CLEAR_FOCUS];
 
+/// What a hot A/B lap (`larp_core::hotab`) puts back at its start beyond the
+/// clock and weather: the traffic and pedestrians around its start cleared
+/// and filled again. Checked at install only with the session on; laps run
+/// without them (and say so) where one is not where 1.0.2.1 has it. From
+/// the NativeDB as for the others.
+const CLEAR_AREA: Native = Native {
+    name: "CLEAR_AREA",
+    id: 0x1588_2A4E_C477_D569,
+    rva: 0x3E8_2F40,
+};
+const INSTANTLY_FILL_PED_POPULATION: Native = Native {
+    name: "INSTANTLY_FILL_PED_POPULATION",
+    id: 0xF06B_837E_B8A6_338C,
+    rva: 0x4BC_F1D0,
+};
+const INSTANTLY_FILL_VEHICLE_POPULATION: Native = Native {
+    name: "INSTANTLY_FILL_VEHICLE_POPULATION",
+    id: 0xCFD9_4ED0_E00F_F24B,
+    rva: 0x4A8_8660,
+};
+const LAP_NATIVES: &[Native] = &[CLEAR_AREA, INSTANTLY_FILL_PED_POPULATION, INSTANTLY_FILL_VEHICLE_POPULATION];
+/// The radius a hot lap clears around its start (m).
+const LAP_CLEAR_RADIUS: f32 = 1500.0;
+/// [`LAP_NATIVES`] are where 1.0.2.1 has them.
+static LAP_NATIVES_OK: AtomicBool = AtomicBool::new(false);
+
 const CAMERA_NATIVES: &[Native] = &[
     CREATE_CAMERA,
     DOES_CAM_EXIST,
@@ -1195,6 +1221,26 @@ struct Flight {
     swept: bool,
     /// A path camera's last eye, for the streaming focus's velocity.
     eye: Option<(f32, f32, f32)>,
+    /// Hot A/B laps (`larp_core::hotab`), once the session is on.
+    hot: Option<HotLap>,
+    /// A hot lap was asked for: the world is put back this step.
+    reset_world: bool,
+}
+
+/// The hot A/B session's laps: the lap asked for last (none: the flight
+/// goes on as usual until the first) and where in it the flight is.
+struct HotLap {
+    lap: Option<larp_core::hotab::Lap>,
+    phase: LapPhase,
+}
+
+enum LapPhase {
+    /// Held at the lap's start for this many more frames.
+    Settle(u32),
+    /// Flying it since this game frame.
+    Fly(i64),
+    /// Done: held at its start until the next.
+    Hold,
 }
 
 /// A scene's script camera while the flight runs.
@@ -1659,6 +1705,8 @@ fn start_flight(scene: &'static Scene, mover: Entity, frame: i64) -> Step<Flight
         clock: None,
         swept: false,
         eye: None,
+        hot: None,
+        reset_world: false,
     })
 }
 
@@ -1677,7 +1725,7 @@ impl Flight {
                 now.duration_since(self.last).as_secs_f32(),
             ),
         };
-        let t = hold().or(scene.hold).unwrap_or(elapsed);
+        let t = self.hot_lap(frame).or(hold()).or(scene.hold).unwrap_or(elapsed);
         if empty() {
             for n in [
                 PED_DENSITY,
@@ -1747,6 +1795,12 @@ impl Flight {
             call(SET_ENTITY_HEADING, &[e.0[0], e.0[1], f(heading)])?;
             call(SET_CAM_RELATIVE, &[f(relative), f(pitch)])?;
         }
+        if std::mem::take(&mut self.reset_world) {
+            self.put_world_back((x, y, z))?;
+        }
+        if self.hot.is_some() {
+            larp_core::hotab::route_at(t, frame);
+        }
         if let Some(lapse) = scene.cinema.timelapse {
             let now = scene.clock_at(t);
             if self.clock != Some(now) {
@@ -1782,6 +1836,76 @@ impl Flight {
                 tracing::info!("bench route: {}: lap {} at {t:.0} s", scene.name, pose.laps);
             }
         }
+        Ok(())
+    }
+
+    /// The hot A/B session's lap (`larp_core::hotab`): the route's time
+    /// this frame while a lap is asked, settles, flies or holds; `None`
+    /// without the session, without a frame lock, or before the first lap.
+    fn hot_lap(&mut self, frame: i64) -> Option<f32> {
+        let fps = frame_lock()?;
+        if !larp_core::hotab::active() {
+            return None;
+        }
+        if self.hot.is_none() {
+            larp_core::hotab::route_ready(true);
+            self.hot = Some(HotLap { lap: None, phase: LapPhase::Hold });
+        }
+        if let Some(lap) = larp_core::hotab::take_lap() {
+            tracing::info!(
+                game_frame = frame,
+                "bench route: {}: hot lap {}: {:.1} s to {:.1} s of the route, after {} frames held at its start",
+                self.scene.name,
+                lap.label,
+                lap.from_s,
+                lap.from_s + lap.len_s,
+                lap.settle
+            );
+            // What carries over from frame to frame starts again.
+            (self.ground, self.eye, self.reset_world) = (None, None, true);
+            let hot = self.hot.as_mut()?;
+            hot.phase = LapPhase::Settle(lap.settle);
+            hot.lap = Some(lap);
+        }
+        let hot = self.hot.as_mut()?;
+        let (from, len) = hot.lap.as_ref().map(|l| (l.from_s, l.len_s))?;
+        let frames = (len * fps).round().max(1.0) as i64;
+        Some(match &mut hot.phase {
+            LapPhase::Settle(0) => {
+                hot.phase = LapPhase::Fly(frame);
+                larp_core::hotab::lap_began();
+                from
+            }
+            LapPhase::Settle(left) => {
+                *left -= 1;
+                from
+            }
+            LapPhase::Fly(start) if frame - *start >= frames => {
+                hot.phase = LapPhase::Hold;
+                larp_core::hotab::lap_ended();
+                from + len
+            }
+            LapPhase::Fly(start) => from + (frame - *start) as f32 / fps,
+            LapPhase::Hold => from,
+        })
+    }
+
+    /// A hot lap's start: the seeded streams and the C runtime's `rand`
+    /// started again, the clock and weather pinned again, and the traffic
+    /// and pedestrians around `at` cleared and filled again.
+    fn put_world_back(&self, at: (f32, f32, f32)) -> Step<()> {
+        let seeds = crate::modules::benchseed::restart_for_lap();
+        fix_time_and_weather(self.scene)?;
+        let traffic = if LAP_NATIVES_OK.load(Relaxed) {
+            let v = vector(at.0, at.1, at.2);
+            call(CLEAR_AREA, &[v[0], v[1], f(LAP_CLEAR_RADIUS), int(0)])?;
+            call(INSTANTLY_FILL_PED_POPULATION, &[])?;
+            call(INSTANTLY_FILL_VEHICLE_POPULATION, &[])?;
+            format!("traffic and pedestrians within {LAP_CLEAR_RADIUS:.0} m cleared and filled again")
+        } else {
+            "traffic left as it is (natives not checked)".to_owned()
+        };
+        tracing::info!("bench route: {}: hot lap start: clock and weather pinned again; {traffic}; {seeds}", self.scene.name);
         Ok(())
     }
 
@@ -1941,6 +2065,7 @@ fn tick() {
 fn stop(e: &RouteError) {
     if !DONE.swap(true, Relaxed) {
         tracing::warn!("bench route: stopped: {e}");
+        larp_core::hotab::route_stopped(&e.to_string());
         // Best effort: put the player back under the title's control after
         // any stop once setup began. The player may still be in the route's
         // car, or have been left in the air.
@@ -2137,6 +2262,25 @@ unsafe fn install_route(blake3_hex: &str, base: usize, size: usize) -> &'static 
         })
     {
         SCOUT_MODELS.store(true, Relaxed);
+    }
+    if !scouting && larp_core::hotab::active() {
+        let missing: Vec<&str> = LAP_NATIVES
+            .iter()
+            .filter(|n| {
+                n.rva + 0x100 > size
+                    // SAFETY: inside the mapped image (checked first), as above.
+                    || unsafe { handler_id(base, size, base + n.rva) } != Some(n.id)
+            })
+            .map(|n| n.name)
+            .collect();
+        if missing.is_empty() {
+            LAP_NATIVES_OK.store(true, Relaxed);
+        } else {
+            tracing::warn!(
+                "bench route: hot laps will not clear and fill traffic: {} not where 1.0.2.1 has it",
+                missing.join(", ")
+            );
+        }
     }
     let name = match &route {
         Route::Fly(s) => s.name.clone(),

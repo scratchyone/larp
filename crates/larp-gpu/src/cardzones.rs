@@ -231,6 +231,8 @@ pub(crate) struct OnList {
     capturing: AtomicBool,
     /// Calls under the last mark so far (captured recordings).
     calls: AtomicU32,
+    /// The hot A/B session's frame at the close (`crate::hotab::tag`).
+    tag: AtomicU64,
 }
 
 impl OnList {
@@ -438,6 +440,7 @@ pub(crate) fn close(list: &HostList) {
 
 /// [`close`] of `list`, whose marks are `zones`.
 fn close_on(list: &ID3D12GraphicsCommandList, zones: &OnList) {
+    zones.tag.store(crate::hotab::tag(), Ordering::Relaxed);
     let mut m = zones.marks();
     let count = m.marks.len() as u32;
     if !m.on || count == 0 {
@@ -899,6 +902,12 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending, what: &'static str) {
     };
     if times() {
         sum(queue, &m.marks, t);
+        crate::hotab::landed(
+            queue,
+            zones.tag.load(Ordering::Relaxed),
+            m.marks.iter().map(|mark| mark.name.as_ref()),
+            &t[..m.closed],
+        );
         // The list's end: its close, or behind the read-back a close that
         // measured it took first, so that the time to the next list holds
         // one read-back as any list's does.

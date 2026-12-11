@@ -43,7 +43,7 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
@@ -156,9 +156,57 @@ fn site() -> u64 {
         .map_or(0, |f| (f - base) as u64)
 }
 
+/// How many times each function was asked from each place (the streams'
+/// counts).
+static ASKED: Mutex<Option<HashMap<(&'static str, u64), u64>>> = Mutex::new(None);
+/// The thread the title called `srand` on (0: not yet), and the value the
+/// host's `srand` was given.
+static SRAND_THREAD: AtomicU32 = AtomicU32::new(0);
+static SRAND_GIVEN: AtomicU32 = AtomicU32::new(0);
+
+/// A hot A/B lap starts (`crate::benchroute`, on the route's script
+/// thread): every stream starts again from its first draw, and the C
+/// runtime's `rand` is seeded again with the value the title's `srand` got,
+/// when this is the thread it seeded (`rand`'s state is per thread). What
+/// was done, for the log. The title's own generators' state (the global
+/// `std::mt19937` among them) is not touched.
+pub fn restart_for_lap() -> String {
+    if seed().is_none() {
+        return "no LARP_BENCH_SEED: nothing restarted".into();
+    }
+    let streams = ASKED.lock().unwrap_or_else(|e| e.into_inner()).as_mut().map_or(0, |a| {
+        let n = a.len();
+        a.clear();
+        n
+    });
+    let seeded = SRAND_THREAD.load(Relaxed);
+    // SAFETY: no arguments.
+    let here = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+    let rand = if seeded == 0 {
+        "rand: the title has not called srand".to_owned()
+    } else if seeded != here {
+        format!("rand not restarted: the title seeded it on thread {seeded}, the route runs on {here}")
+    } else if let Some(host) = host_srand() {
+        let given = SRAND_GIVEN.load(Relaxed);
+        host(given);
+        format!("rand restarted (srand({given}) on thread {here})")
+    } else {
+        "rand not restarted: no host srand".to_owned()
+    };
+    format!("{streams} seeded streams restarted; {rand}")
+}
+
+type Srand = extern "C" fn(u32);
+
+fn host_srand() -> Option<Srand> {
+    static HOST: OnceLock<Option<usize>> = OnceLock::new();
+    // SAFETY: the host C runtime's `srand`.
+    (*HOST.get_or_init(|| crate::host::function("ucrtbase.dll", "srand")))
+        .map(|f| unsafe { std::mem::transmute::<usize, Srand>(f) })
+}
+
 /// Fills `out` for a request of `what` from the title.
 fn fill(what: &'static str, out: &mut [u8]) {
-    static ASKED: Mutex<Option<HashMap<(&'static str, u64), u64>>> = Mutex::new(None);
     let Some(seed) = seed() else {
         return;
     };
@@ -324,18 +372,18 @@ extern "system" fn GetTickCount64() -> u64 {
 /// The C runtime's `srand`: the title seeds it with the time; the value
 /// given to the host's is made from the seed (and the place and count).
 extern "C" fn srand(value: u32) {
-    type Srand = extern "C" fn(u32);
-    static HOST: OnceLock<Option<usize>> = OnceLock::new();
     let mut bytes = [0u8; 4];
     fill("srand", &mut bytes);
     let seeded = u32::from_le_bytes(bytes);
     static FIRST: AtomicBool = AtomicBool::new(false);
     if !FIRST.swap(true, Relaxed) {
-        tracing::info!("bench seed: srand({value}) from the title is srand({seeded})");
+        // SAFETY: no arguments.
+        let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+        SRAND_THREAD.store(thread, Relaxed);
+        SRAND_GIVEN.store(seeded, Relaxed);
+        tracing::info!("bench seed: srand({value}) from the title is srand({seeded}) (thread {thread})");
     }
-    if let Some(host) = *HOST.get_or_init(|| crate::host::function("ucrtbase.dll", "srand")) {
-        // SAFETY: the host C runtime's `srand`.
-        let host: Srand = unsafe { std::mem::transmute::<usize, Srand>(host) };
+    if let Some(host) = host_srand() {
         host(seeded);
     }
 }
