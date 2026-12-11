@@ -2079,6 +2079,7 @@ impl Flight {
             self.stop_ground = None;
             self.asked = 0;
             self.shots = 0;
+            self.clear_pending = population_off();
             set_time_and_weather(stop.clock, &stop.weather)?;
             tracing::info!(
                 game_frame = frame,
@@ -2630,6 +2631,21 @@ mod tests {
             extra_natives(&Route::Fly(s)).len(),
             CAMERA_NATIVES.len() + PATH_NATIVES.len()
         );
+    }
+
+    #[test]
+    fn the_bench_checks_parse_with_a_fixed_height_and_a_held_tour() {
+        const CHECKS: &str = include_str!("benchroute/bench-checks.ini");
+        let scenes = scene::parse_file(CHECKS, "bench-checks").unwrap();
+        let fixed = &scenes[0];
+        assert_eq!(fixed.name, "downtown_fixed");
+        assert_eq!(fixed.heights, Heights::Absolute);
+        assert!(fixed.path.iter().all(|w| w.z == 160.0 && w.speed == SPEED));
+        assert_eq!(fixed.lap(), downtown().lap());
+        let tour = &scenes[1];
+        assert_eq!(tour.name, "held_tour");
+        assert_eq!(tour.cinema.tour.len(), 4);
+        assert_eq!(tour.cinema.tour[3].name, "wet_street");
     }
 
     #[test]
