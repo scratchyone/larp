@@ -337,6 +337,10 @@ fn choice_to_toggle(choice: Option<usize>, off_idx: usize, on_idx: usize, defaul
 /// Installs the narrow `Settings -> Display` hook on known builds whose
 /// function prologues match the checked signatures. Refuses cleanly otherwise.
 pub fn install(blake3_hex: &str, base: usize) {
+    if !larp_core::switch::flag("LARP_NATIVE_SETTINGS", true) {
+        tracing::info!("display_menu: LARP_NATIVE_SETTINGS=0: no PC tab, the game's own Settings as they are");
+        return;
+    }
     let Some(meta) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.display_menu) else {
         tracing::debug!("display_menu: no checked offsets for this build; skipping");
         return;
@@ -830,6 +834,10 @@ unsafe extern "C" fn hook_build_categories(provider: *mut c_void) {
         let add: AddCategoryFn = std::mem::transmute(st.base + st.meta.add_category);
         add(provider, &id, PC_TAB_KEY, TAB_LABEL_HASH, st.meta.category_layout_default);
     }
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !SAID.swap(true, Ordering::Relaxed) {
+        tracing::info!("display_menu: PC tab added");
+    }
 }
 
 unsafe extern "C" fn hook_load_category(list: *mut c_void, tab_id: *const u32) {
@@ -877,6 +885,10 @@ unsafe extern "C" fn hook_load_category(list: *mut c_void, tab_id: *const u32) {
                     added += 1;
                 }
             }
+        }
+        static SAID_ROWS: AtomicBool = AtomicBool::new(false);
+        if !SAID_ROWS.swap(true, Ordering::Relaxed) {
+            tracing::info!("display_menu: PC tab rows built ({added})");
         }
         if added > 0 {
             let count_fn: CountVisibleRowsFn =
