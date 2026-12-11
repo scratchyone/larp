@@ -1298,6 +1298,8 @@ impl Hudless {
             )]);
         }
         Some(copy.clone())
+    }
+}
 
 /// Presents in a row with frame generation on at which DLSS-G said it showed
 /// no generated frame ([`quiet_step`]).

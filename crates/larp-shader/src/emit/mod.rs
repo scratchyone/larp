@@ -1428,6 +1428,7 @@ mod ptfx_interp_tests {
                     }],
                     input_addr: 2,
                     db_shader_control: 0,
+                    cb_shader_mask: 0xf,
                     patches: vec![],
                 },
                 code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
