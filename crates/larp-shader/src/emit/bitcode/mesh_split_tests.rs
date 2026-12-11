@@ -52,6 +52,10 @@ struct Shape {
     /// among those whose data has its low bit set (a branch on each lane's
     /// own data: the vertex program asks each thread of its run in turn).
     data_first: bool,
+    /// As `lane_first`, of a value read in a waterfall loop (as the lowering
+    /// makes one about a view index) over the vertex count, an index every
+    /// thread holds alike: refused as lowered, split once cleaned up.
+    waterfall_first: bool,
 }
 
 /// A mesh program shaped as the lowering makes the console's meshlet
@@ -263,7 +267,24 @@ fn template(s: Shape) -> Module {
     m.terminate(vert, Term::Br(head));
     let (i, acc) = (m.phi(head, i32t), m.phi(head, f32t));
     let more = m.cmp(head, pred::IULT, i, trips);
-    m.terminate(head, Term::CondBr(more, body, vend));
+    // (waterfall_first) the loop, between the vertex's loop and its outputs
+    let fallen = if s.waterfall_first {
+        let fall = m.new_block();
+        m.terminate(head, Term::CondBr(more, body, fall));
+        let r = m.phi(fall, i32t);
+        let k118 = m.i32(118);
+        let q = m.call(fall, f_wave_i, vec![k118, nv]);
+        let hit = m.cmp(fall, pred::EQ, q, nv);
+        let ld = read(&mut m, fall, nv, 2);
+        let r2 = m.select(fall, hit, ld, r);
+        let u = m.undef(i32t);
+        m.set_phi(r, vec![(u, head), (r2, fall)]);
+        m.terminate(fall, Term::CondBr(hit, vend, fall));
+        Some(r2)
+    } else {
+        m.terminate(head, Term::CondBr(more, body, vend));
+        None
+    };
     let half = m.f32(1.5f32.to_bits());
     let ab = m.bin(body, Bin::Mul, acc, half);
     let ab = m.bin(body, Bin::Add, ab, f[3]);
@@ -291,10 +312,10 @@ fn template(s: Shape) -> Module {
     let gx = m.bin(vend, Bin::Xor, w[3], g);
     // (lane_first) a first-lane read of the lane where only the lanes below
     // the vertex count come: the run's first thread is one of them
-    let gx = if s.lane_first {
+    let gx = if s.lane_first || s.waterfall_first {
         let k31 = m.i32(31);
         let part = m.bin(vend, Bin::And, flat, k31);
-        let x = m.bin(vend, Bin::Add, nv, part);
+        let x = m.bin(vend, Bin::Add, fallen.unwrap_or(nv), part);
         let q = m.call(vend, f_wave_i, vec![k118, x]);
         m.bin(vend, Bin::Xor, gx, q)
     } else {
@@ -638,6 +659,47 @@ fn a_first_lane_read_under_a_branch_on_each_lanes_data_asks_each_thread() {
             assert!(p > 500 && v > 100, "too little checked: {p} primitives, {v} vertices");
         }
     }
+}
+
+#[test]
+fn a_first_lane_read_past_a_waterfall_loop_splits_once_cleaned_up() {
+    let ms = template(Shape { console_order: true, waterfall_first: true, ..Shape::default() });
+    let mut raw = ms.clone();
+    assert_eq!(
+        raw.mesh_vertex_program(LANES, 32).err(),
+        Some("the vertex part reads the first lane of a value not shown alike in the group")
+    );
+    // As `shader/split.rs` tries a refused program again: cleaned up as `finish` does.
+    let mut cleaned = ms.clone();
+    cleaned.preserve_fp_contraction = true;
+    cleaned.is_compute = true;
+    cleaned.is_mesh_or_pixel = true;
+    cleaned.optimise(super::opt::MODULE);
+    for passes in [0, super::opt::MODULE] {
+        let (p, v) = check_split_from(&cleaned, &ms, passes, 32, 2);
+        assert!(p > 500 && v > 100, "too little checked: {p} primitives, {v} vertices");
+    }
+}
+
+/// [`check_split_as`] (first-lane reads as host waves of 32 make them) of
+/// the split of `from`, checked against the mesh program `ms` it was made of.
+fn check_split_from(from: &Module, ms: &Module, passes: u32, seeds: u64, groups: u32) -> (usize, usize) {
+    let mut cs = from.clone();
+    cs.mesh_index_program(LANES, MAX_PRIMS).expect("index program");
+    let mut vs = from.clone();
+    vs.mesh_vertex_program(LANES, 32).expect("vertex program");
+    for (m, compute) in [(&mut cs, true), (&mut vs, false)] {
+        check_dominance(m).expect("dominance");
+        if passes != 0 {
+            m.preserve_fp_contraction = true;
+            m.is_compute = compute;
+            m.optimise(passes);
+            check_dominance(m).expect("dominance after the clean-up");
+        }
+        let _ = m.write();
+    }
+    let runs = Runs { narrow: !0, lanes: LANES, max_prims: MAX_PRIMS, uniform: false, wave: 32, limit: LIMIT };
+    check_stages(&[ms], &cs, &vs, runs, seeds, groups)
 }
 
 #[test]
