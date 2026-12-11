@@ -506,6 +506,9 @@ pub fn ship(reference: HostShader, candidate: Option<HostShader>, verdict: &Verd
     };
     let note = match verdict {
         Verdict::Proven => "proven".to_string(),
+        // what a Tested shader was checked by: the strict differential on
+        // made-up (seeded, edge-biased) inputs, not captured ones
+        Verdict::Tested { .. } => format!("tested (seeded differential): {}", verdict.reason()),
         v => format!("{}: {}", v.label(), v.reason()),
     };
     match candidate {
