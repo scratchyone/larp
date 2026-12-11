@@ -344,13 +344,19 @@ impl Ledger {
                     at,
                 });
             }
-            if !p.clock_paused && now.clock_paused && self.setter(Kind::ClockPause).is_none() {
-                out.push(Line::Engine {
-                    what: "clock pause",
-                    on: true,
-                    last_directive: self.last_directive,
-                    at,
-                });
+            for (kind, what) in [
+                (Kind::ClockPause, "clock pause"),
+                (Kind::WeatherPersist, "weather persist"),
+                (Kind::WeatherFrozen, "weather frozen"),
+            ] {
+                if !p.get(kind) && now.get(kind) && self.setter(kind).is_none() {
+                    out.push(Line::Engine {
+                        what,
+                        on: true,
+                        last_directive: self.last_directive,
+                        at,
+                    });
+                }
             }
         }
         let mut gone = Vec::new();
@@ -582,6 +588,25 @@ mod tests {
                     at: at(3)
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn a_weather_hold_no_traced_call_set_is_the_engine_s() {
+        let mut l = Ledger::new();
+        l.frame(Holds::default(), at(1), |_| true);
+        let persisted = Holds {
+            weather_persist: true,
+            ..Holds::default()
+        };
+        assert_eq!(
+            l.frame(persisted, at(2), |_| true),
+            vec![Line::Engine {
+                what: "weather persist",
+                on: true,
+                last_directive: None,
+                at: at(2)
+            }]
         );
     }
 
