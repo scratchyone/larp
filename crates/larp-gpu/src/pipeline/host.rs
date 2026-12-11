@@ -5753,6 +5753,10 @@ void main(float4 pos : SV_Position) {
                         split_tried += 1;
                         split_ok += usize::from(made.is_ok());
                     }
+                    if let (Ok(made), true) = (&made, pixel.is_some()) {
+                        let signature = crate::meshsplit::ei_index_signature(&device, &made.croot.root, made.out_param);
+                        row(&format!("ei_index_signature{suffix}"), if signature.is_some() { "ok".to_owned() } else { "refused".to_owned() }, drain());
+                    }
                     row(&pso, match &made {
                         Ok(_) => "ok".to_owned(),
                         Err((what, Some(e))) => format!("{what}: {:#010x} {}", e.code().0, e.message()),
