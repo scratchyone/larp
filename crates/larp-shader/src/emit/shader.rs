@@ -6,7 +6,7 @@ use super::bitcode::{Attr, Md, Module, Ty, V};
 use super::container::{self, Binding, Psv, SigElement};
 // key-neutral begin
 mod split;
-pub(crate) use split::{SplitStages, splitting};
+pub(crate) use split::splitting;
 // key-neutral end
 
 #[cfg(test)]

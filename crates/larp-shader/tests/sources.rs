@@ -65,7 +65,6 @@ const AUX: &[&str] = &[
     "emit/bitcode/hoist_tests.rs",
     "emit/bitcode/interp.rs",
     "emit/bitcode/ll.rs",
-    "emit/bitcode/mesh_split_tests.rs",
     "emit/bitcode/native16_tests.rs",
     "emit/buffer_tests.rs",
     "emit/host.rs",
@@ -341,7 +340,7 @@ const KEY_NEUTRAL_LINES: &[&str] = &[
     "mod split;",
     "pub(crate) use mesh_split::{INDEX_SLOT as SPLIT_INDEX_SLOT, INDEX_SPACE as SPLIT_INDEX_SPACE};",
     "pub use mesh_split::{MeshSplit, SPLIT_BATCH_SPACE, SPLIT_INDEX_SLOT, SPLIT_INDEX_SPACE, mesh_position_class, split_mesh_program, translate_mesh_split};",
-    "pub(crate) use split::{SplitStages, splitting};",
+    "pub(crate) use split::splitting;",
     "split::note_finish(&self);",
     "self.m.preserve_fp_contraction |= split::exact_fp();",
 ];
@@ -424,7 +423,7 @@ fn key_neutral_regions_hold_only_the_split() {
     }
     assert_eq!(
         marked,
-        ["emit/bitcode.rs", "emit/bitcode/opt.rs", "emit/mod.rs", "emit/shader.rs", "lib.rs"],
+        ["emit/bitcode/opt.rs", "emit/bitcode.rs", "emit/mod.rs", "emit/shader.rs", "lib.rs"],
         "the files with key-neutral regions"
     );
 }
