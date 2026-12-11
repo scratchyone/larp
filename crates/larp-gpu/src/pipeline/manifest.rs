@@ -1036,6 +1036,9 @@ mod tests {
         for place in PLACES {
             assert!(!affects_blobs(OsStr::new(place)), "{place}");
         }
+        // Whole names only: a longer name that starts with one still counts.
+        assert!(affects_blobs(OsStr::new("LARP_INPUT_SCRIPT_2")));
+        assert!(affects_blobs(OsStr::new("LARP_CAPTURE_WORLD")));
     }
 
     /// A run with its data, captures and input script somewhere else (as a

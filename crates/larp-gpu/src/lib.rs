@@ -35,6 +35,7 @@ pub mod cardmem;
 mod hostmem;
 mod poolheap;
 mod ownedslab;
+mod copyheaps;
 pub mod heapfeed;
 /// What ends the host's render passes, counted.
 #[cfg(feature = "diagnostics")]
@@ -95,6 +96,7 @@ mod fillclose;
 mod formatviews;
 mod halves;
 pub mod hdr;
+pub mod hwinfo;
 pub(crate) mod hudless;
 mod uicolour;
 mod host;
@@ -124,6 +126,7 @@ pub mod root;
 pub mod rootsize;
 mod rt;
 mod sampler;
+mod sessionwatch;
 pub mod shader_cache;
 pub mod shader_reload;
 pub mod shader_replace;

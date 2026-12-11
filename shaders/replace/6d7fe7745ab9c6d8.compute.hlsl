@@ -158,9 +158,7 @@ RWByteAddressBuffer rt_instances1 : register(u249, space1);
 // The counters: from byte RT_COUNTS_AT, block b (0 site 1, 1 sites 2 and 5, 2 site 3, 3 sites 4
 // and 6) at dword 3b lanes at its position test, 3b + 1 lanes with positions, 3b + 2 normals of
 // length 0; dword 12 lanes at the facing test, 13 lanes passing it.
-RWByteAddressBuffer rt_counts : register(u252, space1);
 #define RT_NONE 4294967295u
-#define RT_COUNTS_AT 34000u
 // The pool address of triangle `primitive` of geometry `geometry` in the copy at `copy`, or
 // RT_NONE (no copy, or no such triangle in it).
 uint rt_triangle(uint copy, uint geometry, uint primitive)
@@ -175,6 +173,9 @@ uint rt_triangle(uint copy, uint geometry, uint primitive)
         return RT_NONE;
     return copy + 4u * (geometries + 2u) + 36u * (first.x + primitive);
 }
+#ifdef LARP_RT_COUNTS
+RWByteAddressBuffer rt_counts : register(u252, space1);
+#define RT_COUNTS_AT 34000u
 // Adds the active lanes where `lanes` holds to counter `i`, once a wave.
 // Gated behind `LARP_RT_COUNTS` so release builds avoid global L2 atomic
 // contention on `u252` across every active wave.
@@ -189,6 +190,9 @@ void rt_count(uint i, bool lanes)
     }
 #endif
 }
+#else
+#define rt_count(i, lanes)
+#endif
 
 Buffer<float4> heap_buf(uint i) { Buffer<float4> r = ResourceDescriptorHeap[i]; return r; }
 RWBuffer<float4> heap_rwbuf(uint i) { RWBuffer<float4> r = ResourceDescriptorHeap[i]; return r; }
@@ -11824,17 +11828,8 @@ void comp_main()
                                 precise float _29053 = 2047.0f * _29052;
                                 float _29058 = asfloat(_24476);
                                 precise float _29059 = 2047.0f * _29058;
-                                uint _29067 = _24994 & 2147483647u;
-                                uint _29068 = _29067 - 939524096u;
-                                uint _29074 = ((_29068 + 4095u) + ((_29068 >> 13u) & 1u)) >> 13u;
-                                uint _29080 = _29067 >> 23u;
-                                uint _29081 = 126u - _29080;
-                                uint _29084 = (_29081 > 31u) ? 31u : _29081;
-                                uint _29089 = (_29080 == 0u) ? 0u : ((_29067 & 8388607u) | 8388608u);
-                                uint _29090 = _29089 >> _29084;
-                                uint _29091 = _29084 - 1u;
                                 uint _29143 = 1023u & _24473;
-                                uint _29158 = (((uint((_29058 == 0.0f) ? 0.0f : _29059) << 16u) | (_24471 << 27u)) | ((0u != _28981) ? 32768u : 0u)) | (32767u & ((_28978 & 4294901760u) | ((((_29067 > 2139095040u) ? (((_29067 >> 13u) & 1023u) | 32256u) : ((_29067 < 947912704u) ? (_29090 + (((_29089 >> _29091) & 1u) & (uint((_29089 & ((1u << _29091) - 1u)) != 0u) | (_29090 & 1u)))) : ((_29067 == 2139095040u) ? 31744u : ((_29074 >= 31744u) ? 31744u : _29074)))) | ((_24994 >> 16u) & 32768u)) & 65535u)));
+                                uint _29158 = (((uint((_29058 == 0.0f) ? 0.0f : _29059) << 16u) | (_24471 << 27u)) | ((0u != _28981) ? 32768u : 0u)) | (32767u & ((_28978 & 4294901760u) | (uint(asuint16(float16_t(asfloat(_24994)))) & 65535u)));
                                 h_rwbuf_171_512[min(_29048, 134217727u)] = (_29158).xxxx;
                                 h_rwbuf_171_512[min((1u + _29048), 134217727u)] = (((130048u & (_24483 << 10u)) | (_24475 << 17u)) | _29143).xxxx;
                                 h_rwbuf_171_512[min((2u + _29048), 134217727u)] = (((((((0u != _24481) ? 2147483648u : 0u) | ((0u != _24478) ? 1073741824u : 0u)) | uint((_29052 == 0.0f) ? 0.0f : _29053)) | (268433408u & (_24479 << 11u))) | ((0u != _24477) ? 536870912u : 0u)) | ((0u != _28977) ? 268435456u : 0u)).xxxx;

@@ -92,6 +92,13 @@ DEVICE_REMOVED_EXIT_CODES = frozenset((-2005270523, -2005270522))
 STALE_SECONDS = 24 * 60 * 60
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+# larp-gpu names the adapter it made its device on: "... adapter adapter=AMD Radeon RX 7600 vendor=0x1002 ...".
+_ADAPTER_RE = re.compile(r"host device: selected high-performance adapter adapter=(.+?) vendor=0x")
+# larp-gpu's summary line for the card the host device ended up on, on every path (host.rs card_line):
+# "gpu            <name> (vendor 0x10de, device 0x2d19), driver 32.0.15.9144 (NVIDIA 591.44), ...", or
+# "..., driver version not given by the system, ...".
+_CARD_RE = re.compile(r"^gpu {12}(.+?) \(vendor 0x[0-9a-f]+, device 0x[0-9a-f]+\), (driver [^,]*)", re.MULTILINE)
+_CARD_DRIVER_RE = re.compile(r"^driver (\d+(?:\.\d+){3})(?: \(NVIDIA (\d+\.\d+)\))?$")
 _LEVEL_RE = re.compile(r"(?:^|\s)(INFO|WARN|WARNING|ERROR|DEBUG|TRACE)(?=\s|$)", re.IGNORECASE | re.MULTILINE)
 _KNOWN_LINES = (
     "fps,",
@@ -290,6 +297,31 @@ def host_info() -> dict:
     }
 
 
+def _card_driver(text: str) -> str | None:
+    """The driver version of larp's gpu line: NVIDIA's public number when it gives one, else DXGI's own; None when
+    the system gave none."""
+    m = _CARD_DRIVER_RE.match(text.strip())
+    return (m.group(2) or m.group(1)) if m else None
+
+
+def _with_log_adapter(host: dict, adapter: str | None, card: tuple[str, str | None] | None = None) -> dict:
+    """The GPU larp ran on, from its log, over what nvidia-smi names: nvidia-smi knows no AMD or Intel card,
+    and names its first GPU, which need not be larp's. larp's gpu line names the card and its driver on every
+    path, the default-adapter fallback included; without it (older logs), the adapter trace names the card and
+    nvidia-smi's driver version is kept only for that same GPU."""
+    if card:
+        host = dict(host)
+        host["gpu"], host["driver"] = card
+        return host
+    if not adapter:
+        return host
+    host = dict(host)
+    if (host.get("gpu") or "").strip().lower() != adapter.lower():
+        host["driver"] = None
+    host["gpu"] = adapter
+    return host
+
+
 def load_summary(path: Path) -> tuple[dict | None, str | None]:
     if not path.is_file():
         return None, "summary_missing"
@@ -399,7 +431,12 @@ def parse_log_text(text: str) -> dict:
             crash.append(str(exit_code))
         if exit_code in DEVICE_REMOVED_EXIT_CODES:
             device.append(str(exit_code))
+    plain_text = _ANSI_RE.sub("", text)
+    adapters = _ADAPTER_RE.findall(plain_text)
+    cards = _CARD_RE.findall(plain_text)
     return {
+        "adapter": adapters[-1].strip() if adapters else None,
+        "card": (cards[-1][0].strip(), _card_driver(cards[-1][1])) if cards else None,
         "recognized": recognized,
         "crash": bool(crash),
         "crash_matched": crash,
@@ -684,7 +721,7 @@ def build_report(
         "status": status,
         "exit_code": EXIT_FOR_STATUS[status],
         "identity": identity,
-        "host": host_info(),
+        "host": _with_log_adapter(host_info(), log_signals.get("adapter"), log_signals.get("card")),
         "capture": {
             "valid": summary.get("valid") is True,
             "reason": _text_or_none(summary.get("reason")),

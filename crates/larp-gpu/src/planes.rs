@@ -689,4 +689,9 @@ mod tests {
         assert_eq!(uw.TopLeftY, 0.0);
         assert!((uw.Width - 2857.67).abs() < 1.0);
     }
+
+    #[test]
+    fn aspect_viewport_fills_a_native_32_10_window() {
+        assert!(aspect_viewport_for([3840, 1200], [3840, 1200]).is_none());
+    }
 }

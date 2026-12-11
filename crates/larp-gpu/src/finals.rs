@@ -487,6 +487,41 @@ fn overlapping(map: &BTreeMap<usize, Arc<Final>>, from: usize, to: usize) -> Vec
     v
 }
 
+/// Inline storage for a single overlapping final range (the common steady-state
+/// case in [`refresh`]) so 1-hit refreshes avoid allocating a `Vec`.
+enum SmallFinals {
+    One(Arc<Final>),
+    Many(Vec<Arc<Final>>),
+}
+
+impl SmallFinals {
+    #[inline]
+    fn as_slice(&self) -> &[Arc<Final>] {
+        match self {
+            SmallFinals::One(f) => std::slice::from_ref(f),
+            SmallFinals::Many(v) => v.as_slice(),
+        }
+    }
+}
+
+/// Like [`overlapping`], avoiding heap allocation when 0 or 1 range overlaps.
+fn overlapping_small(map: &BTreeMap<usize, Arc<Final>>, from: usize, to: usize) -> Option<SmallFinals> {
+    if from >= to {
+        return None;
+    }
+    let mut iter = map.range(..to).rev().take_while(|(_, f)| f.end > from);
+    let first = iter.next()?.1.clone();
+    let Some((_, second)) = iter.next() else {
+        return Some(SmallFinals::One(first));
+    };
+    let mut v = Vec::with_capacity(4);
+    v.push(first);
+    v.push(second.clone());
+    v.extend(iter.map(|(_, f)| f.clone()));
+    v.reverse();
+    Some(SmallFinals::Many(v))
+}
+
 /// Whether the byte at `at` lies in a final range of `class`.
 #[inline]
 pub(crate) fn in_class(class: Class, at: usize) -> bool {
@@ -722,10 +757,20 @@ fn merge_interval(parts: &mut Vec<(usize, usize)>, a: usize, b: usize) {
     parts.truncate(write + 1);
 }
 
-/// Visits every sub-interval of `[a, b)` not covered by `parts` (in order, apart)
-/// without allocating a temporary `Vec`.
+/// Calls `emit(x, y)` for each sub-range of `[a, b)` not covered by sorted,
+/// disjoint `parts`, without allocating.
 #[inline]
 fn for_each_missing(parts: &[(usize, usize)], a: usize, b: usize, mut emit: impl FnMut(usize, usize)) {
+    if a >= b {
+        return;
+    }
+    // Common steady-state hit: a single stored interval covers `[a, b)`.
+    if let [(x, y)] = parts
+        && *x <= a
+        && b <= *y
+    {
+        return;
+    }
     let mut at = a;
     for &(x, y) in parts {
         if y <= at {

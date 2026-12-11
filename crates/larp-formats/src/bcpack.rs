@@ -140,10 +140,10 @@ impl Reader<'_> {
     fn bytes<const N: usize>(&mut self) -> Result<[u8; N], Error> {
         let (head, rest) = self
             .0
-            .split_at_checked(N)
+            .split_first_chunk::<N>()
             .ok_or(Error("table file ends early"))?;
         self.0 = rest;
-        Ok(head.try_into().unwrap_or([0; N]))
+        Ok(*head)
     }
     fn u8(&mut self) -> Result<u8, Error> {
         Ok(self.bytes::<1>()?[0])
@@ -1424,12 +1424,18 @@ fn interleave(a: u8, b: u8) -> u8 {
 }
 
 /// Block `i`'s reference `r`: 0 none, else `r` blocks back, before the first
-/// block into the dictionary.
-fn pick<'a, T>(i: usize, r: usize, history: &'a [T], dictionary: &'a [T], zero: &'a T) -> &'a T {
+/// block into the dictionary. `None` when `r` reaches past the dictionary.
+fn pick<'a, T>(
+    i: usize,
+    r: usize,
+    history: &'a [T],
+    dictionary: &'a [T],
+    zero: &'a T,
+) -> Option<&'a T> {
     match r {
-        0 => zero,
-        r if r <= i => &history[(i - r) % HISTORY],
-        r => &dictionary[r - i - 1],
+        0 => Some(zero),
+        r if r <= i => Some(&history[(i - r) % HISTORY]),
+        r => dictionary.get(r - i - 1),
     }
 }
 
@@ -1473,8 +1479,12 @@ fn plain<'a>(
     let zero = Plain::default();
     for (i, (s, block)) in records.zip(out).enumerate() {
         let (ep_ref, ix_ref) = references(s, w.paired);
-        let ep_ref = &pick(i, ep_ref, &history, dictionary, &zero).ep;
-        let ix_ref = &pick(i, ix_ref, &history, dictionary, &zero).ix;
+        let ep_ref = &pick(i, ep_ref, &history, dictionary, &zero)
+            .ok_or(Error("endpoint reference past the dictionary"))?
+            .ep;
+        let ix_ref = &pick(i, ix_ref, &history, dictionary, &zero)
+            .ok_or(Error("index reference past the dictionary"))?
+            .ix;
         let mut v = residual(s);
         for ((v, r), bits) in v.ep.iter_mut().zip(ep_ref).zip(w.ep) {
             *v = v.wrapping_add(*r) & ((1u16 << bits) - 1) as u8;
@@ -1752,7 +1762,9 @@ fn bc7<'a>(
                 0,
             ],
         ];
-        let r = &pick(i, ep_ref, &history, &t.bc7, &zero).0;
+        let r = &pick(i, ep_ref, &history, &t.bc7, &zero)
+            .ok_or(Error("endpoint reference past the dictionary"))?
+            .0;
         let mut ep = Bc7Ep {
             ctrl,
             ..Default::default()
@@ -1775,7 +1787,9 @@ fn bc7<'a>(
             }
         }
         let bits = BC7_INDEX[mode];
-        let rx = &pick(i, ix_ref, &history, &t.bc7, &zero).1;
+        let rx = &pick(i, ix_ref, &history, &t.bc7, &zero)
+            .ok_or(Error("index reference past the dictionary"))?
+            .1;
         let mut ix = Bc7Ix {
             bits,
             ..Default::default()
@@ -2047,7 +2061,9 @@ fn bc6<'a>(
         } else {
             (e0, e1)
         };
-        let r = &pick(i, ep_ref, &history, dictionary, &zero).0;
+        let r = &pick(i, ep_ref, &history, dictionary, &zero)
+            .ok_or(Error("endpoint reference past the dictionary"))?
+            .0;
         let mut ep = Bc6Ep::default();
         // Endpoint 0 at the base precision, the others per channel; the
         // reference is cut by the mask after the sum.
@@ -2071,7 +2087,9 @@ fn bc6<'a>(
             }
             ep.e[3] = ep.e[1];
         }
-        let rx = &pick(i, ix_ref, &history, dictionary, &zero).1;
+        let rx = &pick(i, ix_ref, &history, dictionary, &zero)
+            .ok_or(Error("index reference past the dictionary"))?
+            .1;
         let bits = bc6_index_bits(mode);
         let mut ix = Bc6Ix {
             mode,
@@ -2136,6 +2154,49 @@ mod tests {
             }
             assert_eq!(ix.ix.as_flattened()[1..], was.ix.as_flattened()[..31], "entry {k}");
         }
+    }
+
+    /// Pins the reference contract for in-range references: `r == 0` is the
+    /// zero block, `r <= i` is `history[(i - r) % HISTORY]`, and
+    /// `r - i - 1 < 255` is `dictionary[r - i - 1]`. The out-of-range fix
+    /// must not change any of these.
+    #[test]
+    fn pick_returns_same_reference_for_valid_refs() {
+        let dictionary: Vec<usize> = (0..DICTIONARY).collect();
+        let history: Vec<usize> = (0..HISTORY).collect();
+        let zero = usize::MAX;
+        for i in 0..HISTORY {
+            assert_eq!(pick(i, 0, &history, &dictionary, &zero), Some(&zero));
+            for r in 1..=i.min(HISTORY) {
+                assert_eq!(
+                    pick(i, r, &history, &dictionary, &zero),
+                    Some(&history[(i - r) % HISTORY])
+                );
+            }
+            for k in 0..DICTIONARY {
+                let r = i + 1 + k;
+                assert_eq!(
+                    pick(i, r, &history, &dictionary, &zero),
+                    Some(&dictionary[k])
+                );
+            }
+        }
+    }
+
+    /// A reference past the 255-entry dictionary is corrupt: `pick` must
+    /// return `None` (the decode loops turn it into `Err(Error)`) instead of
+    /// indexing out of bounds and panicking.
+    #[test]
+    fn pick_rejects_reference_past_dictionary() {
+        let dictionary: Vec<usize> = (0..DICTIONARY).collect();
+        let history: Vec<usize> = (0..HISTORY).collect();
+        let zero = usize::MAX;
+        assert_eq!(pick(0, 300, &history, &dictionary, &zero), None);
+        // The last in-range dictionary reference still resolves.
+        assert_eq!(
+            pick(0, DICTIONARY, &history, &dictionary, &zero),
+            Some(&dictionary[DICTIONARY - 1])
+        );
     }
 
     #[test]
@@ -2924,6 +2985,9 @@ mod tests {
         assert!(r.u16().is_err());
     }
 
+    /// Pins the size gate in `parse_with` that keeps every slice reaching
+    /// the `Reader` exactly `TABLES_SIZE` long (this passed before the
+    /// `Reader` became fallible too).
     #[test]
     fn parse_with_rejects_wrong_size() {
         assert!(Tables::parse_with(&BUILTIN[..BUILTIN.len() - 1], false).is_err());
