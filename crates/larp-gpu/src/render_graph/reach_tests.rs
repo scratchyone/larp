@@ -247,7 +247,7 @@ fn access(r: &Reach, writes: bool) -> Option<Access> {
 
 #[test]
 fn the_entries_views_are_read_and_unordered_ones_written() {
-    let r = Reach { tables: vec![(3, vec![0, 1]), (5, vec![2])], roots: Vec::new() };
+    let r = Reach { tables: vec![(3, vec![0, 1]), (5, vec![2])], roots: Vec::new(), heap_reads: false };
     let a = access(&r, true).expect("known");
     assert_eq!(a.reads, vec![(0x30000, 0x30100), (0x30100, 0x30200), (0x50200, 0x50300)]);
     assert_eq!(a.writes, vec![(0x30100, 0x30200)], "only the unordered view is written");
@@ -257,12 +257,12 @@ fn the_entries_views_are_read_and_unordered_ones_written() {
 
 #[test]
 fn an_unknown_table_or_view_is_unknown() {
-    let past = Reach { tables: vec![(3, vec![1, 8])], roots: Vec::new() };
+    let past = Reach { tables: vec![(3, vec![1, 8])], roots: Vec::new(), heap_reads: false };
     assert_eq!(table_spans(&past, table_at, view_at, spans, true, &mut Access::default()), None, "no view at entry 8");
-    let unbound = Reach { tables: vec![(4, vec![0])], roots: Vec::new() };
+    let unbound = Reach { tables: vec![(4, vec![0])], roots: Vec::new(), heap_reads: false };
     assert_eq!(table_spans(&unbound, table_at, view_at, spans, true, &mut Access::default()), None, "table 4 not set");
     let sampler = |_: &View, _: bool, _: &mut Access| false;
-    let r = Reach { tables: vec![(3, vec![0])], roots: Vec::new() };
+    let r = Reach { tables: vec![(3, vec![0])], roots: Vec::new(), heap_reads: false };
     assert_eq!(table_spans(&r, table_at, view_at, sampler, false, &mut Access::default()), None, "memory not known");
 }
 
@@ -273,9 +273,9 @@ const COMPUTE: Order = Order { after_compute: true, compute: true, all: false };
 /// ahead of the first barrier, the two barriers go out as one before C.
 #[test]
 fn a_chain_through_tables_defers_and_merges_its_barriers() {
-    let a = access(&Reach { tables: vec![(3, vec![0, 1])], roots: Vec::new() }, true).unwrap();
-    let b = access(&Reach { tables: vec![(5, vec![2, 3])], roots: Vec::new() }, true).unwrap();
-    let c = access(&Reach { tables: vec![(3, vec![1]), (5, vec![5])], roots: Vec::new() }, true).unwrap();
+    let a = access(&Reach { tables: vec![(3, vec![0, 1])], roots: Vec::new(), heap_reads: false }, true).unwrap();
+    let b = access(&Reach { tables: vec![(5, vec![2, 3])], roots: Vec::new(), heap_reads: false }, true).unwrap();
+    let c = access(&Reach { tables: vec![(3, vec![1]), (5, vec![5])], roots: Vec::new(), heap_reads: false }, true).unwrap();
     let mut g = Graph::<u32>::default();
     assert_eq!(g.defer(1, &[0], COMPUTE), Some(vec![0]), "nothing known before the first barrier");
     assert_eq!(g.dispatch(1, &a, None), None);
@@ -289,7 +289,7 @@ fn a_chain_through_tables_defers_and_merges_its_barriers() {
 /// A program whose entries are not known has accesses that meet everything.
 #[test]
 fn a_refused_program_keeps_every_barrier() {
-    let a = access(&Reach { tables: vec![(3, vec![0, 1])], roots: Vec::new() }, true).unwrap();
+    let a = access(&Reach { tables: vec![(3, vec![0, 1])], roots: Vec::new(), heap_reads: false }, true).unwrap();
     let mut g = Graph::<u32>::default();
     g.defer(1, &[0], COMPUTE);
     g.dispatch(1, &a, None);
