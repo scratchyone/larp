@@ -56,7 +56,7 @@ foreach ($bad in @('C:\larp\cache', 'C:\larp\data')) {
     if ($Dir.TrimEnd('\').ToLower().StartsWith($bad.ToLower())) { throw "-Dir may not be inside $bad" }
 }
 
-$script:seq = [int](Get-Date -UFormat %s) * 10
+$script:seq = [long](Get-Date -UFormat %s) * 10
 $script:outAt = 0
 function Send([string]$line) {
     $script:seq++
@@ -66,7 +66,7 @@ function Send([string]$line) {
     return $script:seq
 }
 # Waits for the line answering command $n; returns it.
-function Await([int]$n, [int]$timeoutS) {
+function Await([long]$n, [int]$timeoutS) {
     $deadline = (Get-Date).AddSeconds($timeoutS)
     while ((Get-Date) -lt $deadline) {
         if (Test-Path $outFile) {

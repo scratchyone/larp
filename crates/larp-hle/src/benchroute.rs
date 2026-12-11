@@ -1243,6 +1243,36 @@ enum LapPhase {
     Hold,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum LapEvent {
+    Began,
+    Ended,
+}
+
+/// One game frame of a hot lap of `len` seconds from `from` at `fps`: the
+/// route's time this frame, and whether the flight began or ended. The
+/// frame it begins on shows `from`; the frame it ends on shows `from +
+/// len`; after that it holds at `from`.
+fn lap_step(phase: &mut LapPhase, frame: i64, fps: f32, from: f32, len: f32) -> (f32, Option<LapEvent>) {
+    let frames = (len * fps).round().max(1.0) as i64;
+    match *phase {
+        LapPhase::Settle(0) => {
+            *phase = LapPhase::Fly(frame);
+            (from, Some(LapEvent::Began))
+        }
+        LapPhase::Settle(left) => {
+            *phase = LapPhase::Settle(left - 1);
+            (from, None)
+        }
+        LapPhase::Fly(start) if frame - start >= frames => {
+            *phase = LapPhase::Hold;
+            (from + len, Some(LapEvent::Ended))
+        }
+        LapPhase::Fly(start) => (from + (frame - start) as f32 / fps, None),
+        LapPhase::Hold => (from, None),
+    }
+}
+
 /// A scene's script camera while the flight runs.
 struct ScriptCamera {
     handle: i32,
@@ -1869,25 +1899,13 @@ impl Flight {
         }
         let hot = self.hot.as_mut()?;
         let (from, len) = hot.lap.as_ref().map(|l| (l.from_s, l.len_s))?;
-        let frames = (len * fps).round().max(1.0) as i64;
-        Some(match &mut hot.phase {
-            LapPhase::Settle(0) => {
-                hot.phase = LapPhase::Fly(frame);
-                larp_core::hotab::lap_began();
-                from
-            }
-            LapPhase::Settle(left) => {
-                *left -= 1;
-                from
-            }
-            LapPhase::Fly(start) if frame - *start >= frames => {
-                hot.phase = LapPhase::Hold;
-                larp_core::hotab::lap_ended();
-                from + len
-            }
-            LapPhase::Fly(start) => from + (frame - *start) as f32 / fps,
-            LapPhase::Hold => from,
-        })
+        let (t, event) = lap_step(&mut hot.phase, frame, fps, from, len);
+        match event {
+            Some(LapEvent::Began) => larp_core::hotab::lap_began(),
+            Some(LapEvent::Ended) => larp_core::hotab::lap_ended(),
+            None => {}
+        }
+        Some(t)
     }
 
     /// A hot lap's start: the seeded streams and the C runtime's `rand`
@@ -2349,6 +2367,33 @@ unsafe fn install_route(blake3_hex: &str, base: usize, size: usize) -> &'static 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hot_lap_settles_flies_its_frames_and_holds_at_its_start() {
+        let mut phase = LapPhase::Settle(2);
+        let mut seen = Vec::new();
+        for frame in 100..112 {
+            seen.push(lap_step(&mut phase, frame, 2.0, 10.0, 3.0));
+        }
+        use LapEvent::*;
+        assert_eq!(
+            seen,
+            vec![
+                (10.0, None),
+                (10.0, None),
+                (10.0, Some(Began)),
+                (10.5, None),
+                (11.0, None),
+                (11.5, None),
+                (12.0, None),
+                (12.5, None),
+                (13.0, Some(Ended)),
+                (10.0, None),
+                (10.0, None),
+                (10.0, None),
+            ]
+        );
+    }
 
     #[test]
     fn the_summary_line_is_what_the_gate_reads() {
