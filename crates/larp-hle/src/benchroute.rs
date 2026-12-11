@@ -1975,6 +1975,31 @@ unsafe extern "C" fn on_player_ped_id(regs: *mut Regs) {
 /// `base` is the mapped title image of `size` bytes, and no title thread
 /// runs yet.
 pub unsafe fn install(blake3_hex: &str, base: usize, size: usize) {
+    // SAFETY: forwarded from the caller.
+    let camera = unsafe { install_route(blake3_hex, base, size) };
+    let seed = crate::modules::benchseed::seed();
+    if camera != "none" || seed.is_some() {
+        tracing::info!(
+            "{}",
+            summary(camera, seed, crate::modules::benchseed::bound())
+        );
+    }
+}
+
+/// The one line a run's checks read: the camera the route flies (`path`,
+/// `follow`, `free`, `orbit`, `car`, `scout`; `off` when a route was asked
+/// for and is not running; `none` when none was), the seed, and how many of
+/// the title's imports the seed's module took.
+fn summary(camera: &str, seed: Option<u64>, hooks: usize) -> String {
+    let seed = seed.map_or_else(|| "off".to_owned(), |s| s.to_string());
+    format!("bench: camera={camera} seed={seed} hooks={hooks}")
+}
+
+/// [`install`]'s work; the camera label for its summary line.
+///
+/// # Safety
+/// As [`install`].
+unsafe fn install_route(blake3_hex: &str, base: usize, size: usize) -> &'static str {
     let file = std::env::var("LARP_BENCH_SCENE_FILE")
         .ok()
         .map(|p| p.trim().to_owned())
@@ -1985,28 +2010,28 @@ pub unsafe fn install(blake3_hex: &str, base: usize, size: usize) {
             .map(|p| (p, std::fs::read_to_string(p).map_err(|e| e.to_string()))),
     ) {
         Ok(Some(route)) => route,
-        Ok(None) => return,
+        Ok(None) => return "none",
         Err(why) => {
             tracing::warn!("bench route: off: {why}");
-            return;
+            return "off";
         }
     };
     if !blake3_hex.eq_ignore_ascii_case(RETAIL_BUILD) {
         tracing::warn!("bench route: off: the route knows game build 1.0.2.1 only");
-        return;
+        return "off";
     }
     let scouting = matches!(route, Route::Scout);
     let extra = extra_natives(&route);
     for n in ALL.iter().chain(&extra) {
         if n.rva + 0x100 > size {
             tracing::warn!("bench route: off: {} is outside the image", n.name);
-            return;
+            return "off";
         }
         // SAFETY: inside the mapped image (checked above); handler_id checks
         // the cold block it follows is inside the image too.
         if unsafe { handler_id(base, size, base + n.rva) } != Some(n.id) {
             tracing::warn!("bench route: off: {} is not where 1.0.2.1 has it", n.name);
-            return;
+            return "off";
         }
     }
     // `scout` logs the model of the player's vehicle too where its natives
@@ -2058,13 +2083,32 @@ pub unsafe fn install(blake3_hex: &str, base: usize, size: usize) {
         Err(e) => {
             DONE.store(true, Relaxed);
             tracing::warn!("bench route: off: PLAYER_PED_ID not hooked: {e}");
+            return "off";
         }
+    }
+    match ROUTE.get() {
+        Some(Route::Fly(s)) => s.cinema.camera.mode(),
+        Some(Route::Scout) => "scout",
+        None => "off",
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_summary_line_is_what_the_gate_reads() {
+        assert_eq!(
+            summary("path", Some(1), 11),
+            "bench: camera=path seed=1 hooks=11"
+        );
+        assert_eq!(
+            summary("off", None, 0),
+            "bench: camera=off seed=off hooks=0"
+        );
+        assert_eq!(builtin("downtown").unwrap().cinema.camera.mode(), "path");
+    }
 
     #[test]
     fn the_routes_are_downtown_the_showcases_and_scout() {
