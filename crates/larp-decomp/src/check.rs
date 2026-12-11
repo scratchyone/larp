@@ -199,20 +199,97 @@ pub fn interface_diff(reference: &HostShader, candidate: &HostShader) -> Result<
 }
 
 /// The output signature ids whose values other pipelines must match bit for
-/// bit, from the container's `OSG1` part (the module the checker sees is
-/// snapshotted before its signature metadata exists, HOME-3120 V1). `OSG1`
-/// rows are sorted by register, not by signature id, so when any row is a
-/// position (1), clip (2), cull (3), depth (65-67) or other written system
-/// value (64-70), every output counts as invariant (`u64::MAX`): stricter
-/// than needed, never weaker.
+/// bit: position (DXIL semantic kind 3), clip (6), cull (7), coverage (14),
+/// depth (17-19) and stencil reference (20). The module the checker sees is
+/// snapshotted before its signature metadata exists (HOME-3120 V1), so the
+/// kinds come from the container's `PSV0` part, whose signature elements are
+/// in element order (inputs, then outputs, then primitive outputs): output
+/// element k is signature id k. `OSG1` rows are sorted by register and cannot
+/// say which id is which. If `PSV0` cannot be read, every output counts
+/// (`u64::MAX`): stricter, never weaker.
 pub fn invariant_output_ids(shader: &HostShader) -> Vec<u64> {
     let Ok(c) = Container::parse(&shader.dxil) else { return vec![u64::MAX] };
-    let Some(p) = c.parts.iter().find(|p| &p.fourcc.0 == b"OSG1") else { return Vec::new() };
-    let d = p.data;
+    let Some(p) = c.parts.iter().find(|p| &p.fourcc.0 == b"PSV0") else { return vec![u64::MAX] };
+    invariant_ids_from_psv(p.data).unwrap_or_else(|| vec![u64::MAX])
+}
+
+/// [`invariant_output_ids`] from the bytes of a `PSV0` part (runtime info,
+/// resources, string table, semantic index table, signature elements).
+pub fn invariant_ids_from_psv(d: &[u8]) -> Option<Vec<u64>> {
     let u32_at = |o: usize| d.get(o..o + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
-    let (Some(n), Some(first)) = (u32_at(0), u32_at(4)) else { return vec![u64::MAX] };
-    let any = (0..n as usize).any(|k| matches!(u32_at(first as usize + 32 * k + 12).unwrap_or(1), 1..=3 | 64..=70));
-    if any { vec![u64::MAX] } else { Vec::new() }
+    let info_size = u32_at(0)? as usize;
+    let info = d.get(4..4 + info_size)?;
+    if info_size < 31 {
+        return None;
+    }
+    let (inputs, outputs) = (info[28] as usize, info[29] as usize);
+    let mut at = 4 + info_size;
+    let resources = u32_at(at)? as usize;
+    at += 4;
+    if resources > 0 {
+        let stride = u32_at(at)? as usize;
+        at += 4 + stride * resources;
+    }
+    let strings = u32_at(at)? as usize;
+    at += 4 + strings;
+    let indices = u32_at(at)? as usize;
+    at += 4 + 4 * indices;
+    if inputs + outputs == 0 {
+        return Some(Vec::new());
+    }
+    let stride = u32_at(at)? as usize;
+    at += 4;
+    if stride < 12 {
+        return None;
+    }
+    let mut ids = Vec::new();
+    for k in 0..outputs {
+        let e = at + stride * (inputs + k);
+        // name u32, index u32, rows u8, start u8, cols/alloc u8, kind u8
+        let kind = *d.get(e + 11)?;
+        if matches!(kind, 3 | 6 | 7 | 14 | 17..=20) {
+            ids.push(k as u64);
+        }
+    }
+    Some(ids)
+}
+
+#[cfg(test)]
+mod psv_tests {
+    /// A PSV0 as larp writes it: a vertex program with one input and
+    /// outputs position, then three colours.
+    fn psv(outputs: &[u8]) -> Vec<u8> {
+        let mut d = Vec::new();
+        d.extend(48u32.to_le_bytes());
+        let mut info = [0u8; 48];
+        info[28] = 1;
+        info[29] = outputs.len() as u8;
+        d.extend(info);
+        d.extend(0u32.to_le_bytes()); // resources
+        d.extend(4u32.to_le_bytes()); // string table
+        d.extend([0, b'C', 0, 0]);
+        d.extend(1u32.to_le_bytes()); // semantic indices
+        d.extend(0u32.to_le_bytes());
+        d.extend(16u32.to_le_bytes());
+        for kind in std::iter::once(0u8).chain(outputs.iter().copied()) {
+            d.extend(1u32.to_le_bytes());
+            d.extend(0u32.to_le_bytes());
+            d.extend([1, 0, 4, kind, 3, 0, 0, 0]);
+        }
+        d
+    }
+
+    #[test]
+    fn only_position_depth_and_their_kin_are_invariant() {
+        // position, colour, colour, colour
+        assert_eq!(super::invariant_ids_from_psv(&psv(&[3, 0, 0, 0])), Some(vec![0]));
+        // colour, position, clip, colour
+        assert_eq!(super::invariant_ids_from_psv(&psv(&[0, 3, 6, 0])), Some(vec![1, 2]));
+        // a pixel program: target, depth
+        assert_eq!(super::invariant_ids_from_psv(&psv(&[16, 17])), Some(vec![1]));
+        // unreadable: None (the caller then takes every output)
+        assert_eq!(super::invariant_ids_from_psv(&[1, 2, 3]), None);
+    }
 }
 
 /// Checks one candidate (layers B.1, B.3, B.4; see the module notes).
