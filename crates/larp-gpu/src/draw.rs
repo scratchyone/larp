@@ -9594,6 +9594,134 @@ impl State {
     /// record count at `count` if the title gives one: the GPU reads them
     /// from the buffer's host copy, where earlier dispatches may have
     /// written them. False if it cannot run on the host.
+    /// A title indirect mesh execution through `p` (bound as its mesh
+    /// pipeline, with its arguments) drawn by its split `split`
+    /// (`crate::meshsplit`'s indirect executions): the prep program turns
+    /// its records (`args`, `count`) into the index program's and the
+    /// indexed draw's, in order, in a place of the list's; the index
+    /// program's execution; the draw's; and the title's own execution of
+    /// the mesh pipeline for an execution the place cannot hold (the prep
+    /// program gives it the records then, and the others none). False when
+    /// none of that is recorded (the execution is drawn as made).
+    #[allow(clippy::too_many_arguments)]
+    fn execute_indirect_split(
+        &mut self,
+        list: &HostList,
+        p: &std::sync::Arc<HostPipeline>,
+        split: &crate::meshsplit::SplitHost,
+        (stride, max): (u32, u32),
+        args: (&ID3D12Resource, u64),
+        count: Option<(&ID3D12Resource, u64)>,
+        mesh_signature: &ID3D12CommandSignature,
+    ) -> bool {
+        use crate::meshsplit::{EI_DISPATCH_STRIDE, EI_DRAW_STRIDE, EI_HEAD};
+        if stride < 12 || max == 0 || list.is_compute() {
+            return false;
+        }
+        let Some(prep) = crate::meshsplit::ei_prep() else { return false };
+        let Some(host) = crate::host::host() else { return false };
+        let Some(index_signature) = crate::meshsplit::ei_index_signature(&host.device, &split.cs_root, split.out_param) else {
+            return false;
+        };
+        let Some(draw_signature) = host_signature(1, EI_DRAW_STRIDE) else { return false };
+        let had = &self.sent.had[0];
+        if (0..split.params as usize).any(|i| had.get(i).is_none_or(|h| h.kind == 0)) {
+            crate::meshsplit::fell_back(crate::meshsplit::Fallback::Unknown);
+            return false;
+        }
+        let mirror = (0..split.params as usize).map(|i| {
+            let h = &had[i];
+            Some(match h.kind {
+                k if k == Arg::Constants as u8 => crate::meshsplit::Mirror::Constants(&h.words),
+                k if k == Arg::Srv as u8 || k == Arg::RtasSrv as u8 => crate::meshsplit::Mirror::Srv(h.value),
+                k if k == Arg::Cbv as u8 => crate::meshsplit::Mirror::Cbv(h.value),
+                k if k == Arg::Uav as u8 => crate::meshsplit::Mirror::Uav(h.value),
+                _ => crate::meshsplit::Mirror::Table(h.value),
+            })
+        });
+        let mut saved = crate::meshsplit::Segment::default();
+        let ids = [
+            split.gfx.root.as_raw() as usize,
+            split.gfx.pso.as_raw() as usize,
+            split.cs_root.as_raw() as usize,
+            split.cs.as_raw() as usize,
+        ];
+        saved.push(list.id(), ids, (split.mirrored, split.out_param), (0, 0, 0), mirror);
+        let groups = u64::from(crate::meshsplit::ei_groups());
+        let place = (groups * u64::from(split.max_prims) * 12).next_multiple_of(256);
+        let out_bytes = (EI_HEAD + u64::from(max) * u64::from(EI_DISPATCH_STRIDE + EI_DRAW_STRIDE)).next_multiple_of(256);
+        if place > u64::from(u32::MAX) {
+            return false;
+        }
+        let Some((buffer, offset)) = list.split_index_place(place + out_bytes) else {
+            crate::meshsplit::fell_back(crate::meshsplit::Fallback::NoPlace);
+            return false;
+        };
+        let l = &list.list;
+        // SAFETY (every call below): an open direct list; the split's and
+        // the prep's pipelines and root signatures live for the run and are
+        // kept by the list; the title's records and count are its host
+        // copies, kept by the list; the place is the list's; root arguments
+        // the graphics bind point has for these root signatures' parameters.
+        unsafe {
+            let base = buffer.GetGPUVirtualAddress() + offset;
+            let out = base + place;
+            let out_at = offset + place;
+            crate::meshsplit::ei_barrier(&list.list7, 0);
+            l.SetComputeRootSignature(&prep.root);
+            l.SetPipelineState(&prep.pso);
+            let consts = [stride, max, u32::from(count.is_some()), split.max_prims, place as u32, base as u32, (base >> 32) as u32, 0];
+            l.SetComputeRoot32BitConstants(0, consts.len() as u32, consts.as_ptr().cast(), 0);
+            let records = args.0.GetGPUVirtualAddress() + args.1;
+            l.SetComputeRootShaderResourceView(1, records);
+            l.SetComputeRootShaderResourceView(2, count.map_or(records, |(b, at)| b.GetGPUVirtualAddress() + at));
+            l.SetComputeRootUnorderedAccessView(3, out);
+            l.SetComputeRootUnorderedAccessView(4, prep.stats.GetGPUVirtualAddress());
+            l.Dispatch(1, 1, 1);
+            crate::meshsplit::ei_barrier(&list.list7, 1);
+            l.SetComputeRootSignature(&split.cs_root);
+            l.SetPipelineState(&split.cs);
+            for (param, &arg) in saved.saved[..split.mirrored as usize].iter().enumerate() {
+                crate::meshsplit::set_arg(l, &saved, true, param as u32, arg);
+            }
+            l.ExecuteIndirect(&index_signature, max, &buffer, out_at + EI_HEAD, &buffer, out_at);
+            crate::meshsplit::ei_barrier(&list.list7, 2);
+            l.SetGraphicsRootSignature(&split.gfx.root);
+            l.SetPipelineState(&split.gfx.pso);
+            for (param, &arg) in saved.saved.iter().enumerate() {
+                crate::meshsplit::set_arg(l, &saved, false, param as u32, arg);
+            }
+            l.IASetIndexBuffer(Some(&crate::meshsplit::index_view(base, (place / 4) as u32)));
+            l.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            l.ExecuteIndirect(
+                &draw_signature,
+                max,
+                &buffer,
+                out_at + EI_HEAD + u64::from(max) * u64::from(EI_DISPATCH_STRIDE),
+                &buffer,
+                out_at,
+            );
+            // The title's own execution, of the records the place could not hold.
+            l.SetGraphicsRootSignature(&p.root);
+            l.SetPipelineState(&p.pso);
+            for (param, &arg) in saved.saved.iter().enumerate() {
+                crate::meshsplit::set_arg(l, &saved, false, param as u32, arg);
+            }
+            l.ExecuteIndirect(mesh_signature, max, args.0, args.1, &buffer, out_at + 4);
+            list.keep(&index_signature);
+            list.keep(&draw_signature);
+        }
+        self.keep_unk(list, split.cs.as_raw() as usize, split.cs_unk.as_ref());
+        self.keep_unk(list, split.cs_root.as_raw() as usize, split.cs_root_unk.as_ref());
+        self.keep_unk(list, split.gfx.pso.as_raw() as usize, split.gfx.pso_unk.as_ref());
+        self.keep_unk(list, split.gfx.root.as_raw() as usize, split.gfx.root_unk.as_ref());
+        self.host_roots[0] = 0;
+        self.host_pipeline = 0;
+        self.after_split(list);
+        crate::meshsplit::drawn();
+        true
+    }
+
     pub(crate) fn execute_indirect(
         &mut self,
         list: &HostList,
@@ -9664,11 +9792,7 @@ impl State {
             ));
             return Prepare::Dropped;
         }
-        let ei_split = if kind == MESH && crate::perf_flags::mesh_as_vs() {
-            crate::meshsplit::indirect(&p)
-        } else {
-            None
-        };
+        let ei_pipeline = (kind == MESH && crate::perf_flags::mesh_as_vs()).then(|| self.quad_pipeline(&p).unwrap_or_else(|| p.clone()));
         let len = u64::from(stride) * u64::from(max.max(1));
         let Some(args) = self.memo.find(arguments, len, Asker::Indirect) else {
             why("arguments outside title buffers");
@@ -9838,8 +9962,17 @@ impl State {
                 (&bounded, at),
                 counter.as_ref().map(|(s, c)| (&s.buffer, s.offset(*c))),
             );
-            crate::meshsplit::ei_seen(max, counter.is_some(), false);
-            let _ = ei_split;
+            let drawn = ei_pipeline.as_ref().is_some_and(|q| {
+                crate::meshsplit::indirect(q).is_some_and(|split| {
+                    self.execute_indirect_split(list, q, split, (stride, max), (&bounded, at), counter.as_ref().map(|(s, c)| (&s.buffer, s.offset(*c))), &signature)
+                })
+            });
+            crate::meshsplit::ei_seen(max, counter.is_some(), drawn);
+            if drawn {
+                list.note_gpu_work();
+                DRAWN.fetch_add(1, Ordering::Relaxed);
+                return Prepare::Ready;
+            }
         }
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.

@@ -1817,6 +1817,48 @@ mod tests {
         assert!(c.split(7) && c.direct_classes().is_empty());
     }
 
+    fn records(r: &[[u32; 3]], stride: u32) -> Vec<u8> {
+        let mut out = vec![0xeeu8; r.len() * stride as usize];
+        for (i, g) in r.iter().enumerate() {
+            for (k, w) in g.iter().enumerate() {
+                out[i * stride as usize + k * 4..][..4].copy_from_slice(&w.to_le_bytes());
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn mesh_split_ei_plan_tiles_the_records_in_order() {
+        let args = records(&[[3, 1, 1], [0, 1, 1], [2, 1, 1], [5, 0, 1]], 16);
+        let plan = ei_plan(&args, 16, 4, None, 10, 1 << 20);
+        assert_eq!((plan.split, plan.mesh), (4, 0));
+        assert_eq!(plan.dispatches, vec![(0, 3), (360, 0), (360, 2), (600, 0)]);
+        assert_eq!(plan.draws, vec![(90, 0), (0, 90), (60, 90), (0, 150)]);
+        // Each record's indices follow the one before it, with nothing between.
+        for w in plan.dispatches.windows(2).zip(plan.draws.windows(2)) {
+            let ((d0, d1), (r0, r1)) = ((w.0[0], w.0[1]), (w.1[0], w.1[1]));
+            assert_eq!(d1.0, d0.0 + u64::from(d0.1) * 10 * 12);
+            assert_eq!(r1.1, r0.1 + r0.0);
+        }
+    }
+
+    #[test]
+    fn mesh_split_ei_plan_takes_the_count_and_falls_back_whole() {
+        let args = records(&[[3, 1, 1], [2, 1, 1], [9, 1, 1]], 12);
+        // The count bounds the records; past it nothing is read.
+        assert_eq!(ei_plan(&args, 12, 3, Some(2), 10, 1 << 20).split, 2);
+        assert_eq!(ei_plan(&args, 12, 3, Some(7), 10, 1 << 20).split, 3);
+        assert_eq!(ei_plan(&args, 12, 3, Some(0), 10, 1 << 20), EiPlan { split: 0, mesh: 0, dispatches: vec![], draws: vec![] });
+        // A place one group short: the whole execution as mesh dispatches.
+        let full = 14 * 10 * 12;
+        assert_eq!(ei_plan(&args, 12, 3, None, 10, full).split, 3);
+        let short = ei_plan(&args, 12, 3, None, 10, full - 1);
+        assert_eq!((short.split, short.mesh, short.dispatches.len()), (0, 3, 0));
+        // Rows (y or z past 1): the whole execution as mesh dispatches.
+        let rows = records(&[[3, 1, 1], [2, 2, 1]], 12);
+        assert_eq!(ei_plan(&rows, 12, 2, None, 10, 1 << 20).mesh, 2);
+    }
+
     #[test]
     fn mesh_split_records_round_trip_and_refuse_damage() {
         let split = SplitRecord::Split(SplitCode { vs: vec![1, 2, 3], cs: vec![4; 9], lanes: 128, max_prims: 124 });
@@ -1831,4 +1873,309 @@ mod tests {
         assert_eq!(SplitRecord::decode(&extra), None);
         assert_eq!(SplitRecord::decode(b"VICMSPL0\x01"), None);
     }
+}
+// ---------------------------------------------------------------------------
+// The title's indirect mesh executions, split
+// ---------------------------------------------------------------------------
+
+/// Bytes of a split indirect execution's prep output before its records:
+/// the records to draw split, the records to draw as mesh dispatches.
+pub(crate) const EI_HEAD: u64 = 16;
+/// Bytes of one index-program record (its output's root view, then a
+/// dispatch's three counts) and of one indexed draw's record.
+pub(crate) const EI_DISPATCH_STRIDE: u32 = 20;
+pub(crate) const EI_DRAW_STRIDE: u32 = 20;
+
+/// Groups a split indirect execution's index place holds, over all its
+/// records (`LARP_MESH_SPLIT_EI_GROUPS`, default 1024): more, and the whole
+/// execution is drawn as the title's mesh dispatches.
+pub(crate) fn ei_groups() -> u32 {
+    static GROUPS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *GROUPS.get_or_init(|| {
+        std::env::var("LARP_MESH_SPLIT_EI_GROUPS").ok().and_then(|v| v.trim().parse().ok()).filter(|&g| g > 0).unwrap_or(1024)
+    })
+}
+
+/// What a split indirect execution's prep program makes of its records:
+/// per record drawn split, the index program's record (the index place's
+/// byte offset of its indices, its groups) and the indexed draw's (its index
+/// count, its first index); and how many records go each way.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct EiPlan {
+    pub(crate) split: u32,
+    pub(crate) mesh: u32,
+    /// (byte offset, groups) a record.
+    pub(crate) dispatches: Vec<(u64, u32)>,
+    /// (index count, first index) a record.
+    pub(crate) draws: Vec<(u32, u32)>,
+}
+
+/// The prep program's computation ([`EI_PREP`]), on the CPU, for the proof
+/// and the tests: `args` the title's records (`stride` bytes each, `max` of
+/// them, the first `count` executed when there is a count), `max_prims`
+/// triangle slots a group, `place` bytes of index place. Every record's
+/// groups are `x` when its `y` and `z` are 1, none when any is 0; a record
+/// with other `y`, `z`, or records that need more than `place`, draw the
+/// whole execution as its mesh dispatches (`mesh` = the records, `split` 0).
+pub(crate) fn ei_plan(args: &[u8], stride: u32, max: u32, count: Option<u32>, max_prims: u32, place: u64) -> EiPlan {
+    let n = count.map_or(max, |c| c.min(max));
+    let word = |at: usize| args.get(at..at + 4).map_or(0, |w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]));
+    let per_group = u64::from(max_prims) * 12;
+    let mut at = 0u64;
+    let mut whole = true;
+    let mut plan = EiPlan { split: 0, mesh: 0, dispatches: Vec::new(), draws: Vec::new() };
+    for i in 0..n as usize {
+        let r = i * stride as usize;
+        let (x, y, z) = (word(r), word(r + 4), word(r + 8));
+        let groups = if x == 0 || y == 0 || z == 0 {
+            0
+        } else if y == 1 && z == 1 {
+            x
+        } else {
+            whole = false;
+            0
+        };
+        let bytes = u64::from(groups) * per_group;
+        if at + bytes > place {
+            whole = false;
+        }
+        plan.dispatches.push((at, groups));
+        plan.draws.push((groups.saturating_mul(max_prims).saturating_mul(3), (at / 4) as u32));
+        at += bytes;
+    }
+    if whole {
+        plan.split = n;
+    } else {
+        plan.mesh = n;
+        plan.dispatches.clear();
+        plan.draws.clear();
+    }
+    plan
+}
+
+/// The prep program: one thread walks the records in order ([`ei_plan`]).
+/// `b0`: stride, records asked for, whether there is a count, triangle
+/// slots a group, the place's bytes, the place's address (low, high).
+/// `t0` the records, `t1` the count, `u0` the output (`EI_HEAD` bytes of
+/// counts, then the index program's records, then the draws'), `u1` the
+/// run's counts (executions, drawn split, drawn as mesh dispatches).
+pub(crate) const EI_PREP: &str = r"
+cbuffer C : register(b0) { uint stride; uint maxRecords; uint counted; uint maxPrims; uint place; uint baseLo; uint baseHi; uint pad; };
+ByteAddressBuffer records : register(t0);
+ByteAddressBuffer countBuf : register(t1);
+RWByteAddressBuffer outp : register(u0);
+RWByteAddressBuffer stats : register(u1);
+[numthreads(1, 1, 1)]
+void main() {
+    uint n = maxRecords;
+    if (counted != 0) { n = min(n, countBuf.Load(0)); }
+    uint perGroup = maxPrims * 12;
+    uint at = 0;
+    bool whole = true;
+    uint dispatches = 16;
+    uint draws = 16 + maxRecords * 20;
+    for (uint i = 0; i < n; ++i) {
+        uint3 g = records.Load3(i * stride);
+        uint groups = 0;
+        if (g.x != 0 && g.y != 0 && g.z != 0) {
+            if (g.y == 1 && g.z == 1) { groups = g.x; } else { whole = false; }
+        }
+        uint room = (place - min(at, place)) / max(perGroup, 1u);
+        if (groups > room) { whole = false; }
+        uint bytes = whole ? groups * perGroup : 0;
+        uint lo = baseLo + at;
+        uint hi = baseHi + (lo < baseLo ? 1u : 0u);
+        outp.Store(dispatches + i * 20, lo);
+        outp.Store(dispatches + i * 20 + 4, hi);
+        outp.Store3(dispatches + i * 20 + 8, uint3(groups, 1, 1));
+        outp.Store4(draws + i * 20, uint4(groups * maxPrims * 3, 1, at / 4, 0));
+        outp.Store(draws + i * 20 + 16, 0);
+        at += bytes;
+    }
+    outp.Store2(0, whole ? uint2(n, 0) : uint2(0, n));
+    uint ignored;
+    stats.InterlockedAdd(0, 1, ignored);
+    stats.InterlockedAdd(whole ? 4 : 8, 1, ignored);
+}
+";
+
+/// The prep program's root signature and pipeline, and the run's counts
+/// (a buffer the CPU reads where it is).
+pub(crate) struct EiPrep {
+    pub(crate) root: ID3D12RootSignature,
+    pub(crate) pso: ID3D12PipelineState,
+    pub(crate) stats: ID3D12Resource,
+    stats_at: *const u32,
+}
+
+// SAFETY: D3D12 objects are free-threaded; the counts are only read.
+unsafe impl Send for EiPrep {}
+// SAFETY: as above.
+unsafe impl Sync for EiPrep {}
+
+impl EiPrep {
+    /// The run's counts: executions prepared, drawn split, drawn as mesh dispatches.
+    pub(crate) fn counts(&self) -> [u32; 3] {
+        // SAFETY: three words of the mapped buffer, written by the card.
+        unsafe { std::array::from_fn(|i| std::ptr::read_volatile(self.stats_at.add(i))) }
+    }
+}
+
+/// [`EiPrep`], made once.
+pub(crate) fn ei_prep() -> Option<&'static EiPrep> {
+    static PREP: std::sync::OnceLock<Option<EiPrep>> = std::sync::OnceLock::new();
+    PREP.get_or_init(|| {
+        let device = &crate::host::host()?.device;
+        match ei_prep_for(device) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                tracing::warn!(error = %e, "mesh split: no prep program: indirect executions stay mesh dispatches");
+                None
+            }
+        }
+    })
+    .as_ref()
+}
+
+/// [`EiPrep`] on `device`.
+pub(crate) fn ei_prep_for(device: &ID3D12Device) -> windows::core::Result<EiPrep> {
+    use windows::Win32::Graphics::Direct3D::{Fxc::D3DCompile, ID3DBlob};
+    let mut code: Option<ID3DBlob> = None;
+    let mut errors: Option<ID3DBlob> = None;
+    // SAFETY: the source and names live through the call.
+    let compiled = unsafe {
+        D3DCompile(
+            EI_PREP.as_ptr().cast(),
+            EI_PREP.len(),
+            windows::core::s!("mesh split prep"),
+            None,
+            None,
+            windows::core::s!("main"),
+            windows::core::s!("cs_5_1"),
+            0,
+            0,
+            &mut code,
+            Some(&mut errors),
+        )
+    };
+    if let Err(e) = compiled {
+        if let Some(errors) = errors {
+            // SAFETY: the blob's own bytes.
+            let text = unsafe { std::slice::from_raw_parts(errors.GetBufferPointer().cast::<u8>(), errors.GetBufferSize()) };
+            tracing::warn!("mesh split: the prep program did not compile: {}", String::from_utf8_lossy(text));
+        }
+        return Err(e);
+    }
+    let code = code.ok_or_else(windows::core::Error::empty)?;
+    let root = crate::host::root_signature_from_params(
+        device,
+        &[
+            crate::host::root_param_constants(0, 8),
+            crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 0),
+            crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 1),
+            crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
+            crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 1),
+        ],
+    )?;
+    // SAFETY: the blob's own bytes; a plain buffer on a heap the CPU reads.
+    unsafe {
+        let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
+        let pso = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::transmute_copy(&root),
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() },
+            ..Default::default()
+        })?;
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_CUSTOM,
+            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+            MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+            ..Default::default()
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: 256,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut stats: Option<ID3D12Resource> = None;
+        device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut stats)?;
+        let stats = stats.ok_or_else(windows::core::Error::empty)?;
+        let mut at = std::ptr::null_mut();
+        stats.Map(0, None, Some(&mut at))?;
+        std::ptr::write_bytes(at.cast::<u8>(), 0, 256);
+        Ok(EiPrep { root, pso, stats, stats_at: at.cast_const().cast() })
+    }
+}
+
+/// The command signature of a split's index program run by records of
+/// [`EI_DISPATCH_STRIDE`] bytes: its output's root view (`out_param` of
+/// `root`), then a dispatch. One a root signature.
+pub(crate) fn ei_index_signature(device: &ID3D12Device, root: &ID3D12RootSignature, out_param: u32) -> Option<ID3D12CommandSignature> {
+    use windows::core::Interface;
+    static MADE: std::sync::Mutex<Vec<(usize, u32, ID3D12CommandSignature)>> = std::sync::Mutex::new(Vec::new());
+    let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+    let key = root.as_raw() as usize;
+    if let Some((_, _, s)) = made.iter().find(|(r, p, _)| *r == key && *p == out_param) {
+        return Some(s.clone());
+    }
+    let args = [
+        D3D12_INDIRECT_ARGUMENT_DESC {
+            Type: D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW,
+            Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 {
+                UnorderedAccessView: D3D12_INDIRECT_ARGUMENT_DESC_0_4 { RootParameterIndex: out_param },
+            },
+        },
+        D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, ..Default::default() },
+    ];
+    let desc = D3D12_COMMAND_SIGNATURE_DESC {
+        ByteStride: EI_DISPATCH_STRIDE,
+        NumArgumentDescs: args.len() as u32,
+        pArgumentDescs: args.as_ptr(),
+        NodeMask: 0,
+    };
+    let mut signature: Option<ID3D12CommandSignature> = None;
+    // SAFETY: a description of live arguments for a live root signature.
+    if let Err(e) = unsafe { device.CreateCommandSignature(&desc, root, &mut signature) } {
+        tracing::warn!(error = %e, "mesh split: no index program command signature");
+        return None;
+    }
+    let signature = signature?;
+    made.push((key, out_param, signature.clone()));
+    Some(signature)
+}
+
+/// The global barriers of a split indirect execution: before the prep
+/// program reads the title's records (made ready for the execution by the
+/// title's own barrier: chained from there), after it (its records read
+/// by the index program's execution and the draw's), after the index
+/// program (its indices read by the draw).
+pub(crate) fn ei_barrier(list7: &ID3D12GraphicsCommandList7, which: u8) {
+    use windows::Win32::Graphics::Direct3D12 as d;
+    let (sync, access) = match which {
+        0 => (
+            [d::D3D12_BARRIER_SYNC_EXECUTE_INDIRECT, d::D3D12_BARRIER_SYNC_COMPUTE_SHADING],
+            [d::D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT, d::D3D12_BARRIER_ACCESS_SHADER_RESOURCE],
+        ),
+        1 => (
+            [d::D3D12_BARRIER_SYNC_COMPUTE_SHADING, d::D3D12_BARRIER_SYNC_EXECUTE_INDIRECT],
+            [d::D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, d::D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT],
+        ),
+        _ => (
+            [d::D3D12_BARRIER_SYNC_COMPUTE_SHADING, d::D3D12_BARRIER_SYNC_INDEX_INPUT],
+            [d::D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, d::D3D12_BARRIER_ACCESS_INDEX_BUFFER],
+        ),
+    };
+    let g = D3D12_GLOBAL_BARRIER { SyncBefore: sync[0], SyncAfter: sync[1], AccessBefore: access[0], AccessAfter: access[1] };
+    let group = D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_GLOBAL,
+        NumBarriers: 1,
+        Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &g },
+    };
+    // SAFETY: one global barrier of a group on the stack.
+    unsafe { list7.Barrier(&[group]) };
 }
