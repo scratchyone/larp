@@ -1201,7 +1201,7 @@ mod tests {
         let real_output = Some(("DLSS RR  preset E".to_owned(), Some("1920x1088 -> 3840x2160".to_owned())));
         let samples = run();
         let s = summarize(&samples).unwrap();
-        let prev = Previous { avg_fps: 90.0, ..Previous::default() };
+        let prev = Previous { avg_fps: 90.0, low1_fps: 21.0, low01_fps: 19.0, ..Previous::default() };
         let p = panel(&Results {
             meta: &meta,
             summary: Some(&s),
