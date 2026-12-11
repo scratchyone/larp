@@ -691,3 +691,26 @@ fn invariant_slice_follows_control_dependence_only() {
     };
     assert_ne!(invariant_slice(&guarded(true)), invariant_slice(&guarded(false)));
 }
+
+/// A vertex program writing position (id 0) and three colours (ids 1-3):
+/// with only id 0 invariant, the colours' code may change, the position's not.
+#[test]
+fn only_the_position_output_is_invariant_in_a_vertex_program() {
+    use super::check_bridge::invariant_slice_for;
+    let build = |colour_alt: bool, pos_alt: bool| {
+        straight(|k, b, x, y, z| {
+            let two = k.m.f32(2f32.to_bits());
+            let p = if pos_alt { k.m.bin(b, Bin::Add, x, x) } else { fmul(k, b, x, two) };
+            k.store(b, 1, y);
+            k.store(b, 2, z);
+            let c = if colour_alt { k.m.bin(b, Bin::Add, y, y) } else { fmul(k, b, y, two) };
+            k.store(b, 3, c);
+            p
+        })
+    };
+    let ids = [0u64];
+    let base = invariant_slice_for(&build(false, false), &ids);
+    assert!(!base.is_empty());
+    assert_eq!(base, invariant_slice_for(&build(true, false), &ids), "a colour may change");
+    assert_ne!(base, invariant_slice_for(&build(false, true), &ids), "the position may not");
+}
