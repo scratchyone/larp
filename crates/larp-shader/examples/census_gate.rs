@@ -41,19 +41,31 @@ fn main() {
     }
 }
 
+/// The end of the title's view slots in a host view heap of `views`
+/// (`larp-gpu` `descriptor::host::title_end`: the null slot, the title's
+/// end slot, 1 << 17 single slots and 1 << 18 staged views follow).
+fn title_end(views: u32) -> u32 {
+    views - 2 - (1 << 17) - (1 << 18)
+}
+
+/// windy: NVIDIA, f16 RTZ, native 16-bit; its view heap holds 1,000,000
+/// views (`PORTABLE_VIEWS`) or 1 << 21 (`UNCAPPED_VIEWS`, `-uncapped`), as
+/// `descriptor::host::probe_view_limit` sets the clamps.
 fn set_profile(name: &str) {
     use larp_shader::emit::*;
-    let wave = match name {
-        "windy" => 32,
-        "windy-wave64" => 64,
+    let (wave, views) = match name {
+        "windy" => (32, 1_000_000),
+        "windy-wave64" => (64, 1_000_000),
+        "windy-uncapped" => (32, 1 << 21),
+        "windy-uncapped-wave64" => (64, 1 << 21),
         _ => panic!("unknown profile {name}"),
     };
     set_host_max_wave(wave);
     set_host_hw_f16_rtz(true);
     set_host_native16(true);
     set_host_nvidia(true);
-    set_view_heap_limit(999_999);
-    set_view_title_limit(606_783);
+    set_view_heap_limit(views - 1);
+    set_view_title_limit(title_end(views));
 }
 
 fn run(a: &[String]) {
