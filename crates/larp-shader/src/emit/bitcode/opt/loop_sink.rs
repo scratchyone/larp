@@ -309,7 +309,8 @@ mod tests {
         let mask = m.i8(15);
         let undef = m.undef(i32t);
         let x = m.call(entry, tid, vec![k93, k0]);
-        let n = m.bin(entry, Bin::And, x, m.i32(7));
+        let k7 = m.i32(7);
+        let n = m.bin(entry, Bin::And, x, k7);
         let base = m.bin(entry, Bin::Shl, x, k4);
         let h = m.call(entry, heap, vec![k218, k0, kf, kf]);
         let srv_props = m.aggregate(props_ty, &[k11, k0]);
