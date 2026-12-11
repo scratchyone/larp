@@ -157,18 +157,18 @@ pub fn written() -> u64 {
 }
 
 /// Bytes written by table (events by their kind, `256 + kind`).
-static TALLY: [std::sync::atomic::AtomicU64; 320] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 320];
+static TALLY: [std::sync::atomic::AtomicU64; 384] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 384];
 
 /// Counts a record's bytes; every 2^18 records, a line with the tables
 /// (and events) that wrote the most, so a capture that slows its run
 /// shows what fills its stream.
-fn tally(table: u8, slot: u16, len: usize, seq: u64, total: u64) {
+fn tally(table: u8, slot: u16, side: u16, len: usize, seq: u64, total: u64) {
     use std::sync::atomic::Ordering::Relaxed;
-    let at = if table == T_EVENT {
-        256 + usize::from(slot).min(63)
-    } else {
-        usize::from(table)
+    let at = match table {
+        T_EVENT if slot == Ev::Side as u16 => 320 + usize::from(side).min(63),
+        T_EVENT => 256 + usize::from(slot).min(63),
+        _ => usize::from(table),
     };
     TALLY[at].fetch_add(len as u64, Relaxed);
     if seq % (1 << 18) != 0 {
@@ -185,7 +185,9 @@ fn tally(table: u8, slot: u16, len: usize, seq: u64, total: u64) {
         .iter()
         .take(8)
         .map(|&(b, i)| {
-            if i >= 256 {
+            if i >= 320 {
+                format!("side{}={}MB", i - 320, b >> 20)
+            } else if i >= 256 {
                 format!("event{}={}MB", i - 256, b >> 20)
             } else {
                 format!("table{i}={}MB", b >> 20)
@@ -270,6 +272,9 @@ impl Rec {
         tally(
             self.buf[4 + 8 + 4],
             u16::from_le_bytes([self.buf[4 + 8 + 5], self.buf[4 + 8 + 6]]),
+            self.buf
+                .get(4 + HEADER..4 + HEADER + 2)
+                .map_or(0, |b| u16::from_le_bytes([b[0], b[1]])),
             self.buf.len(),
             o.seq,
             o.bytes,

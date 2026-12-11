@@ -71,9 +71,20 @@ pub(crate) fn words_bytes(side: Side, w: &[u64], at: usize, len: usize, result: 
         for &x in w {
             r.v(x);
         }
-        r.bytes(at as *const u8, len);
+        lean_bytes(&mut r, at as *const u8, len);
         r.v(result);
         r.finish();
+    }
+}
+
+/// Title memory or streamed bytes a side call carries: none in a lean
+/// capture before its window (the window's memory and card state stand for
+/// them; the player skips a null's copy).
+fn lean_bytes(r: &mut Rec, at: *const u8, len: usize) {
+    if super::mem::lean_closed() {
+        r.bytes(std::ptr::null(), 0);
+    } else {
+        r.bytes(at, len);
     }
 }
 
@@ -145,7 +156,7 @@ pub(crate) fn hand_out_loaded(l: &crate::mips::Loaded, got: u64) {
             .v(l.memory as u64)
             .v(l.size)
             .v(l.row_prefix_len as u64);
-        r.bytes(l.memory as *const u8, l.size as usize);
+        lean_bytes(&mut r, l.memory as *const u8, l.size as usize);
         r.v(got);
         r.finish();
     }
@@ -162,7 +173,7 @@ pub(crate) fn read_into(handle: u64, offset: u64, len: u64, got: *mut u8) {
 pub(crate) fn landed(at: *const u8, len: usize, ok: bool) {
     if let Some(mut r) = rec(Side::MipsLanded) {
         r.v(u8::from(ok));
-        r.bytes(at, len);
+        lean_bytes(&mut r, at, len);
         r.v(at as u64);
         r.finish();
     }
