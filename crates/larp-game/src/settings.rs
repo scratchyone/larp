@@ -752,7 +752,7 @@ pub const SETTINGS: &[Setting] = &[
     // picture keeps the old level until the renderer's resources are
     // made again. Seen on an RTX 5080: ultra set in the menu left the
     // shadows as they were, ultra from the start drew them blocky.
-    untested("rt_local_shadows", "Ray-traced local shadows", "Ray-traced shadows of local lights.", 0x58c, Kind::I32, QUALITY, When::Start("the title takes the value while it runs, but draws with it only once its renderer's resources are made again")),
+    untested("rt_local_shadows", "Ray-traced local shadows", "Ray-traced shadows of local lights.", 0x58c, Kind::I32, QUALITY, When::Start("restart required: the title builds its local-light shadow table once, in the mode this had then, and a later change crashes it")),
     untested("rt_lod_light_shadows", "Ray-traced distant lights", "Ray-traced shadows of distant lights.", 0x590, Kind::Bool, SWITCH, When::Now),
     untested("rt_dynamic_shadows", "Ray-traced moving shadows", "Ray-traced shadows of moving objects.", 0x591, Kind::Bool, SWITCH, When::Now),
     untested("shadow_alpha_shadow_quality", "See-through shadow quality", "Quality of shadows of see-through surfaces.", 0x59c, Kind::I32, QUALITY, When::Now),
@@ -792,10 +792,14 @@ mod when_tests {
     use super::{SETTINGS, When};
 
     #[test]
-    fn ray_traced_local_shadows_do_not_claim_to_take_effect_at_once() {
-        // A change made in the menu did not reach the picture until a
-        // restart (or another row's frame reset), so the menu must not
-        // say "at once" for it.
+    fn ray_traced_local_shadows_change_only_at_the_next_start() {
+        // The title builds its local-light shadow table once (0x5b28160,
+        // only while 0x84cea58 is null) in the layout the RT-local flags
+        // (0x8d59c28/29, set from this field by reset callback 0x327d9b0)
+        // had then. Turned on later, live or through a frame reset, a
+        // light reads a slot that layout never made: the AV at title
+        // 0x4eab9b4 (features smoke, 2026-12-11; HOME-3110). So no path
+        // may give it to the title while it runs.
         let s = SETTINGS.iter().find(|s| s.key == "rt_local_shadows").expect("the option is there");
         assert!(matches!(s.when, When::Start(_)), "{:?}", s.when);
     }

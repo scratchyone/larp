@@ -89,22 +89,14 @@ const SWITCH: &[f64] = &[0.0, 1.0];
 /// console's value (offered only with [`Ask::below_console`]) to the best the
 /// title takes; `console` is the index of the console's own (the title's
 /// boot value under larp, HOME-2978 `block_rows.csv`). Values and readers per
-/// reports HOME-2978 and HOME-3013. Costs are first guesses except
-/// rt_local_shadows (+1.4 ms, measured on windy) and the LOD scale (+11.7 ms
+/// reports HOME-2978 and HOME-3013. rt_local_shadows is not one: the title
+/// takes it only at its start (`crate::settings`). Costs are first guesses
+/// except the LOD scale (+11.7 ms
 /// from 1 to 2, measured; each step here is a share of it); the probe
 /// (`LARP_AUTO_QUALITY_PROBE`) measures them all. A step below the console
 /// is weighted as more visible than one above it: it takes away what the
 /// game was made with.
 pub const KNOBS: &[Knob] = &[
-    Knob {
-        key: "rt_local_shadows",
-        place: Place::Field { at: 0x58c, kind: Kind::I32 },
-        levels: SWITCH,
-        console: 0,
-        step_ms: &[1.4],
-        visual: &[0.45],
-        change: Change::Pop,
-    },
     Knob {
         key: "rt_directional_shadows",
         place: Place::Field { at: 0x588, kind: Kind::I32 },
@@ -885,8 +877,7 @@ mod tests {
             steps.iter().all(|s| KNOBS[s.knob].change != Change::Masked),
             "{steps:?}"
         );
-        // rt_local_shadows has the best seen-per-ms of the live ones.
-        assert_eq!(KNOBS[steps[0].knob].key, "rt_local_shadows");
+        assert!(steps.iter().all(|s| KNOBS[s.knob].key != "rt_local_shadows"));
         // At a masked moment the reset-only ones go up too.
         let more = run(&mut c, 30 * 120, 4.0, 6.0, true);
         assert!(
@@ -1043,6 +1034,21 @@ mod tests {
                     assert_eq!(s.target, crate::settings::Target::UpscalerScale)
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod start_only {
+    use super::KNOBS;
+    use crate::settings::{SETTINGS, When};
+
+    #[test]
+    fn no_knob_is_a_setting_the_title_takes_only_at_its_start() {
+        assert!(KNOBS.iter().all(|k| k.key != "rt_local_shadows"));
+        for k in KNOBS {
+            let s = SETTINGS.iter().find(|s| s.key == k.key).unwrap();
+            assert!(!matches!(s.when, When::Start(_)), "{}", k.key);
         }
     }
 }
