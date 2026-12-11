@@ -33,7 +33,7 @@ pub const MAX_SLICE: usize = 20_000;
 /// The deepest operand chain one copy follows (the copy recurses: bounded stack use).
 pub const MAX_DEPTH: usize = 1_500;
 /// The most reference instructions one shader may copy in all (bounded translate time).
-pub const MAX_COPIED: usize = 200_000;
+pub const MAX_COPIED: usize = 2_000_000;
 
 pub struct SpliceEnv {
     snap: Snapshot,
