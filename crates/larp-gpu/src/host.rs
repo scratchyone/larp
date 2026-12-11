@@ -15511,6 +15511,19 @@ impl HostList {
         Some((buffer, offset, gpu, data))
     }
 
+    /// Descriptor list words in the chunk's raw SRV. The SRV starts at byte
+    /// zero; the shader reads a dword at the list's byte offset. (Upstream's
+    /// list packing; our table lists take [`Self::scratch_view`] slabs.)
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn scratch_words(&self, words: usize) -> Option<(windows::core::InterfaceRef<'_, ID3D12Resource>, u64, *mut u32)> {
+        if words == 0 {
+            return None;
+        }
+        let (place, _, data) = self.scratch_at::<4>((words as u64).checked_mul(4)?, true)?;
+        let (buffer, offset) = place?;
+        Some((buffer, offset, data.cast()))
+    }
+
     /// Reserves aligned bytes; with `place`, also returns the buffer lent
     /// as [`Self::scratch_view`] says and the offset in it.
     #[allow(clippy::type_complexity)]
