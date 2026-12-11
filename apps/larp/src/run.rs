@@ -21,6 +21,7 @@ pub fn run(
     // A title that relaunched itself: the old process must be gone first.
     larp_hle::modules::lifecycle::wait_for_previous();
     let cfg = larp_core::Config::load()?;
+    larp_loader::nv_telemetry_from_env();
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let prepared = larp_loader::prepare(&original)?;
     let original_hash = prepared.original_hash.clone();

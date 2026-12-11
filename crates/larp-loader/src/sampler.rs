@@ -473,7 +473,7 @@ fn tsc() -> u64 {
 }
 
 /// The ids of this process's threads but `except`.
-fn thread_ids(except: u32) -> Vec<u32> {
+pub(crate) fn thread_ids(except: u32) -> Vec<u32> {
     // SAFETY: plain queries and a snapshot of the threads.
     let (process, snapshot) = unsafe {
         (
