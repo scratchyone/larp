@@ -542,7 +542,7 @@ fn turn(frame: u64) {
         }
         // While a capture plays, the player reads the frame's values
         // ([`replay_frame_end`]).
-        Phase::Settling if crate::replay::replaying() => {}
+        Phase::Settling if crate::replay::replaying() || crate::replay::bench::live_timing() => {}
         Phase::Settling => {
             state.presents += 1;
             let open = OPEN.load(Relaxed);

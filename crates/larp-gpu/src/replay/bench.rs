@@ -80,6 +80,29 @@ fn timing_mode() -> bool {
     super::replaying() && mode() == Mode::Timing
 }
 
+/// A live capture's golden oracle times its frames too
+/// (`LARP_REPLAY_LIVE_TIMING`, default on): its `timing.csv` is the live
+/// side of a pass-by-pass compare with a replay. As in timing mode a
+/// frame's times are read at the next present, never waited for, so every
+/// other frame of the window is timed.
+fn live_timing_asked() -> bool {
+    std::env::var("LARP_REPLAY_LIVE_TIMING").map_or(true, |v| v.trim() != "0")
+}
+
+static LIVE_TIMING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a live capture's oracle owns `crate::gpuprof`'s captures (its
+/// presents leave a settling capture to [`Bench`]).
+pub(crate) fn live_timing() -> bool {
+    LIVE_TIMING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Frames' times are read at the next present (timing mode, a live
+/// capture's oracle).
+fn pipelined() -> bool {
+    timing_mode() || live_timing()
+}
+
 /// Which frames get a picture, its raw read-back and its oracle lines.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Shots {
@@ -235,7 +258,7 @@ impl Bench {
     /// its picture.
     pub fn frame_end(&mut self, frame: u64, repeat: u32) -> anyhow::Result<()> {
         self.spent = EndTimes::default();
-        if timing_mode() {
+        if pipelined() {
             self.read_settled()?;
             if self.timed {
                 self.settling = Some((frame, repeat));
@@ -496,7 +519,8 @@ pub(crate) fn start_live(out: &Path, live: LiveFrames) -> anyhow::Result<()> {
         LiveFrames::Window { most } => (None, most),
     };
     let mut bench = Bench::open(out)?;
-    bench.timing_on = false;
+    bench.timing_on = live_timing_asked();
+    LIVE_TIMING.store(bench.timing_on, std::sync::atomic::Ordering::Relaxed);
     let mut a = Active {
         bench,
         frames: Some(frames.unwrap_or((u64::MAX, u64::MAX))),
@@ -572,6 +596,9 @@ pub(crate) fn presented() {
             a.failed.get_or_insert(format!("frame {}: {e:#}", a.frame));
         }
         spent = a.bench.spent;
+    } else if let Err(e) = a.bench.read_settled() {
+        // The window's last timed frame, read at the first present after it.
+        a.failed.get_or_insert(format!("frame {}: {e:#}", a.frame));
     }
     if super::replaying() {
         a.clock.presented(a.frame, a.repeat, spent, started.elapsed());
@@ -604,12 +631,16 @@ pub(crate) fn window_begins() {
 /// what is buffered; an error if any frame's output could not be written.
 pub fn finish() -> anyhow::Result<()> {
     LIVE.store(false, std::sync::atomic::Ordering::Relaxed);
+    LIVE_TIMING.store(false, std::sync::atomic::Ordering::Relaxed);
     let Some(mut a) = active().take() else { return Ok(()) };
     let what = if a.repeat == 0 { "the play".to_owned() } else { format!("loop pass {}", a.repeat) };
     a.clock.pass_line(&what);
     if a.open {
         crate::screenshot::cancel(a.bench.shot.take().unwrap_or(0));
-        let _ = crate::gpuprof::replay_frame_end(Duration::ZERO);
+        // A frame cut short is not timed; one that settles is read below.
+        if a.bench.timed {
+            let _ = crate::gpuprof::replay_frame_end(Duration::ZERO);
+        }
     }
     a.bench.finish()?;
     match a.failed {
