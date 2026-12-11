@@ -1486,6 +1486,84 @@ pub unsafe fn updating(manager: usize) {
     unsafe { count::entered(manager) };
 }
 
+/// `LARP_TEST_APPLY=<secs>:<key>=<value>` (tests only; unset, nothing):
+/// that many seconds after the world is first drawn, the row of `key` is
+/// given `value` exactly as F10 gives it on Enter ([`menu::change`]), so a
+/// change is made in the world without keys, by the same path.
+#[derive(Debug, Clone, PartialEq)]
+struct TestApply {
+    after_s: f64,
+    key: String,
+    value: String,
+}
+
+fn parse_test_apply(v: &str) -> Option<TestApply> {
+    let (secs, rest) = v.trim().split_once(':')?;
+    let (key, value) = rest.split_once('=')?;
+    let after_s = secs.trim().parse::<f64>().ok().filter(|s| s.is_finite() && *s >= 0.0)?;
+    let (key, value) = (key.trim(), value.trim());
+    (!key.is_empty() && !value.is_empty()).then(|| TestApply { after_s, key: key.to_owned(), value: value.to_owned() })
+}
+
+/// [`TestApply`] as asked, when the world was first seen drawn, and done.
+static TEST_APPLY: Mutex<Option<(TestApply, Option<std::time::Instant>, bool)>> = Mutex::new(None);
+
+fn test_apply() {
+    static READ: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let asked = *READ.get_or_init(|| {
+        let Ok(v) = larp_core::switch::var("LARP_TEST_APPLY") else { return false };
+        match parse_test_apply(&v) {
+            Some(t) => {
+                println!(
+                    "settings       test apply: {}={} {} s after the world is first drawn (LARP_TEST_APPLY)",
+                    t.key, t.value, t.after_s
+                );
+                *TEST_APPLY.lock().unwrap_or_else(|e| e.into_inner()) = Some((t, None, false));
+                true
+            }
+            None => {
+                tracing::warn!("settings: LARP_TEST_APPLY={v} is not <secs>:<key>=<value>, not used");
+                false
+            }
+        }
+    });
+    if !asked {
+        return;
+    }
+    let mut t = TEST_APPLY.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((ask, since, done)) = t.as_mut() else { return };
+    if *done {
+        return;
+    }
+    if since.is_none() {
+        if larp_gpu::autoq::totals().1 == 0 {
+            return;
+        }
+        *since = Some(std::time::Instant::now());
+    }
+    if since.is_some_and(|s| s.elapsed().as_secs_f64() < ask.after_s) {
+        return;
+    }
+    *done = true;
+    let ask = ask.clone();
+    drop(t);
+    let mut guard = state();
+    let Some(s) = guard.as_mut() else { return };
+    println!("settings       test apply: giving {}={} as F10's Enter does", ask.key, ask.value);
+    if !apply_as_menu(s, &ask.key, &ask.value) {
+        println!("settings       test apply: {}={} is no row and value of the menu, nothing given", ask.key, ask.value);
+    }
+}
+
+/// Gives row `key` the value `value` by the menu's own change, as F10's
+/// Enter does; false if there is no such row or value.
+fn apply_as_menu(s: &mut State, key: &str, value: &str) -> bool {
+    let Some(o) = s.opts.iter().position(|o| o.def.key == key) else { return false };
+    let Some(pick) = parse(s.opts[o].def, value) else { return false };
+    menu::change(s, o, pick);
+    true
+}
+
 /// Block fields auto quality gives the title at the manager's next set.
 static AUTO_GIVES: Mutex<Vec<(usize, Kind, f64)>> = Mutex::new(Vec::new());
 
@@ -1548,6 +1626,7 @@ fn auto_quality() {
 pub unsafe fn asking(manager: usize) {
     lod_scale_once();
     auto_quality();
+    test_apply();
     #[cfg(feature = "diagnostics")]
     count::asked();
     // SAFETY: the caller's.
@@ -2210,5 +2289,61 @@ mod rr_start_tests {
         assert!(s.file.text().contains("ray_reconstruction = off"));
         let _ = std::fs::remove_file(&s.path);
         larp_gpu::rr::ask(None);
+    }
+}
+
+#[cfg(test)]
+mod test_apply_tests {
+    use super::*;
+
+    #[test]
+    fn the_test_apply_variable_reads_seconds_key_and_value() {
+        assert_eq!(
+            parse_test_apply(" 20:local_shadow_quality=ultra "),
+            Some(TestApply { after_s: 20.0, key: "local_shadow_quality".into(), value: "ultra".into() })
+        );
+        assert_eq!(parse_test_apply("x:local_shadow_quality=ultra"), None);
+        assert_eq!(parse_test_apply("20:local_shadow_quality"), None);
+        assert_eq!(parse_test_apply("20:=ultra"), None);
+        assert_eq!(parse_test_apply("-1:a=b"), None);
+    }
+
+    #[test]
+    fn a_test_apply_goes_the_way_of_the_menus_enter() {
+        let path = std::env::temp_dir().join(format!("larp-test-apply-{}.ini", std::process::id()));
+        let opts: Vec<Opt> = SETTINGS
+            .iter()
+            .map(|def| Opt { def, wanted: None, running: None, queued: None, title: None, env: None })
+            .collect();
+        let mut s = State {
+            path: path.clone(),
+            file: file::File::parse(""),
+            opts,
+            menu: menu::Menu::default(),
+            manager: None,
+            live: true,
+            applied: true,
+        };
+        QUEUED.store(false, Ordering::Release);
+        assert!(apply_as_menu(&mut s, "local_shadow_quality", "ultra"));
+        let o = s.opts.iter().position(|o| o.def.key == "local_shadow_quality").unwrap();
+        let ultra = s.opts[o].def.choices.iter().position(|c| c.text == "ultra");
+        // As menu::change leaves a restart-list row: wanted, queued for the
+        // manager's set (the title's frame reset), and in the file.
+        assert_eq!(s.opts[o].wanted, ultra);
+        assert_eq!(s.opts[o].queued, Some(ultra));
+        assert!(QUEUED.load(Ordering::Acquire));
+        assert!(s.file.text().contains("local_shadow_quality = ultra"));
+        // A boot-only row is only kept for the next start, as F10 keeps it.
+        QUEUED.store(false, Ordering::Release);
+        assert!(apply_as_menu(&mut s, "rt_local_shadows", "ultra"));
+        let r = s.opts.iter().position(|o| o.def.key == "rt_local_shadows").unwrap();
+        assert_eq!(s.opts[r].queued, None);
+        assert!(!QUEUED.load(Ordering::Acquire));
+        assert!(!apply_as_menu(&mut s, "no_such_row", "on"));
+        assert!(!apply_as_menu(&mut s, "local_shadow_quality", "very high"));
+        QUEUED.store(false, Ordering::Release);
+        crate::settings::flush_saves();
+        let _ = std::fs::remove_file(&path);
     }
 }
