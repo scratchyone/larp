@@ -286,9 +286,37 @@ fn ftz32(x: u64) -> u64 {
 /// The handle of the user-data buffer while a [`Thread`] runs.
 const USER_TABLE: u64 = 0x05e7_0000_0000_0000;
 
+/// Where a captured resource's contents came from: a binding (space, lower
+/// bound, class, array index) or a descriptor heap slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ResKey {
+    Binding { space: u32, lower: u32, class: u32, index: u32 },
+    Heap { index: u32, sampler: bool },
+}
+
+/// Inputs recorded from a real frame for one invocation of a program: what
+/// its constant buffers, raw buffers, typed elements, texels and input
+/// signature held. Reads the capture does not cover are made up as usual
+/// (per seed, edge-biased under [`Semantics::edge`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Captured {
+    /// Bytes of constant and raw buffers.
+    pub bytes: HashMap<ResKey, Vec<u8>>,
+    /// Typed buffer elements: (resource, element) → four dwords.
+    pub typed: HashMap<(ResKey, u32), [u32; 4]>,
+    /// Texels: (resource, mip, x, y, z) → four dwords.
+    pub texels: HashMap<(ResKey, u32, u32, u32, u32), [u32; 4]>,
+    /// Input signature values: (signature id, row, column, vertex) → dword.
+    pub inputs: HashMap<(u32, u32, u32, u32), u32>,
+}
+
 struct Machine<'a> {
     m: &'a Module,
     sem: Semantics,
+    /// The captured frame inputs this run reads, if any.
+    cap: Option<&'a Captured>,
+    /// Handle values made so far, by what they name (for [`Captured`] reads).
+    handles: HashMap<u64, ResKey>,
     /// The compute thread [`run_thread`] runs as.
     coarse_thread: Option<Thread>,
     seed: u64,
@@ -815,6 +843,88 @@ impl Machine<'_> {
     }
 
     fn call(&mut self, f: u32, args: &[V], ty: Ty) -> Val {
+        if self.cap.is_none() {
+            return self.call_uncaptured(f, args, ty);
+        }
+        let mut a = Vec::new();
+        for &x in args {
+            self.get(x).flat(&mut a);
+        }
+        let name = self.m.funcs[f as usize].name.clone();
+        let short = name.strip_prefix("dx.op.").unwrap_or(&name).to_string();
+        if let Some(v) = self.captured(&short, &a) {
+            return v;
+        }
+        let v = self.call_uncaptured(f, args, ty);
+        let mut flat = Vec::new();
+        v.flat(&mut flat);
+        // a handle is a struct of one field: its one scalar names it
+        if let [h] = flat[..] {
+            let key = if short.starts_with("createHandleFromBinding") && a.len() >= 6 {
+                Some(ResKey::Binding { space: a[3] as u32, lower: a[1] as u32, class: a[4] as u32, index: a[5] as u32 })
+            } else if short.starts_with("createHandleFromHeap") && a.len() >= 3 {
+                Some(ResKey::Heap { index: a[1] as u32, sampler: a[2] & 1 != 0 })
+            } else {
+                None
+            };
+            if let Some(k) = key {
+                self.handles.insert(h, k);
+            }
+        }
+        v
+    }
+
+    /// What a captured frame says `short(a)` gives, if it says.
+    fn captured(&mut self, short: &str, a: &[u64]) -> Option<Val> {
+        let cap = self.cap?;
+        let res = |h: u64| self.handles.get(&h).copied();
+        let dword = |bytes: &Vec<u8>, at: u64| -> u64 {
+            let at = at as usize;
+            bytes.get(at..at + 4).map_or(0, |b| u64::from(u32::from_le_bytes(b.try_into().unwrap())))
+        };
+        if short.starts_with("cbufferLoadLegacy") {
+            let bytes = cap.bytes.get(&res(*a.get(1)?)?)?;
+            let row = *a.get(2)? & 0xffff_ffff;
+            let cols: Vec<Val> = (0..4).map(|k| Val::S(dword(bytes, row * 16 + 4 * k))).collect();
+            return Some(Val::A(cols));
+        }
+        if short.starts_with("rawBufferLoad") {
+            let handle = *a.get(1)?;
+            let bytes = cap.bytes.get(&res(handle)?)?;
+            let base = a[2].wrapping_add(a.get(3).copied().unwrap_or(0)) & 0xffff_ffff;
+            let mut out: Vec<Val> = (0..4u64)
+                .map(|k| {
+                    let place = (base + 4 * k) & 0xffff_ffff;
+                    // this thread's own stores first
+                    Val::S(self.mem.get(&(handle, place)).copied().unwrap_or_else(|| dword(bytes, place)) & 0xffff_ffff)
+                })
+                .collect();
+            out.push(Val::S(0));
+            return Some(Val::A(out));
+        }
+        if short.starts_with("bufferLoad") {
+            let x = cap.typed.get(&(res(*a.get(1)?)?, *a.get(2)? as u32))?;
+            let mut out: Vec<Val> = x.iter().map(|&v| Val::S(u64::from(v))).collect();
+            out.push(Val::S(0));
+            return Some(Val::A(out));
+        }
+        if short.starts_with("textureLoad") {
+            // (op, handle, mip, x, y, z, ...)
+            let key = (res(*a.get(1)?)?, *a.get(2)? as u32, *a.get(3)? as u32, *a.get(4)? as u32, *a.get(5)? as u32);
+            let x = cap.texels.get(&key)?;
+            let mut out: Vec<Val> = x.iter().map(|&v| Val::S(u64::from(v))).collect();
+            out.push(Val::S(0));
+            return Some(Val::A(out));
+        }
+        if short.starts_with("loadInput") {
+            // (op, sig id, row, col, vertex)
+            let key = (*a.get(1)? as u32, *a.get(2)? as u32, *a.get(3)? as u32, a.get(4).map_or(0, |&v| v as u32));
+            return cap.inputs.get(&key).map(|&v| Val::S(u64::from(v)));
+        }
+        None
+    }
+
+    fn call_uncaptured(&mut self, f: u32, args: &[V], ty: Ty) -> Val {
         let Some(t) = self.coarse_thread.clone() else {
             return self.call_any(f, args, ty);
         };
@@ -1166,6 +1276,16 @@ pub(crate) fn run_sem(m: &Module, seed: u64, limit: usize, narrow: u64, sem: Sem
     run_with_sem(m, seed, limit, narrow, None, sem)
 }
 
+/// [`run_sem`] reading `cap` where it covers a read.
+pub(crate) fn run_captured(m: &Module, seed: u64, limit: usize, narrow: u64, sem: Semantics, cap: &Captured) -> Record {
+    let mut mach = Machine::new(m, seed, narrow, None);
+    mach.sem = sem;
+    mach.cap = Some(cap);
+    mach.run(limit);
+    let mem = std::mem::take(&mut mach.mem);
+    finish(mach.rec, mem)
+}
+
 fn run_with(m: &Module, seed: u64, limit: usize, narrow: u64, thread: Option<Thread>) -> Record {
     run_with_sem(m, seed, limit, narrow, thread, Semantics::default())
 }
@@ -1251,6 +1371,8 @@ impl<'a> Machine<'a> {
             effects: m.funcs.iter().map(effect).collect(),
             thread,
             coarse_thread: None,
+            cap: None,
+            handles: HashMap::new(),
             b: 0,
             from: usize::MAX,
             k: 0,

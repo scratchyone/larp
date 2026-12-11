@@ -800,3 +800,53 @@ fn invariant_slice_of_a_loop_is_canonical() {
     assert_ne!(s(0), s(3), "another loop-carried value");
     assert!(!s(0).contains("cycle"));
 }
+
+/// A candidate wrong only for one constant-buffer value: made-up inputs miss
+/// it, the captured frame that holds it catches it.
+#[test]
+fn captured_inputs_reach_values_seeds_miss() {
+    use super::check_bridge::{Captured, ResKey, differential_captured};
+    let build = |wrong: bool| {
+        let mut k = kit();
+        let i32t = k.i32t;
+        let i8t = k.m.int(8);
+        let bind = k.m.named_struct("dx.types.ResBind", vec![i32t, i32t, i32t, i8t]);
+        let handle = k.m.named_struct("dx.types.Handle", vec![i8t]);
+        let i1t = k.m.int(1);
+        let cht = k.m.func_ty(handle, vec![i32t, bind, i32t, i1t]);
+        let ch = k.m.function("dx.op.createHandleFromBinding", cht, Some(Attr::ReadNone), false);
+        let row = k.m.named_struct("dx.types.CBufRet.i32", vec![i32t, i32t, i32t, i32t]);
+        let cbt = k.m.func_ty(row, vec![i32t, handle, i32t]);
+        let cb = k.m.function("dx.op.cbufferLoadLegacy.i32", cbt, Some(Attr::ReadOnly), false);
+        let b = k.m.new_block();
+        let (z, three, two) = (k.m.i32(0), k.m.i32(3), k.m.i8(2));
+        let rb = k.m.aggregate(bind, &[three, three, z, two]);
+        let (op217, f) = (k.m.i32(217), k.m.bool(false));
+        let h = k.m.call(b, ch, vec![op217, rb, z, f]);
+        let op59 = k.m.i32(59);
+        let r = k.m.call(b, cb, vec![op59, h, z]);
+        let v = k.m.extract(b, r, 0);
+        let out = if wrong {
+            let magic = k.m.i32(0x1234_5678);
+            let is = k.m.cmp(b, pred::EQ, v, magic);
+            let one = k.m.i32(1);
+            let w = k.m.bin(b, Bin::Add, v, one);
+            k.m.select(b, is, w, v)
+        } else {
+            v
+        };
+        let o = k.m.cast(b, super::Cast::Bitcast, out, k.f32t);
+        k.store(b, 0, o);
+        k.m.terminate(b, Term::Ret);
+        k.m
+    };
+    let (r, c) = (build(false), build(true));
+    let plan = Plan { seeds: 8, ..Plan::default() };
+    assert!(matches!(differential(&r, &c, plan), Diff::Same { .. }), "made-up inputs miss it");
+    let mut cap = Captured::default();
+    let mut bytes = vec![0u8; 16];
+    bytes[..4].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+    cap.bytes.insert(ResKey::Binding { space: 0, lower: 3, class: 2, index: 0 }, bytes);
+    assert!(matches!(differential_captured(&r, &c, plan, std::slice::from_ref(&cap)), Diff::Differ { .. }));
+    assert!(matches!(differential_captured(&r, &r.clone(), plan, std::slice::from_ref(&cap)), Diff::Same { .. }));
+}

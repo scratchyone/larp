@@ -47,7 +47,7 @@ use std::time::Instant;
 use larp_shader::Container;
 use larp_shader::ShaderError;
 use larp_shader::emit::HostShader;
-use larp_shader::emit::bitcode::check_bridge::{Diff, Kept, Plan, differential_kept, prove_kept, prove_regions_kept};
+use larp_shader::emit::bitcode::check_bridge::{Captured, ResKey, differential_captured_kept, Diff, Kept, Plan, differential_kept, prove_kept, prove_regions_kept};
 pub use larp_shader::emit::bitcode::smt::Region;
 use larp_shader::emit::bitcode::smt::Smt;
 
@@ -58,6 +58,11 @@ pub enum Verdict {
     Proven,
     /// Interface equal and runs agree, but not proven: why not, per layer.
     Tested { unproven: Vec<String> },
+    /// Not proven, but: interface and the exact (§4.1) slices identical, and
+    /// the strict differential agrees on `sets` sets of inputs captured from
+    /// real frames (`runs` runs per module; seeds × denormal modes × edge).
+    /// A test, not a proof. Ships only with [`Policy::ship_tested_real`].
+    TestedReal { sets: usize, runs: u64, unproven: Vec<String> },
     /// The candidate is wrong or its evidence contradicts itself.
     Failed(String),
     /// No candidate was made (lift or emit gave up).
@@ -69,6 +74,7 @@ impl Verdict {
         match self {
             Verdict::Proven => "proven",
             Verdict::Tested { .. } => "tested",
+            Verdict::TestedReal { .. } => "tested-real",
             Verdict::Failed(_) => "failed",
             Verdict::Fallback(_) => "fallback",
         }
@@ -78,6 +84,14 @@ impl Verdict {
         match self {
             Verdict::Proven => String::new(),
             Verdict::Tested { unproven } => unproven.join("; "),
+            Verdict::TestedReal { sets, runs, unproven } => {
+                let mut r = format!("{sets} captured input sets, {runs} runs agree");
+                if !unproven.is_empty() {
+                    r.push_str("; not proven: ");
+                    r.push_str(&unproven.join("; "));
+                }
+                r
+            }
             Verdict::Failed(r) | Verdict::Fallback(r) => r.clone(),
         }
     }
@@ -100,11 +114,16 @@ pub struct Policy {
     /// when the replay could not show the candidate equal (bounded: what the
     /// replay cannot log rarely proves past it, and a timeout only costs).
     pub fallback_smt_ms: u64,
+    /// Try to prove the candidate (replay, solver). Off: the interface and
+    /// slice checks and the differential runs only (no proof is attempted).
+    pub prove: bool,
+    /// Ship [`Verdict::TestedReal`] candidates.
+    pub ship_tested_real: bool,
 }
 
 impl Default for Policy {
     fn default() -> Self {
-        Policy { ship_tested: false, smt_ms: 20_000, plan: Plan::default(), replay_smt_ms: 5_000, diff_first: true, fallback_smt_ms: 5_000 }
+        Policy { ship_tested: false, smt_ms: 20_000, plan: Plan::default(), replay_smt_ms: 5_000, diff_first: true, fallback_smt_ms: 5_000, prove: true, ship_tested_real: false }
     }
 }
 
@@ -121,6 +140,8 @@ pub struct Evidence<'a> {
     /// Region certificates (fact-free): where the whole-module query cannot
     /// run, the candidate is the reference with these regions rewritten.
     pub regions: &'a [Region],
+    /// Inputs captured from real frames for this program ([`load_captured`]).
+    pub captured: &'a [Captured],
 }
 
 /// The verdict with what each layer said.
@@ -292,8 +313,35 @@ mod psv_tests {
     }
 }
 
-/// Checks one candidate (layers B.1, B.3, B.4; see the module notes).
+/// Checks one candidate (layers B.1, B.3, B.4; see the module notes), then,
+/// where it is not proven, the differential on the captured real inputs
+/// ([`Verdict::TestedReal`]).
 pub fn validate(e: &Evidence<'_>, policy: &Policy) -> Report {
+    let mut report = validate_proof(e, policy);
+    let not_proven = match &report.verdict {
+        Verdict::Tested { unproven } => Some(unproven.clone()),
+        _ => None,
+    };
+    if let Some(unproven) = not_proven
+        && !e.captured.is_empty()
+    {
+        let t = Instant::now();
+        let diff = differential_captured_kept(e.reference_module, e.candidate_module, policy.plan, e.captured);
+        report.ms_diff += t.elapsed().as_secs_f64() * 1e3;
+        report.verdict = match diff {
+            Diff::Same { runs } => Verdict::TestedReal { sets: e.captured.len(), runs, unproven },
+            Diff::Differ { seed, mode, what } => Verdict::Failed(format!("run on captured inputs differs (seed {seed}, {mode}): {what}")),
+            Diff::Inconclusive { seed, mode, why } => {
+                let mut u = unproven;
+                u.push(format!("captured run inconclusive (seed {seed}, {mode}): {why}"));
+                Verdict::Tested { unproven: u }
+            }
+        };
+    }
+    report
+}
+
+fn validate_proof(e: &Evidence<'_>, policy: &Policy) -> Report {
     let mut report = Report {
         verdict: Verdict::Proven,
         interface: Ok(()),
@@ -325,6 +373,21 @@ pub fn validate(e: &Evidence<'_>, policy: &Policy) -> Report {
     let ids = invariant_output_ids(e.reference);
     if e.reference_module.invariant_slice_for(&ids) != e.candidate_module.invariant_slice_for(&ids) {
         report.verdict = Verdict::Failed("invariant slice (position/depth/clip/cull) not instruction-identical".into());
+        return report;
+    }
+    if !policy.prove {
+        report.how = "no proof (policy)".into();
+        let t = Instant::now();
+        let diff = differential_kept(e.reference_module, e.candidate_module, policy.plan);
+        report.ms_diff = t.elapsed().as_secs_f64() * 1e3;
+        report.diff = Some(diff.clone());
+        report.verdict = match diff {
+            Diff::Differ { seed, mode, what } => Verdict::Failed(format!("run differs (seed {seed}, {mode}): {what}")),
+            Diff::Same { .. } => Verdict::Tested { unproven: vec!["no proof attempted (policy)".into()] },
+            Diff::Inconclusive { seed, mode, why } => Verdict::Tested {
+                unproven: vec!["no proof attempted (policy)".into(), format!("run inconclusive (seed {seed}, {mode}): {why}")],
+            },
+        };
         return report;
     }
     // Tier B (DESIGN.md 1.2): replay the candidate against the reference
@@ -438,6 +501,7 @@ pub fn ship(reference: HostShader, candidate: Option<HostShader>, verdict: &Verd
     let take = match verdict {
         Verdict::Proven => true,
         Verdict::Tested { .. } => policy.ship_tested,
+        Verdict::TestedReal { .. } => policy.ship_tested_real || policy.ship_tested,
         _ => false,
     };
     let note = match verdict {
@@ -457,6 +521,8 @@ pub struct Made {
     pub candidate_module: Kept,
     pub rules: Vec<String>,
     pub regions: Vec<Region>,
+    /// Inputs captured from real frames for this program, if any.
+    pub captured: Vec<Captured>,
     pub ms_lift: f64,
     pub ms_opt_emit: f64,
 }
@@ -510,6 +576,7 @@ impl Pipeline for SelfCheck {
             candidate_module: module,
             rules: Vec::new(),
             regions: Vec::new(),
+            captured: Vec::new(),
             ms_lift: 0.0,
             ms_opt_emit: ms,
         })
@@ -562,6 +629,7 @@ impl Pipeline for LiftEmit {
             candidate_module: module,
             rules: t2_rules.into_iter().chain(c.emit.rules.iter().map(|r| format!("{r:?}"))).collect(),
             regions: Vec::new(),
+            captured: captured_for(container),
             ms_lift,
             ms_opt_emit,
         })
@@ -638,6 +706,7 @@ pub fn translate_measured_with(container: &[u8], pipeline: &mut dyn Pipeline, po
             candidate_module: &made.candidate_module,
             rules: &made.rules,
             regions: &made.regions,
+            captured: &made.captured,
         },
         policy,
     );
@@ -651,4 +720,288 @@ pub fn translate_measured_with(container: &[u8], pipeline: &mut dyn Pipeline, po
     m.verdict = report.verdict;
     m.lifted_dxil = Some(made.shader.dxil);
     m
+}
+
+
+/// The captured input sets of `container` from the directory `LARP_CAPTURES`
+/// names (files of [`load_captured`]'s format whose `program` is the
+/// container's digest, [`larp_shader::emit::container_digest`], in hex).
+/// Unreadable files are skipped; none found gives no sets.
+pub fn captured_for(container: &[u8]) -> Vec<Captured> {
+    let Ok(dir) = std::env::var("LARP_CAPTURES") else { return Vec::new() };
+    let want: String = larp_shader::emit::container_digest(container).iter().map(|b| format!("{b:02x}")).collect();
+    let Ok(rd) = std::fs::read_dir(&dir) else { return Vec::new() };
+    let mut names: Vec<_> = rd.filter_map(|e| e.ok().map(|e| e.path())).collect();
+    names.sort();
+    names
+        .into_iter()
+        .filter_map(|p| std::fs::read(p).ok())
+        .filter_map(|b| load_captured(&b).ok())
+        .filter(|(program, _)| *program == want)
+        .map(|(_, c)| c)
+        .collect()
+}
+
+/// One captured input set: `LARPCAP1`, a little-endian u32 header length, a
+/// JSON header, then the raw bytes the header points into:
+///
+/// ```text
+/// {"program": "<container digest, hex>", "stage": "Ps",
+///  "bindings": [{"space": 0, "lower": 3, "class": 2, "index": 0, "offset": 0, "size": 256},
+///               {"heap": 1234, "sampler": false, "offset": 256, "size": 4096}],
+///  "typed": [{"space": 0, "lower": 0, "class": 0, "index": 0, "element": 7, "dwords": [1, 2, 3, 4]}],
+///  "texels": [{"heap": 9, "mip": 0, "x": 1, "y": 2, "z": 0, "dwords": [1, 2, 3, 4]}],
+///  "inputs": [[sig_id, row, col, vertex, dword], ...]}
+/// ```
+///
+/// A binding is either `space`/`lower`/`class`/`index` (a bound range; class
+/// 0 SRV, 1 UAV, 2 CBV, 3 sampler) or `heap`/`sampler` (a descriptor heap
+/// slot). Returns the program and the set.
+pub fn load_captured(file: &[u8]) -> Result<(String, Captured), String> {
+    let magic = file.get(..8).ok_or("short file")?;
+    if magic != b"LARPCAP1" {
+        return Err("not a LARPCAP1 file".into());
+    }
+    let n = u32::from_le_bytes(file.get(8..12).ok_or("short file")?.try_into().unwrap()) as usize;
+    let head = std::str::from_utf8(file.get(12..12 + n).ok_or("short header")?).map_err(|e| e.to_string())?;
+    let blob = &file[12 + n..];
+    let j = json::parse(head)?;
+    let program = j.get("program").and_then(json::Json::str).ok_or("no program")?.to_ascii_lowercase();
+    let num = |o: &json::Json, k: &str| o.get(k).and_then(json::Json::num).map(|x| x as u32);
+    let key = |o: &json::Json| -> Result<ResKey, String> {
+        if let Some(h) = num(o, "heap") {
+            Ok(ResKey::Heap { index: h, sampler: o.get("sampler").and_then(json::Json::boolean).unwrap_or(false) })
+        } else {
+            Ok(ResKey::Binding {
+                space: num(o, "space").ok_or("binding without space")?,
+                lower: num(o, "lower").ok_or("binding without lower")?,
+                class: num(o, "class").ok_or("binding without class")?,
+                index: num(o, "index").unwrap_or(0),
+            })
+        }
+    };
+    let dwords = |o: &json::Json| -> Result<[u32; 4], String> {
+        let a = o.get("dwords").and_then(json::Json::arr).ok_or("no dwords")?;
+        let mut d = [0u32; 4];
+        for (k, x) in a.iter().take(4).enumerate() {
+            d[k] = x.num().ok_or("dword")? as u32;
+        }
+        Ok(d)
+    };
+    let mut c = Captured::default();
+    for b in j.get("bindings").and_then(json::Json::arr).unwrap_or(&[]) {
+        let (off, size) = (num(b, "offset").ok_or("no offset")? as usize, num(b, "size").ok_or("no size")? as usize);
+        let bytes = blob.get(off..off + size).ok_or("binding past the blob")?.to_vec();
+        c.bytes.insert(key(b)?, bytes);
+    }
+    for t in j.get("typed").and_then(json::Json::arr).unwrap_or(&[]) {
+        c.typed.insert((key(t)?, num(t, "element").ok_or("no element")?), dwords(t)?);
+    }
+    for t in j.get("texels").and_then(json::Json::arr).unwrap_or(&[]) {
+        let at = |k| num(t, k).unwrap_or(0);
+        c.texels.insert((key(t)?, at("mip"), at("x"), at("y"), at("z")), dwords(t)?);
+    }
+    for i in j.get("inputs").and_then(json::Json::arr).unwrap_or(&[]) {
+        let a = i.arr().ok_or("input not an array")?;
+        let v = |k: usize| a.get(k).and_then(json::Json::num).map(|x| x as u32).ok_or("short input");
+        c.inputs.insert((v(0)?, v(1)?, v(2)?, v(3)?), v(4)?);
+    }
+    Ok((program, c))
+}
+
+/// The JSON the capture header needs: objects, arrays, numbers, strings,
+/// booleans, null.
+mod json {
+    #[derive(Debug, Clone, PartialEq)]
+    pub enum Json {
+        Null,
+        Bool(bool),
+        Num(f64),
+        Str(String),
+        Arr(Vec<Json>),
+        Obj(Vec<(String, Json)>),
+    }
+    impl Json {
+        pub fn get(&self, k: &str) -> Option<&Json> {
+            match self {
+                Json::Obj(xs) => xs.iter().find(|(n, _)| n == k).map(|(_, v)| v),
+                _ => None,
+            }
+        }
+        pub fn num(&self) -> Option<f64> {
+            if let Json::Num(x) = self { Some(*x) } else { None }
+        }
+        pub fn str(&self) -> Option<&str> {
+            if let Json::Str(x) = self { Some(x) } else { None }
+        }
+        pub fn boolean(&self) -> Option<bool> {
+            if let Json::Bool(x) = self { Some(*x) } else { None }
+        }
+        pub fn arr(&self) -> Option<&[Json]> {
+            if let Json::Arr(x) = self { Some(x) } else { None }
+        }
+    }
+    pub fn parse(s: &str) -> Result<Json, String> {
+        let b = s.as_bytes();
+        let mut at = 0;
+        let v = value(b, &mut at, 0)?;
+        ws(b, &mut at);
+        if at != b.len() {
+            return Err(format!("trailing text at {at}"));
+        }
+        Ok(v)
+    }
+    fn ws(b: &[u8], at: &mut usize) {
+        while *at < b.len() && b[*at].is_ascii_whitespace() {
+            *at += 1;
+        }
+    }
+    fn value(b: &[u8], at: &mut usize, depth: u32) -> Result<Json, String> {
+        if depth > 64 {
+            return Err("nested too deep".into());
+        }
+        ws(b, at);
+        match b.get(*at) {
+            Some(b'{') => {
+                *at += 1;
+                let mut xs = Vec::new();
+                ws(b, at);
+                if b.get(*at) == Some(&b'}') {
+                    *at += 1;
+                    return Ok(Json::Obj(xs));
+                }
+                loop {
+                    ws(b, at);
+                    let Json::Str(k) = value(b, at, depth + 1)? else { return Err("key not a string".into()) };
+                    ws(b, at);
+                    if b.get(*at) != Some(&b':') {
+                        return Err(format!("':' expected at {at}"));
+                    }
+                    *at += 1;
+                    xs.push((k, value(b, at, depth + 1)?));
+                    ws(b, at);
+                    match b.get(*at) {
+                        Some(b',') => *at += 1,
+                        Some(b'}') => {
+                            *at += 1;
+                            return Ok(Json::Obj(xs));
+                        }
+                        _ => return Err(format!("',' or '}}' expected at {at}")),
+                    }
+                }
+            }
+            Some(b'[') => {
+                *at += 1;
+                let mut xs = Vec::new();
+                ws(b, at);
+                if b.get(*at) == Some(&b']') {
+                    *at += 1;
+                    return Ok(Json::Arr(xs));
+                }
+                loop {
+                    xs.push(value(b, at, depth + 1)?);
+                    ws(b, at);
+                    match b.get(*at) {
+                        Some(b',') => *at += 1,
+                        Some(b']') => {
+                            *at += 1;
+                            return Ok(Json::Arr(xs));
+                        }
+                        _ => return Err(format!("',' or ']' expected at {at}")),
+                    }
+                }
+            }
+            Some(b'"') => {
+                *at += 1;
+                let mut out = String::new();
+                loop {
+                    match b.get(*at) {
+                        None => return Err("unterminated string".into()),
+                        Some(b'"') => {
+                            *at += 1;
+                            return Ok(Json::Str(out));
+                        }
+                        Some(b'\\') => {
+                            let e = *b.get(*at + 1).ok_or("bad escape")?;
+                            out.push(match e {
+                                b'n' => '\n',
+                                b't' => '\t',
+                                b'"' => '"',
+                                b'\\' => '\\',
+                                b'/' => '/',
+                                _ => return Err("unsupported escape".into()),
+                            });
+                            *at += 2;
+                        }
+                        Some(&c) => {
+                            out.push(c as char);
+                            *at += 1;
+                        }
+                    }
+                }
+            }
+            Some(b't') if b[*at..].starts_with(b"true") => {
+                *at += 4;
+                Ok(Json::Bool(true))
+            }
+            Some(b'f') if b[*at..].starts_with(b"false") => {
+                *at += 5;
+                Ok(Json::Bool(false))
+            }
+            Some(b'n') if b[*at..].starts_with(b"null") => {
+                *at += 4;
+                Ok(Json::Null)
+            }
+            Some(c) if c.is_ascii_digit() || *c == b'-' => {
+                let start = *at;
+                while *at < b.len() && (b[*at].is_ascii_digit() || matches!(b[*at], b'-' | b'+' | b'.' | b'e' | b'E')) {
+                    *at += 1;
+                }
+                std::str::from_utf8(&b[start..*at]).unwrap().parse().map(Json::Num).map_err(|e| e.to_string())
+            }
+            _ => Err(format!("value expected at {at}")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tested_real_tests {
+    use super::*;
+
+    fn file(program: &str, head_rest: &str, blob: &[u8]) -> Vec<u8> {
+        let head = format!("{{\"program\": \"{program}\", \"stage\": \"Ps\"{head_rest}}}");
+        let mut f = b"LARPCAP1".to_vec();
+        f.extend((head.len() as u32).to_le_bytes());
+        f.extend(head.as_bytes());
+        f.extend(blob);
+        f
+    }
+
+    #[test]
+    fn capture_files_load() {
+        let blob: Vec<u8> = (0u8..32).collect();
+        let f = file(
+            "ABCD",
+            r#", "bindings": [{"space": 0, "lower": 3, "class": 2, "index": 0, "offset": 0, "size": 16},
+                {"heap": 7, "sampler": false, "offset": 16, "size": 16}],
+              "typed": [{"heap": 9, "element": 2, "dwords": [1, 2, 3, 4]}],
+              "inputs": [[0, 1, 2, 0, 1065353216]]"#,
+            &blob,
+        );
+        let (p, c) = load_captured(&f).unwrap();
+        assert_eq!(p, "abcd");
+        assert_eq!(c.bytes[&ResKey::Binding { space: 0, lower: 3, class: 2, index: 0 }], blob[..16].to_vec());
+        assert_eq!(c.bytes[&ResKey::Heap { index: 7, sampler: false }], blob[16..].to_vec());
+        assert_eq!(c.typed[&(ResKey::Heap { index: 9, sampler: false }, 2)], [1, 2, 3, 4]);
+        assert_eq!(c.inputs[&(0, 1, 2, 0)], 0x3f80_0000);
+        assert!(load_captured(b"nope").is_err());
+        assert!(load_captured(&file("x", r#", "bindings": [{"heap": 1, "offset": 30, "size": 16}]"#, &blob)).is_err());
+    }
+
+    #[test]
+    fn tested_real_ships_only_when_asked() {
+        let v = Verdict::TestedReal { sets: 3, runs: 96, unproven: vec![] };
+        assert_eq!(v.label(), "tested-real");
+        assert!(v.reason().starts_with("3 captured input sets, 96 runs agree"));
+    }
 }

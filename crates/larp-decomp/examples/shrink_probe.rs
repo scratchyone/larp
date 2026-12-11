@@ -7,7 +7,7 @@
 //!
 //! cargo run --release -p larp-decomp --example shrink_probe -- <file> [--every 8] [--threads 4] [--dump dir]
 
-use larp_decomp::check::{LiftEmit, Pipeline, Verdict, translate_measured};
+use larp_decomp::check::{LiftEmit, Pipeline, translate_measured};
 
 fn containers(path: &str) -> Vec<Vec<u8>> {
     let data = std::fs::read(path).expect("read");
@@ -52,17 +52,8 @@ fn row(i: usize, c: &[u8], dump: Option<&str>, validate: bool) -> String {
     let stage = format!("{:?}", reference.stage);
     let (kind, cand, why) = if validate {
         let m = translate_measured(c);
-        let kind = match &m.verdict {
-            Verdict::Proven => "proven".to_owned(),
-            Verdict::Tested { .. } => "tested".to_owned(),
-            Verdict::Failed(_) => "failed".to_owned(),
-            Verdict::Fallback(_) => "fallback".to_owned(),
-        };
-        let why = match &m.verdict {
-            Verdict::Proven => String::new(),
-            Verdict::Tested { unproven } => unproven.join(";"),
-            Verdict::Failed(w) | Verdict::Fallback(w) => w.clone(),
-        };
+        let kind = m.verdict.label().to_owned();
+        let why = m.verdict.reason();
         let mm = m.rules.iter().filter(|r| r.contains("FMinMaxReference") || r.contains("FMed3Reference")).count();
         let why = if mm > 0 { format!("[ref-minmax] {why}") } else { why };
         (kind, m.lifted_dxil, why)

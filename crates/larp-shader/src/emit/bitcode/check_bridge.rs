@@ -5,17 +5,21 @@
 
 use super::Module;
 use super::interp::{self, Record, Semantics};
+pub use super::interp::{Captured, ResKey};
 
 /// Seeds and block limit of a differential check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Plan {
     pub seeds: u64,
     pub limit: usize,
+    /// Wall-clock milliseconds for all runs of one shader: past it the check
+    /// stops as [`Diff::Inconclusive`] (never a pass).
+    pub budget_ms: u64,
 }
 
 impl Default for Plan {
     fn default() -> Self {
-        Plan { seeds: 32, limit: 100_000 }
+        Plan { seeds: 32, limit: 100_000, budget_ms: 60_000 }
     }
 }
 
@@ -44,6 +48,42 @@ pub(crate) fn modes() -> Vec<(String, Semantics, u64)> {
         }
     }
     out
+}
+
+/// [`differential`] on recorded frame inputs: every set in `caps` × every
+/// seed of `plan` × both f32 denormal modes, values the capture does not
+/// cover made up as usual (edge-biased half the runs). `Same` only when
+/// every run of both finished with the same effects.
+pub(crate) fn differential_captured(reference: &Module, candidate: &Module, plan: Plan, caps: &[Captured]) -> Diff {
+    let mut runs = 0;
+    let start = std::time::Instant::now();
+    for (n, cap) in caps.iter().enumerate() {
+        for ftz in [false, true] {
+            for edge in [false, true] {
+                let sem = Semantics { strict: true, ftz, edge };
+                let mode = format!("captured set {n} ftz={ftz} edge={edge}");
+                for seed in 0..plan.seeds {
+                    if start.elapsed().as_millis() as u64 > plan.budget_ms {
+                        return Diff::Inconclusive { seed, mode, why: "time budget".into() };
+                    }
+                    let a = interp::run_captured(reference, seed, plan.limit, !0, sem, cap);
+                    let b = interp::run_captured(candidate, seed, plan.limit, !0, sem, cap);
+                    if !a.finished || !b.finished {
+                        return Diff::Inconclusive { seed, mode, why: "block limit".into() };
+                    }
+                    if a.effects != b.effects {
+                        let what = first_difference(&a, &b);
+                        return Diff::Differ { seed, mode, what };
+                    }
+                    if observed(&a) != observed(&b) {
+                        return Diff::Inconclusive { seed, mode, why: "wave reads differ".into() };
+                    }
+                    runs += 1;
+                }
+            }
+        }
+    }
+    Diff::Same { runs }
 }
 
 /// What of a record two equivalent modules share: the effects in order,
@@ -130,6 +170,12 @@ impl Kept {
 #[cfg(feature = "decomp")]
 pub fn prove_kept(reference: &Kept, candidate: &Kept, timeout_ms: u64) -> Vec<super::smt::Smt> {
     super::smt::DENORMS.iter().map(|&d| super::smt::prove(&reference.0, &candidate.0, d, timeout_ms)).collect()
+}
+
+/// [`differential_captured`] of two kept modules.
+#[cfg(feature = "decomp")]
+pub fn differential_captured_kept(reference: &Kept, candidate: &Kept, plan: Plan, caps: &[Captured]) -> Diff {
+    differential_captured(&reference.0, &candidate.0, plan, caps)
 }
 
 /// [`differential`] of two kept modules.
