@@ -187,22 +187,7 @@ pub(crate) fn returned(table: u8, slot: u16, was: u64, got: u64) {
 }
 
 pub(crate) fn frame_presented() {
-    let played = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
-    if played % 200 == 0
-        && let Some(host) = crate::host::host()
-        && let Some([own, shared]) = host.video_memory_groups()
-    {
-        tracing::info!(
-            frame = played,
-            own_budget_mb = own[0] >> 20,
-            own_used_mb = own[1] >> 20,
-            shared_budget_mb = shared[0] >> 20,
-            shared_used_mb = shared[1] >> 20,
-            retired_waiting = crate::host::retired_waiting(),
-            objects = super::play_objects().len(),
-            "replay: memory"
-        );
-    }
+    FRAMES.fetch_add(1, Ordering::Relaxed);
     if crate::host::replay_hide_window() {
         note("the window was shown by something; hidden again");
         tracing::warn!("replay: something showed the window; hidden again");
@@ -361,8 +346,20 @@ pub fn play(dir: &std::path::Path, options: &Options) -> anyhow::Result<Report> 
             e.0 += 1;
             e.1 += r.payload.len() as u64 + 4 + rec::HEADER as u64;
         }
+        // The whole stream was read once above (and by the trim plan): its
+        // pages leave the working set, and those played leave it as play
+        // goes on, or a stream as large as the PC's memory squeezes out
+        // what the card's uploads need (cap14rep6: 595 MB left).
+        let mut dropped_to = data.as_ptr() as usize;
+        drop_pages(dropped_to, dropped_to + data.len());
         for r in &records {
             count += 1;
+            let at = r.payload.as_ptr() as usize;
+            if at >= dropped_to + (256 << 20) {
+                drop_pages(dropped_to, at);
+                dropped_to = at;
+                memory_line(at - data.as_ptr() as usize);
+            }
             keep.keep(r, &mut kept_bytes);
             if r.table == rec::T_EVENT {
                 let mut rd = Rd::new(r.payload);
@@ -888,6 +885,42 @@ fn trim_plan(records: &[rec::Record<'_>], index: u32) -> anyhow::Result<Skip> {
 
 /// The capture's stream mapped read-only (tens of GB: never read whole into
 /// memory).
+/// A line with the card's and the PC's memory, `read` bytes into the stream.
+fn memory_line(read: usize) {
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let Some([own, shared]) = host.video_memory_groups() else {
+        return;
+    };
+    tracing::info!(
+        stream_mb = read >> 20,
+        layer_frame = crate::queue::presented(),
+        own_used_mb = own[1] >> 20,
+        own_budget_mb = own[0] >> 20,
+        shared_used_mb = shared[1] >> 20,
+        shared_budget_mb = shared[0] >> 20,
+        retired_waiting = crate::host::retired_waiting(),
+        objects = super::play_objects().len(),
+        "replay: memory"
+    );
+}
+
+/// Takes the pages of `from..to` (a mapped, read-only view) out of the
+/// working set: they stay in the file's cache, to be read again if touched.
+fn drop_pages(from: usize, to: usize) {
+    const PAGE: usize = 4096;
+    let (from, to) = (from.next_multiple_of(PAGE), to & !(PAGE - 1));
+    if to > from {
+        // SAFETY: within a view we hold; unlocking pages never locked only
+        // trims them from the working set (it then fails with
+        // ERROR_NOT_LOCKED, which is what is wanted).
+        unsafe {
+            windows_sys::Win32::System::Memory::VirtualUnlock(from as *const _, to - from);
+        }
+    }
+}
+
 struct Mapped {
     view: *const u8,
     len: usize,
