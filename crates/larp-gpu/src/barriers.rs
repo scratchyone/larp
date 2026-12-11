@@ -1045,8 +1045,9 @@ pub(crate) struct Read {
     /// title's order ([`Read::texture`]), and the host textures they
     /// borrow.
     textures: Vec<Texture>,
-    /// The title memory each of `textures`' textures lies in, where known
-    /// (`crate::resource::texture_span`).
+    /// The title memory each of `textures`' textures lies in, `[start,
+    /// end)`, where known (`crate::resource::texture_span`, which gives the
+    /// start and the length).
     spans: Vec<Option<(u64, u64)>>,
     copies: Vec<std::sync::Arc<crate::resource::HostTexture>>,
     /// What each of `textures` says of its texture to the list
@@ -1365,7 +1366,9 @@ impl Read {
             sub: r.sub,
             flags: r.flags,
         });
-        self.spans.push(crate::resource::texture_span(resource));
+        self.spans.push(
+            crate::resource::texture_span(resource).filter(|&(_, len)| len > 0).map(|(at, len)| (at, at.saturating_add(len))),
+        );
         self.says.push((at, written_layout(r.layout[1])));
     }
 

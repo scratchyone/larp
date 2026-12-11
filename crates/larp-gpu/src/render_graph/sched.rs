@@ -308,6 +308,7 @@ impl<N, T: Clone + PartialEq, X> Window<N, T, X> {
             return false;
         }
         for (span, x) in textures {
+            debug_assert!(span.0 < span.1, "a texture span is [start, end): {span:?}");
             let level = 1
                 .max(self.after_unknown)
                 .max(self.levels.most(span, |w, r| w.max(r)) + 1)
