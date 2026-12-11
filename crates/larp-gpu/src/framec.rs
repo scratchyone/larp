@@ -172,6 +172,14 @@ fn note_unknown() {
     }
 }
 
+/// Held dispatches whose program reads views from the heap by a computed
+/// index (read as all of title memory), since the last report.
+static HEAP_READS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn heap_read() {
+    HEAP_READS.fetch_add(1, Ordering::Relaxed);
+}
+
 /// The counts of the shadow that also takes unknown accesses as empty.
 static SHADOW_KNOWN: Mutex<Counts> = Mutex::new(Counts {
     windows: 0,
@@ -711,9 +719,10 @@ pub(crate) fn known_report(k: &Counts, lines: &[((u32, &'static str), u64)], sec
         .map(|&((l, why), n)| if why.is_empty() { format!("draw.rs:{l} {:.0}", per(n)) } else { format!("draw.rs:{l} ({why}) {:.0}", per(n)) })
         .collect();
     format!(
-        "framec sched bound, per second over {secs:.1} s: admitting every title barrier call and taking unknown accesses as \
+        "framec sched bound, per second over {secs:.1} s: {:.0} dispatch accesses read all title memory through heap views; admitting every title barrier call and taking unknown accesses as \
          empty (counted only, not exact): {:.0} windows of {:.0} dispatches, {:.0} levels, mean width {width:.2}, barrier \
          calls {:.0} taken in, {:.0} recorded ({:.0} saved); unknown accesses by where dispatch_access found them: {}",
+        per(HEAP_READS.swap(0, Ordering::Relaxed)),
         per(k.windows),
         per(k.dispatches),
         per(k.levels),

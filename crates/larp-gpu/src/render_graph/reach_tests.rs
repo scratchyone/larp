@@ -70,11 +70,15 @@ fn reach(words: &[u32], layout: Option<Vec<RootParam>>) -> Result<Reach, Refusal
 }
 
 fn reach_with(words: &[u32], layout: Option<Vec<RootParam>>, picked: bool) -> Result<Reach, Refusal> {
+    reach_heap(words, layout, picked, true)
+}
+
+fn reach_heap(words: &[u32], layout: Option<Vec<RootParam>>, picked: bool, heap: bool) -> Result<Reach, Refusal> {
     let native = native(words, layout);
     let p = larp_shader::spill::build(&native).expect("build");
     let st = larp_shader::structure::structure(&p);
     let res = larp_shader::resource::track(&p, &native.layout, native.stage, st.as_ref().ok()).map_err(|_| Refusal::Code)?;
-    of_with(&native, &p, &res, picked)
+    of_with(&native, &p, &res, picked, heap)
 }
 
 fn text(words: &[u32]) -> Vec<String> {
@@ -169,7 +173,37 @@ fn an_entry_before_the_table_refuses() {
 fn a_view_from_the_heap_refuses() {
     let layout = vec![param(RootType::ResourceHeap, 0, 3), param(RootType::Table, 1, 5)];
     let w = words(&[&BASES, &s_load(4, 8, 4, 0x40), &buffer_load(8)]);
+    assert_eq!(reach_heap(&w, Some(layout), true, false), Err(Refusal::Heap));
+}
+
+#[test]
+fn views_from_the_heap_only_read_read_all_memory() {
+    // A view from the heap at an index a root constant computes, read; and
+    // table 5's entry 1 written: known, with the heap read whole.
+    let layout = vec![param(RootType::ResourceHeap, 0, 3), param(RootType::Table, 1, 5), param(RootType::Constants, 2, 6)];
+    let w = words(&[&BASES, &[s_lshl(12, 2, 5)], &s_load_by(8, 4, 12), &buffer_load(8), &s_load(4, 16, 6, 0x20), &buffer_store(16)]);
+    let r = reach(&w, Some(layout.clone())).expect("known");
+    assert!(r.heap_reads);
+    assert_eq!(r.tables, vec![(5, vec![1])]);
+    // Written through a view from the heap: refused.
+    let w = words(&[&BASES, &[s_lshl(12, 2, 5)], &s_load_by(8, 4, 12), &buffer_store(8)]);
     assert_eq!(reach(&w, Some(layout)), Err(Refusal::Heap));
+}
+
+/// A read of every title memory span has a hazard with any writer and none
+/// with any reader: heap readers run beside each other and other readers,
+/// after and before writers.
+#[test]
+fn heap_readers_order_against_writers_only() {
+    let mut all = Access::default();
+    all.read(0, u64::MAX);
+    let mut writer = Access::default();
+    writer.write(1 << 40, 64);
+    let mut reader = Access::default();
+    reader.read(1 << 40, 64);
+    assert!(all.hazard(&all).is_none());
+    assert!(all.hazard(&reader).is_none() && reader.hazard(&all).is_none());
+    assert!(all.hazard(&writer).is_some() && writer.hazard(&all).is_some());
 }
 
 #[test]
@@ -307,14 +341,19 @@ fn corpus_refusals() {
         }
         eprintln!("AT {at}");
         let started = std::time::Instant::now();
-        let before = super::container_reach_with(c, false);
-        let after = super::container_reach_with(c, true);
+        let before = super::container_reach_with(c, true, false);
+        let after = super::container_reach_with(c, true, true);
         let took = started.elapsed();
         if took.as_secs_f64() > 1.0 {
             eprintln!("SLOW {:.1} s container at byte {at}", took.as_secs_f64());
         }
-        *counts.entry((name(&before), name(&after))).or_default() += 1;
-        rows.push_str(&format!("{}\t{}\t{}\n", &blake3::hash(c).to_hex()[..16], name(&before), name(&after)));
+        *counts.entry((name(&before), match &after { Ok(r) if r.heap_reads => "heap reads", r => name(r) })).or_default() += 1;
+        let after_name = match &after {
+            Ok(r) if r.heap_reads => "heap reads",
+            r => name(r),
+        };
+        *counts.entry((name(&before), after_name)).or_default() += 0;
+        rows.push_str(&format!("{}\t{}\t{}\n", &blake3::hash(c).to_hex()[..16], name(&before), after_name));
     }
     std::fs::write(out, rows).expect("write");
     for ((b, a), n) in &counts {
@@ -414,7 +453,7 @@ fn corpus_heap_indices() {
         if only.as_ref().is_some_and(|o| !o.contains(&hash)) {
             continue;
         }
-        if super::container_reach(c) != Err(Refusal::Heap) {
+        if super::container_reach_with(c, true, false) != Err(Refusal::Heap) {
             continue;
         }
         let Ok(k) = Container::parse(c) else { continue };

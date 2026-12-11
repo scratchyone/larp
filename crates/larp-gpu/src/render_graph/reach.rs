@@ -42,6 +42,11 @@ pub(crate) struct Reach {
     /// once: their memory is the root view's, which only a stage that binds
     /// them as root views names.
     pub(crate) roots: Vec<u8>,
+    /// The code loads descriptors from the view heap by an index it
+    /// computes, and only reads through them (no store or atomic through any
+    /// of them): it may read any title memory, and writes none through the
+    /// heap ([`of_with`]'s `heap`).
+    pub(crate) heap_reads: bool,
 }
 
 /// Why a program's table entries are not known.
@@ -122,11 +127,19 @@ fn entries(p: &Program, rp: &RootParam, site: (usize, usize), a: &Address, water
 /// entry from the same constant (`crate::pipeline::host::TablePlan::indexed`)
 /// and its memory is the dispatch's (`crate::draw`'s `dispatch_access`).
 pub(crate) fn of(native: &NativeProgram, p: &Program, res: &Resources) -> Result<Reach, Refusal> {
-    of_with(native, p, res, true)
+    of_with(native, p, res, true, true)
+}
+
+/// Whether the instruction at `site` of `p` may write memory through the
+/// descriptor it uses (a store or an atomic).
+fn writes_through(p: &Program, (b, i): (usize, usize)) -> bool {
+    let Some(inst) = p.blocks.get(b).and_then(|b| b.insts.get(i)) else { return true };
+    let name = inst.name();
+    name.is_empty() || name.contains("store") || name.contains("atomic")
 }
 
 /// [`of`], with picked views refused as computed entries unless `picked`.
-pub(crate) fn of_with(native: &NativeProgram, p: &Program, res: &Resources, picked: bool) -> Result<Reach, Refusal> {
+pub(crate) fn of_with(native: &NativeProgram, p: &Program, res: &Resources, picked: bool, heap: bool) -> Result<Reach, Refusal> {
     let layout = &native.layout;
     // The key of a descriptor loaded directly from a table at a computed
     // byte: (table slot, byte of its first dword before the computed term).
@@ -193,6 +206,9 @@ pub(crate) fn of_with(native: &NativeProgram, p: &Program, res: &Resources, pick
                 }
                 Some(RootType::Descriptor) => reach.roots.push(layout[param].slot),
                 Some(RootType::SamplerHeap) => {}
+                // Descriptors (or their words) from the heap: read-only
+                // reach when every descriptor taken from it only reads (below).
+                Some(RootType::ResourceHeap) if heap => reach.heap_reads = true,
                 Some(RootType::ResourceHeap) => return Err(Refusal::Heap),
                 _ => return Err(Refusal::Memory),
             },
@@ -212,6 +228,7 @@ pub(crate) fn of_with(native: &NativeProgram, p: &Program, res: &Resources, pick
                             // Its entries are among those added above.
                             Some(RootType::Table) => {}
                             Some(RootType::SamplerHeap) if d.role == Role::Sampler => {}
+                            Some(RootType::ResourceHeap) if heap && !writes_through(p, d.site) => {}
                             Some(RootType::ResourceHeap | RootType::SamplerHeap) => return Err(Refusal::Heap),
                             _ => return Err(Refusal::Memory),
                         },
@@ -243,11 +260,11 @@ pub(crate) fn of_with(native: &NativeProgram, p: &Program, res: &Resources, pick
 /// [`of`] for the program of a shader container, as the translation builds
 /// and tracks it (`larp_shader::emit`'s `translate_structured`).
 pub(crate) fn container_reach(container: &[u8]) -> Result<Reach, Refusal> {
-    container_reach_with(container, true)
+    container_reach_with(container, true, true)
 }
 
-/// [`container_reach`], with [`of_with`]'s `picked`.
-pub(crate) fn container_reach_with(container: &[u8], picked: bool) -> Result<Reach, Refusal> {
+/// [`container_reach`], with [`of_with`]'s `picked` and `heap`.
+pub(crate) fn container_reach_with(container: &[u8], picked: bool, heap: bool) -> Result<Reach, Refusal> {
     use larp_shader::{Container, FourCC};
     let c = Container::parse(container).map_err(|_| Refusal::Code)?;
     let part = c.part(FourCC::DXIL).ok_or(Refusal::Code)?;
@@ -259,7 +276,7 @@ pub(crate) fn container_reach_with(container: &[u8], picked: bool) -> Result<Rea
     let p = larp_shader::spill::build(&native).map_err(|_| Refusal::Code)?;
     let st = larp_shader::structure::structure(&p);
     let res = larp_shader::resource::track(&p, &native.layout, native.stage, st.as_ref().ok()).map_err(|_| Refusal::Code)?;
-    of_with(&native, &p, &res, picked)
+    of_with(&native, &p, &res, picked, heap)
 }
 
 /// The memory of the views at the entries `reach` names, into `a`: for

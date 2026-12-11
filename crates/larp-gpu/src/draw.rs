@@ -3803,6 +3803,12 @@ impl State {
                 }
             }
             if let Some(reach) = reach {
+                // Views from the heap by a computed index, only read: any
+                // title memory may be read, none is written through them.
+                if reach.heap_reads {
+                    crate::framec::heap_read();
+                    a.read(0, u64::MAX);
+                }
                 let rooted = |slot: &u8| {
                     [&stage.root_cbvs, &stage.root_srvs, &stage.root_uavs].iter().any(|vs| vs.iter().any(|v| v.0 == *slot))
                 };
