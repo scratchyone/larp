@@ -64,6 +64,15 @@ pub(super) enum Camera {
     },
     /// A script camera held at an offset in the subject's frame.
     Mounted { offset: Vec3, look: Target },
+    /// A script camera that is the flight itself: it travels the scene's
+    /// path at the scene's heights, turned by `look`, `pitch`, `yaw` and
+    /// `sweep` as the follow camera is, its place and its look averaged
+    /// over `smooth` seconds of the path around each moment (corners
+    /// rounded, holds eased into and out of). Nothing carries it: the
+    /// player, hidden and without collision, goes along behind it so the
+    /// world streams and populates around the camera. Its view comes from
+    /// [`super::scene::Scene::path_view`].
+    Path { smooth: f32 },
 }
 
 /// How a clock sweep ends.
@@ -143,6 +152,13 @@ pub(super) fn right(heading: f32) -> (f32, f32) {
     (h.cos(), h.sin())
 }
 
+/// The unit vector along `heading` (degrees) tilted by `pitch` (radians, up positive).
+pub(super) fn direction(heading: f32, pitch: f32) -> Vec3 {
+    let (fx, fy) = forward(heading);
+    let flat = pitch.cos();
+    (fx * flat, fy * flat, pitch.sin())
+}
+
 /// A point at `offset` (right, forward, up) in the frame of `of`.
 pub(super) fn relative(of: &Placed, offset: Vec3) -> Vec3 {
     let (fx, fy) = forward(of.heading);
@@ -176,14 +192,16 @@ impl Camera {
             Camera::Free { .. } => "free",
             Camera::Orbit { .. } => "orbit",
             Camera::Mounted { .. } => "car",
+            Camera::Path { .. } => "path",
         }
     }
 
     /// The view `seconds` into the flight with the subject at `subject`;
-    /// none for the game's own camera.
+    /// none for the game's own camera and for a path camera (whose view is
+    /// the scene's, not the subject's).
     pub(super) fn view(&self, subject: &Placed, seconds: f32) -> Option<View> {
         let (eye, look) = match *self {
-            Camera::Follow => return None,
+            Camera::Follow | Camera::Path { .. } => return None,
             Camera::Free { at, look } => (at, look),
             Camera::Orbit {
                 centre,
