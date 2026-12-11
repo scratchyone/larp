@@ -11,7 +11,39 @@ pub struct Image {
     pub pixels: Vec<u8>,
 }
 
+/// A picture too empty to vouch for anything: at least this share of its
+/// pixels black, or its mean luminance (0..255) under [`DARK_MEAN`]. Two
+/// trivial pictures being equal says nothing of the replay (the black
+/// frames of cap2 to cap7 matched their black captures).
+pub const ZERO_SHARE: f64 = 0.99;
+pub const DARK_MEAN: f64 = 2.0;
+
 impl Image {
+    /// Why the picture is trivial ([`ZERO_SHARE`], [`DARK_MEAN`]), if it is.
+    pub fn trivial(&self) -> Option<String> {
+        let n = self.width as usize * self.height as usize;
+        if n == 0 {
+            return Some("no pixels".into());
+        }
+        let (mut zero, mut luma) = (0usize, 0f64);
+        for i in 0..n {
+            let at = i * self.channels;
+            let [r, g, b] = [self.pixels[at], self.pixels[at + 1], self.pixels[at + 2]];
+            if r == 0 && g == 0 && b == 0 {
+                zero += 1;
+            }
+            luma += 0.2126 * f64::from(r) + 0.7152 * f64::from(g) + 0.0722 * f64::from(b);
+        }
+        let (share, mean) = (zero as f64 / n as f64, luma / n as f64);
+        if share >= ZERO_SHARE {
+            Some(format!("{:.2}% of its pixels black", share * 100.0))
+        } else if mean < DARK_MEAN {
+            Some(format!("mean luminance {mean:.2} of 255"))
+        } else {
+            None
+        }
+    }
+
     /// The pixel at `(x, y)` as RGB (alpha dropped).
     pub fn rgb(&self, x: u32, y: u32) -> [u8; 3] {
         let at = (y as usize * self.width as usize + x as usize) * self.channels;
@@ -151,5 +183,25 @@ mod tests {
         let mut png = crate::screenshot::encode_png(2, 2, &[0; 12]);
         png[8 + 8 + 9] = 0; // colour type: greyscale
         assert!(decode(&png).is_err());
+    }
+}
+
+#[cfg(test)]
+mod trivial_tests {
+    use super::Image;
+
+    fn img(px: &[[u8; 3]]) -> Image {
+        Image { width: px.len() as u32, height: 1, channels: 3, pixels: px.iter().flatten().copied().collect() }
+    }
+
+    #[test]
+    fn black_and_near_black_pictures_are_trivial_real_ones_are_not() {
+        assert!(img(&[[0, 0, 0]; 100]).trivial().is_some(), "all black");
+        let mut mostly = vec![[0u8, 0, 0]; 100];
+        mostly[0] = [255, 255, 255];
+        assert!(img(&mostly).trivial().is_some(), "99% black");
+        assert!(img(&[[1, 1, 1]; 100]).trivial().is_some(), "dark: mean luminance 1");
+        let real: Vec<[u8; 3]> = (0..100u8).map(|i| [i, i.wrapping_mul(2), 200]).collect();
+        assert!(img(&real).trivial().is_none());
     }
 }

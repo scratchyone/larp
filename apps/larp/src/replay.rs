@@ -499,7 +499,15 @@ pub(crate) fn diff(a: &Path, b: &Path, out: Option<PathBuf>, top: usize) -> Resu
             continue;
         };
         let read = |p: &Path| -> Result<png::Image> { png::decode(&std::fs::read(p)?).with_context(|| p.display().to_string()) };
-        match pixel_diff(&read(path_a)?, &read(path_b)?) {
+        let (ia, ib) = (read(path_a)?, read(path_b)?);
+        let trivial = ia.trivial().map(|w| format!("A {w}")).or_else(|| ib.trivial().map(|w| format!("B {w}")));
+        match pixel_diff(&ia, &ib) {
+            // A picture with nothing in it proves nothing: not counted as
+            // equal (exactness fails on it).
+            Ok(d) if d.differing == 0 && trivial.is_some() => {
+                same = false;
+                let _ = writeln!(r, "frame {frame:>5}: TRIVIAL ({})", trivial.unwrap_or_default());
+            }
             Ok(d) if d.differing == 0 => {
                 let _ = writeln!(r, "frame {frame:>5}: equal");
             }
@@ -568,7 +576,7 @@ pub(crate) fn diff(a: &Path, b: &Path, out: Option<PathBuf>, top: usize) -> Resu
         }
         std::fs::write(out.join("timing-by-pass.tsv"), tsv)?;
     }
-    let _ = writeln!(r, "\n{}", if same { "SAME: every hash and picture is equal" } else { "DIFFERENT" });
+    let _ = writeln!(r, "\n{}", if same { "SAME: every hash and picture is equal (and no picture trivial)" } else { "DIFFERENT (or TRIVIAL)" });
     print!("{r}");
     std::fs::write(out.join("report.txt"), &r)?;
     Ok(if same { 0 } else { 2 })
@@ -742,6 +750,19 @@ mod tests {
         assert!(out.join("000000-diff.png").exists());
         assert_eq!(std::fs::read_to_string(out.join("different-keys.tsv")).unwrap().lines().nth(1), Some("0\t\t1\t0x10\t0\t0x0"));
         assert_eq!(diff(&a, &a, Some(root.join("same")), 10).unwrap(), 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn two_equal_black_pictures_are_trivial_not_same() {
+        let root = std::env::temp_dir().join(format!("larp-replay-trivial-{}", std::process::id()));
+        let a = root.join("a");
+        std::fs::create_dir_all(a.join("present")).unwrap();
+        std::fs::write(a.join("present/000000.png"), larp_gpu::screenshot::encode_png(2, 1, &[0u8; 6])).unwrap();
+        let out = root.join("out");
+        assert_eq!(diff(&a, &a, Some(out.clone()), 10).unwrap(), 2);
+        let report = std::fs::read_to_string(out.join("report.txt")).unwrap();
+        assert!(report.contains("frame     0: TRIVIAL (A 100.00% of its pixels black)"), "{report}");
         let _ = std::fs::remove_dir_all(&root);
     }
 }
