@@ -109,6 +109,12 @@ def frame_report(frames, budget_ms, out):
             if x <= b:
                 hist[b] += 1
                 break
+    out["hitches"] = {
+        "over_50ms": sum(1 for x in iv if x > 50),
+        "over_100ms": sum(1 for x in iv if x > 100),
+        "over_2x_median": sum(1 for x in iv if x > 2 * d["p50"]),
+        "per_minute_over_50ms": sum(1 for x in iv if x > 50) / (total_s / 60) if total_s else 0,
+    }
     out["histogram_ms"] = {("<=%g" % b if b < 1e9 else ">500"): hist[b] for b in buckets}
 
 
@@ -304,6 +310,46 @@ def lap_report(frames, out, lap_s, budget_ms):
     out["laps_frames"] = res
 
 
+def precheck(log_path, want_mb):
+    """The anchored gate on a run's log: the bench summary line, and the kept
+    mips' cap line saying `want_mb` (None: the line must be absent)."""
+    text = Path(log_path).read_text(errors="replace") if log_path else ""
+    import re as _re
+    bench = _re.findall(r"bench: camera=(\S+) seed=(\S+) hooks=(\d+)", text)
+    kept = _re.findall(r"mb=(\d+).{0,40}kept mip levels: no more than this kept|kept mip levels: no more than this kept[^\n]*?mb=(\d+)", text)
+    kept_mb = [int(a or b) for a, b in kept]
+    ok = bool(bench) and (kept_mb == [] if want_mb is None else kept_mb[:1] == [want_mb])
+    return {"ok": ok, "bench": bench[:1], "kept_mb_lines": kept_mb[:3], "want_kept_mb": want_mb}
+
+
+def abba(runs, budget_ms):
+    """Runs given as label:tape:log:kept_mb (kept_mb 'none' for the default).
+    Each run's frame-time p50/p99/p99.9 and hitch counts, the precheck, and
+    the mean per arm; arms are the labels' first letter."""
+    res = {}
+    for spec in runs:
+        label, tape, log, kept = spec.split(":", 3)
+        frames = read_frames(Path(tape) / "frames.csv")
+        moving = [r for r in frames if signed(r.get("g.route_ms", 0)) > 0]
+        o = {}
+        frame_report(moving or frames, budget_ms, o)
+        res[label] = {
+            "precheck": precheck(log or None, None if kept == "none" else int(kept)),
+            "frames": o["frames"],
+            "hitches": o["hitches"],
+            "over_budget": o["over_budget"],
+            "route_frames": len(moving),
+        }
+    arms = defaultdict(list)
+    for label, r in res.items():
+        arms[label[0]].append(r)
+    summary = {}
+    for arm, rs in arms.items():
+        summary[arm] = {k: round(statistics.fmean(r["frames"][k] for r in rs), 2) for k in ("p50", "p99", "p99.9", "max")}
+        summary[arm].update({k: round(statistics.fmean(r["hitches"][k] for r in rs), 2) for k in ("over_50ms", "over_100ms", "per_minute_over_50ms")})
+    return {"runs": res, "arms": summary}
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("tape")
@@ -312,7 +358,11 @@ def main(argv=None):
     ap.add_argument("--to-us", type=int, default=1 << 62)
     ap.add_argument("--json")
     ap.add_argument("--lap-s", type=float, default=320.0)
+    ap.add_argument("--abba", nargs="+", help="label:tape:log:kept_mb ... (A1 B1 B2 A2)")
     a = ap.parse_args(argv)
+    if a.abba:
+        print(json.dumps(abba([a.tape] + a.abba, a.budget_ms), indent=1))
+        return
     d = Path(a.tape)
     frames = [r for r in read_frames(d / "frames.csv") if a.from_us <= r["us"] < a.to_us]
     ev = read_events(d / "events.csv") if (d / "events.csv").exists() else {}
