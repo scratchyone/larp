@@ -55,7 +55,7 @@ pub(crate) fn parse_rolling_shaders(value: Option<&str>) -> bool {
 pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = parse_rolling_shaders(std::env::var("LARP_ROLLING_SHADERS").ok().as_deref());
+        let on = parse_rolling_shaders(larp_core::switch::var("LARP_ROLLING_SHADERS").ok().as_deref());
         if !on {
             tracing::info!(
                 "rolling shaders: off (LARP_ROLLING_SHADERS=0), strict synchronous PSO builds"
@@ -115,7 +115,7 @@ pub(crate) fn bg_concurrency() -> usize {
     static CAP: OnceLock<usize> = OnceLock::new();
     *CAP.get_or_init(|| {
         let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-        let env = std::env::var("LARP_ROLLING_CONCURRENCY").ok();
+        let env = larp_core::switch::var("LARP_ROLLING_CONCURRENCY").ok();
         let cap = parse_rolling_concurrency(env.as_deref(), logical);
         tracing::info!(
             concurrency = cap,
@@ -137,7 +137,7 @@ pub(crate) fn parse_rolling_pace_ms(value: Option<&str>) -> u64 {
 pub(crate) fn pace_ms() -> u64 {
     static PACE: OnceLock<u64> = OnceLock::new();
     *PACE.get_or_init(|| {
-        parse_rolling_pace_ms(std::env::var("LARP_ROLLING_PACE_MS").ok().as_deref())
+        parse_rolling_pace_ms(larp_core::switch::var("LARP_ROLLING_PACE_MS").ok().as_deref())
     })
 }
 

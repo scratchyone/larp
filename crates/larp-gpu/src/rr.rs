@@ -48,11 +48,11 @@ fn parse_env_flag(value: &str) -> Option<bool> {
 }
 
 pub(crate) fn first_env(names: &[&str]) -> Option<String> {
-    names.iter().find_map(|name| std::env::var(name).ok())
+    names.iter().find_map(|name| larp_core::switch::var(name).ok())
 }
 
 fn first_env_flag(names: &[&str]) -> Option<bool> {
-    names.iter().find_map(|name| std::env::var(name).ok().and_then(|v| parse_env_flag(&v)))
+    names.iter().find_map(|name| larp_core::switch::var(name).ok().and_then(|v| parse_env_flag(&v)))
 }
 
 fn env_asked() -> bool {

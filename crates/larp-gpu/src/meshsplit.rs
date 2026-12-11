@@ -542,6 +542,8 @@ pub(crate) struct Classes {
     /// This frame's decision: classes kept on the mesh path, and whether all are.
     kept: std::collections::HashSet<u64>,
     hold: bool,
+    /// This frame's hot A/B arm ([`split_arm`]) keeps every class on the mesh path.
+    arm_mesh: bool,
     /// A draw of this frame took the mesh path in a class drawn split.
     mixed_now: bool,
     /// Frames with such a draw.
@@ -554,13 +556,13 @@ impl Classes {
         match class {
             Some(c) => {
                 self.old_drawn.insert(c, self.frame);
-                if !self.hold && !self.kept.contains(&c) {
+                if self.split(c) {
                     self.mixed_now = true;
                 }
             }
             None => {
                 self.unknown_old = Some(self.frame);
-                if !self.hold {
+                if !self.hold && !self.arm_mesh {
                     self.mixed_now = true;
                 }
             }
@@ -576,12 +578,13 @@ impl Classes {
 
     /// Whether `class` is drawn split this frame.
     pub(crate) fn split(&self, class: u64) -> bool {
-        !self.hold && !self.kept.contains(&class)
+        !self.hold && !self.arm_mesh && !self.kept.contains(&class)
     }
 
-    /// A frame begins: its decision, from what was drawn up to now and the
-    /// classes refused (`refused`).
-    pub(crate) fn frame(&mut self, refused: &[u64]) {
+    /// A frame begins: its decision, from what was drawn up to now, the
+    /// classes refused (`refused`) and the hot A/B arm (`split_arm`: false
+    /// keeps every class on the mesh path), all kept until the next frame.
+    pub(crate) fn frame(&mut self, refused: &[u64], split_arm: bool) {
         if std::mem::take(&mut self.mixed_now) {
             self.mixed += 1;
         }
@@ -590,6 +593,19 @@ impl Classes {
         self.old_drawn.retain(|_, at| self.frame.saturating_sub(*at) <= OLD_GEN_FRAMES);
         self.kept = self.old_drawn.keys().copied().chain(refused.iter().copied()).collect();
         self.hold = self.unknown_old.is_some_and(recent);
+        if self.arm_mesh == split_arm {
+            tracing::info!(
+                "mesh_split: arm {} from frame {} (LARP_MESH_SPLIT_DRAW)",
+                if split_arm { "split" } else { "mesh" },
+                self.frame
+            );
+        }
+        self.arm_mesh = !split_arm;
+    }
+
+    /// Whether this frame's arm keeps every class on the mesh path.
+    pub(crate) fn arm_mesh(&self) -> bool {
+        self.arm_mesh
     }
 
     /// Classes kept on the mesh path by an old translator's pipeline now.
@@ -696,13 +712,20 @@ pub(crate) fn indirect(p: &std::sync::Arc<crate::pipeline::host::HostPipeline>) 
 /// At each present (`crate::host`): the next frame's decision of the
 /// classes ([`Classes::frame`]), and every 10 s the line a warm-up waits
 /// on (`pending_split=0`, `pending_upgrade=0`).
+/// The hot A/B arm (`larp_core::hotab`, `LARP_MESH_SPLIT_DRAW`), read once
+/// a frame at the frame's decision: "0" draws every class on the mesh path,
+/// anything else (or unset) as [`Classes`] decides.
+fn split_arm() -> bool {
+    larp_core::hotab::var("LARP_MESH_SPLIT_DRAW").is_none_or(|v| v.trim() != "0")
+}
+
 pub(crate) fn frame() {
     if !crate::perf_flags::mesh_as_vs() {
         return;
     }
     let refused: Vec<u64> = MESH_ONLY.read().unwrap_or_else(|e| e.into_inner()).clone();
     let mut classes = CLASSES.lock().unwrap_or_else(|e| e.into_inner());
-    classes.frame(&refused);
+    classes.frame(&refused, split_arm());
     static SAID: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
     if said.is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(10)) {
@@ -710,12 +733,12 @@ pub(crate) fn frame() {
     }
     *said = Some(std::time::Instant::now());
     let old_now = classes.old_gen_classes();
-    let (held, mixed) = (classes.held(), classes.mixed);
+    let (held, mixed, arm) = (classes.held(), classes.mixed, if classes.arm_mesh() { "mesh" } else { "split" });
     drop(classes);
     tracing::info!(
         "mesh_split: drawn_mesh={} new_gen={} old_gen={} split_made={} split_refused={} ms_classes={} \
          refused_classes={} held={} pending_split={} pending_upgrade={} mixed_frames={} kept={} found={} \
-         split_pso={} split_pso_refused={} refused_at={}",
+         split_pso={} split_pso_refused={} refused_at={} arm={}",
         SEEN[0].load(Relaxed) + SEEN[1].load(Relaxed),
         SEEN[0].load(Relaxed),
         SEEN[1].load(Relaxed),
@@ -737,6 +760,7 @@ pub(crate) fn frame() {
             .map(|(step, n)| format!("{}:{}", step.replace(' ', "_"), n.load(Relaxed)))
             .collect::<Vec<_>>()
             .join(","),
+        arm,
     );
 }
 
@@ -1525,42 +1549,71 @@ mod tests {
     #[test]
     fn mesh_split_classes_decide_per_frame_from_old_gen_draws_unknown_old_gen_and_refusals() {
         let mut c = Classes::default();
-        c.frame(&[]);
+        c.frame(&[], true);
         assert!(c.split(7) && c.split(8));
         // An old translator's pipeline of class 7 drawn mid-frame: the frame
         // keeps its decision (and counts the mix), the next keeps 7 on the mesh path.
         c.old_gen_drawn(Some(7));
         assert!(c.split(7));
-        c.frame(&[]);
+        c.frame(&[], true);
         assert_eq!(c.mixed, 1);
         assert!(!c.split(7) && c.split(8));
         // Upgraded: no old draw of 7 for OLD_GEN_FRAMES frames frees it.
         for _ in 1..OLD_GEN_FRAMES {
-            c.frame(&[]);
+            c.frame(&[], true);
             assert!(!c.split(7));
         }
-        c.frame(&[]);
+        c.frame(&[], true);
         assert!(c.split(7));
         // An old pipeline of a class not yet known holds every class from the next frame.
         c.old_gen_drawn(None);
-        c.frame(&[]);
+        c.frame(&[], true);
         assert!(!c.split(8) && c.held());
         for _ in 0..=OLD_GEN_FRAMES {
-            c.frame(&[]);
+            c.frame(&[], true);
         }
         assert!(c.split(8) && !c.held());
         // A refused class stays on the mesh path.
-        c.frame(&[8]);
+        c.frame(&[8], true);
         assert!(!c.split(8) && c.split(9));
         // A pipeline of a split class drawn before its split is made: a mix, counted.
         let before = c.mixed;
         c.unsplit_drawn(9);
-        c.frame(&[8]);
+        c.frame(&[8], true);
         assert_eq!(c.mixed, before + 1);
         // Not counted when the class is on the mesh path anyway.
         c.unsplit_drawn(8);
-        c.frame(&[8]);
+        c.frame(&[8], true);
         assert_eq!(c.mixed, before + 1);
+    }
+
+    #[test]
+    fn mesh_split_hot_arm_changes_only_at_the_frame_decision() {
+        let mut c = Classes::default();
+        c.frame(&[], true);
+        assert!(c.split(7) && !c.arm_mesh());
+        // The arm flipped to the mesh path mid-frame: this frame keeps its decision.
+        assert!(c.split(7));
+        c.frame(&[], false);
+        assert!(!c.split(7) && !c.split(8) && c.arm_mesh() && !c.held());
+        // Draws on the mesh path under the mesh arm are no mix, old or unsplit.
+        c.unsplit_drawn(7);
+        c.old_gen_drawn(None);
+        c.frame(&[], false);
+        assert_eq!(c.mixed, 0);
+        // Back to the split arm: the next frame decides as before (the
+        // unknown old draw still holds every class for its frames).
+        c.frame(&[], true);
+        assert!(!c.arm_mesh() && c.held() && !c.split(7));
+        for _ in 0..=OLD_GEN_FRAMES {
+            c.frame(&[], true);
+        }
+        assert!(c.split(7));
+        // A frame under the mesh arm leaves the old-gen record as it was.
+        c.old_gen_drawn(Some(9));
+        c.frame(&[], false);
+        c.frame(&[], true);
+        assert!(!c.split(9) && c.split(7));
     }
 
     #[test]

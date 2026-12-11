@@ -83,7 +83,7 @@ fn parse_env(value: Option<&OsStr>) -> EnvMode {
 
 fn env_mode() -> EnvMode {
     *ENV_MODE.get_or_init(|| {
-        let mode = parse_env(std::env::var_os("LARP_PIX_MARKERS").as_deref());
+        let mode = parse_env(larp_core::switch::var_os("LARP_PIX_MARKERS").as_deref());
         LOGGED_STATE.call_once(|| match mode {
             EnvMode::Default => {}
             EnvMode::Disabled => {
@@ -271,7 +271,7 @@ pub(crate) unsafe fn decode_gpu_marker_ptr(
 
 /// The newest version folder of PIX's installation.
 fn installed() -> Option<PathBuf> {
-    let root = PathBuf::from(std::env::var_os("ProgramFiles")?).join("Microsoft PIX");
+    let root = PathBuf::from(larp_core::switch::var_os("ProgramFiles")?).join("Microsoft PIX");
     std::fs::read_dir(root)
         .ok()?
         .filter_map(|e| e.ok())

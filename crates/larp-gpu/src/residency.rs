@@ -99,7 +99,7 @@ fn flag_on(value: Option<&std::ffi::OsStr>) -> bool {
 pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = flag_on(std::env::var_os("LARP_RESIDENCY_PRIORITY").as_deref());
+        let on = flag_on(larp_core::switch::var_os("LARP_RESIDENCY_PRIORITY").as_deref());
         tracing::info!(on, "residency: WDDM tiered residency priorities (LARP_RESIDENCY_PRIORITY)");
         on
     })

@@ -182,6 +182,194 @@ fn stages_text(us: [u64; STAGES.len()], frames: f64) -> Option<String> {
     ))
 }
 
+/// Parts inside the sends of a submission ([`part`]), timed in every
+/// build so the frame line says where "small send" and "texture send" go.
+#[derive(Clone, Copy)]
+pub(crate) enum Part {
+    PiecesTake,
+    OwnedTake,
+    HeapTake,
+    TilesAhead,
+    CopyRuns,
+    CopyList,
+    CopyRecord,
+    CopyExecute,
+    Retire,
+    Readback,
+    SignalCopies,
+    Tiles,
+    Mips,
+    TexUploads,
+    TexMirrors,
+    TexLinger,
+    Objects,
+    AsyncPush,
+    AsyncDrain,
+    Sender,
+    ExecBehind,
+    ExecSend,
+    CardSent,
+    Prelude,
+    ListBookkeeping,
+}
+
+const PARTS: [&str; 25] = [
+    "pieces take",
+    "owned take",
+    "heap take",
+    "tiles ahead",
+    "copy runs",
+    "copy list",
+    "copy record",
+    "copy close+execute",
+    "retire",
+    "readback list",
+    "signal copies",
+    "tiles",
+    "mips",
+    "texture uploads",
+    "texture mirrors",
+    "texture linger",
+    "objects",
+    "copy sender push",
+    "wait for the copy sender",
+    "copy sender (its thread)",
+    "execute: behind copies",
+    "execute: ExecuteCommandLists+signals",
+    "execute: card clock",
+    "prelude lists",
+    "list bookkeeping",
+];
+
+/// Microseconds and entries of each of [`PARTS`] since the last [`parts_line`].
+static PART_US: [AtomicU64; PARTS.len()] = [const { AtomicU64::new(0) }; PARTS.len()];
+static PART_N: [AtomicU64; PARTS.len()] = [const { AtomicU64::new(0) }; PARTS.len()];
+
+/// Counts beside the parts.
+#[derive(Clone, Copy)]
+pub(crate) enum Count {
+    Copies,
+    CopyBytes,
+    CopyLists,
+    Sends,
+    /// The first of four classes' (copies, KB) pairs ([`count_class`]).
+    HeapCopies,
+}
+const COUNTS: [&str; 12] = [
+    "copies",
+    "copy KB",
+    "copy lists",
+    "owned sends",
+    "fed heap copies",
+    "fed heap KB",
+    "object copies",
+    "object KB",
+    "taken copies",
+    "taken KB",
+    "pieces copies",
+    "pieces KB",
+];
+
+/// [`count_class`] for each (class, bytes).
+pub(crate) fn count_classes(copies: impl Iterator<Item = (usize, u64)>) {
+    if !parts_on() {
+        return;
+    }
+    for (class, len) in copies {
+        count_class(class, len);
+    }
+}
+
+/// [`Count`]'s copies and KB of a copy class (`crate::host::CopyClass` order).
+pub(crate) fn count_class(class: usize, len: u64) {
+    if !parts_on() {
+        return;
+    }
+    let i = Count::HeapCopies as usize + 2 * class.min(3);
+    COUNT_N[i].fetch_add(1, Ordering::Relaxed);
+    COUNT_N[i + 1].fetch_add(len, Ordering::Relaxed);
+}
+static COUNT_N: [AtomicU64; COUNTS.len()] = [const { AtomicU64::new(0) }; COUNTS.len()];
+
+/// [`count`] of `n()`, worked out only with the parts on.
+pub(crate) fn count_with(c: Count, n: impl FnOnce() -> u64) {
+    if parts_on() {
+        count(c, n());
+    }
+}
+
+pub(crate) fn count(c: Count, n: u64) {
+    if !parts_on() {
+        return;
+    }
+    COUNT_N[c as usize].fetch_add(n, Ordering::Relaxed);
+}
+
+/// Whether the sends' parts are timed and said (`LARP_SUBMIT_PARTS` an on
+/// word; off by default).
+fn parts_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parts_said(larp_core::switch::var_os("LARP_SUBMIT_PARTS").as_deref()))
+}
+
+/// `LARP_SUBMIT_PARTS`'s value read with the shared switch words
+/// (`larp_core::switch`).
+fn parts_said(value: Option<&std::ffi::OsStr>) -> bool {
+    larp_core::switch::value_on("LARP_SUBMIT_PARTS", value)
+}
+
+/// Times a part until it goes (nothing with the parts off).
+#[must_use]
+pub(crate) struct PartTimer(Option<(usize, Instant)>);
+
+impl Drop for PartTimer {
+    fn drop(&mut self) {
+        if let Some((i, since)) = self.0 {
+            PART_US[i].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
+            PART_N[i].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+pub(crate) fn part(p: Part) -> PartTimer {
+    PartTimer(parts_on().then(|| (p as usize, Instant::now())))
+}
+
+/// The frame line's continuation on the sends' parts: ms a frame (entries
+/// a frame), the largest first, then the counts a frame. Takes the sums.
+pub(crate) fn parts_line(frames: f64) -> Option<String> {
+    if !parts_on() {
+        return None;
+    }
+    let frames = frames.max(1.0);
+    let us = PART_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    let n = PART_N.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    let counts = COUNT_N.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    if n.iter().sum::<u64>() == 0 && counts.iter().sum::<u64>() == 0 {
+        return None;
+    }
+    let mut order: Vec<usize> = (0..PARTS.len()).collect();
+    order.sort_by(|&a, &b| us[b].cmp(&us[a]).then(a.cmp(&b)));
+    let parts: Vec<String> = order
+        .into_iter()
+        .filter(|&i| n[i] != 0)
+        .map(|i| format!("{} {:.3} ({:.1})", PARTS[i], us[i] as f64 / 1000.0 / frames, n[i] as f64 / frames))
+        .collect();
+    let counts: Vec<String> = (0..COUNTS.len())
+        .map(|i| {
+            let kb = i == Count::CopyBytes as usize
+                || (i >= Count::HeapCopies as usize && (i - Count::HeapCopies as usize) % 2 == 1);
+            let v = if kb { counts[i] as f64 / 1024.0 } else { counts[i] as f64 };
+            format!("{} {:.1}", COUNTS[i], v / frames)
+        })
+        .collect();
+    Some(format!(
+        "  the sends' parts, ms a frame (times a frame): {}; a frame: {}",
+        parts.join(", "),
+        counts.join(", ")
+    ))
+}
+
 thread_local! {
     /// The zone of the stage this thread is in.
     static STAGE: RefCell<Option<Zone>> = const { RefCell::new(None) };
@@ -324,6 +512,20 @@ pub(crate) fn host<R>(f: impl FnOnce() -> R) -> R {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `LARP_SUBMIT_PARTS` reads the shared switch words: `off`/`false`/`no` are off,
+    /// `true`/`yes`/`on`/`1` on, unset off (HOME-3118).
+    #[test]
+    fn submit_parts_reads_the_shared_switch_words() {
+        use std::ffi::OsStr;
+        for off in ["0", "off", "OFF", "false", "no", " 0 ", ""] {
+            assert!(!parts_said(Some(OsStr::new(off))), "{off:?} should read off");
+        }
+        for on in ["1", "on", "true", "TRUE", "yes", " 1 "] {
+            assert!(parts_said(Some(OsStr::new(on))), "{on:?} should read on");
+        }
+        assert!(!parts_said(None), "unset is off");
+    }
 
     #[test]
     fn stages_text_lists_the_largest_first_and_leaves_out_the_small() {

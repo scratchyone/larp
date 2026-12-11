@@ -9,15 +9,15 @@ Stock `larp` only supported keyboard-as-gamepad buttons with no mouse input. Our
 ### Capturing & Releasing the Mouse
 - In `auto`, an active physical controller takes priority. Keyboard/mouse mapping returns after the last active pad has been idle for 300 ms, or immediately when it disconnects. `mnk` keeps the configured bindings available regardless of past controller input.
 - While captured, a sampled short button/trigger press remains available to the next current pad reading for up to 100 ms. This does not change key bindings, extend mouse movement or generate repeated presses.
-- **Capture mouse:** Wait for startup shader compilation to finish, then **left-click inside the game window** (when no controller is active, or anytime when `LARP_CONTROLS=mnk`).
-- **Release mouse:** Press **`F10`** (opens the settings overlay) or **`Alt+Tab`** out of the window.
+- **Capture mouse:** In the world the mouse is captured (pointer hidden and centre-locked) on its own: when the window comes to the front without a click (start, `Alt+Tab`, taskbar), when the F10 menu, the world map or startup shader compilation goes away, and on the first mouse move over the window. Clicking the window back in front captures it without firing. A controller in use hides the pointer without capturing; moving the mouse past a few pixels hands the camera back to it.
+- **Release mouse:** Press **`F10`** (opens the settings overlay), open the world map (unless `LARP_MAP_MOUSE=wheel`) or **`Alt+Tab`** out of the window; the pointer shows only then. **`F6`** releases it on purpose and keeps it free until you click the window or press `F6` again.
 
 ### Default PC Keyboard & Mouse Bindings
 
 | Action | Default Key / Mouse Button | Xbox Equivalent |
 |---|---|---|
 | **Move / Steer** | `W` `A` `S` `D` | Left Stick |
-| **Camera Look / Aim** | **Mouse Movement** | Right Stick |
+| **Camera Look / Aim** | **Mouse Movement** *(or `I` `J` `K` `L` by default; rebindable in F10 → Controls)* | Right Stick |
 | **Shoot / Accelerate (Gas)** | **Left Mouse Button** *(or `X`)* | Right Trigger (`RT`) |
 | **Aim / Brake / Reverse** | **Right Mouse Button** *(or `Z`)* | Left Trigger (`LT`) |
 | **Sprint** | `Shift` | `L3` |
@@ -35,7 +35,8 @@ Stock `larp` only supported keyboard-as-gamepad buttons with no mouse input. Our
 | **Phone / D-Pad** | `T` for phone, arrow keys for D-pad | D-Pad Up / Down / Left / Right |
 | **Map** | `M` or `V` | View |
 | **Pause** | `Esc` or `P` | Menu |
-| **Larp Settings Menu** | **`F10`** | — |
+| **Larp Settings Menu** | **`F10`** | `View` + `Menu` (`Create` + `Options` on PlayStation), or `LB` + `RB` + `View` |
+| **First-person view** *(build 1.0.2.1)* | **`F7`** | — |
 | **Larp Performance Overlay** (cycles off → compact → detailed) | **`F9`** | — |
 | **One-frame GPU profile** (times every pass and shader of the next frame; table in the log and `logs/gpu-profile-latest.txt`, headed by the slowest frames of the 6 s before the press) | **`F11`** (`LARP_GPU_PROFILE_KEY`) | — |
 | **Reload shader replacements** (puts added, changed and removed `shader-replace\<hash>.<stage>.dxil` files in use without a restart; also `F10` → Display → Shader replacements) | **`Ctrl + F9`** (`LARP_SHADER_RELOAD_KEY`) | — |
@@ -53,7 +54,7 @@ Use `profile = classic`, `profile = modern` or `profile = custom` in `controls.i
 - **Keyboard driving** (on by default in Classic PC, configurable with `keyboard_driving` in `controls.ini`). At the wheel, `W` / `S` are gas / brake, `A` / `D` steer, `Space` is the handbrake, and `Shift` / `Ctrl` lean.
 - **No vehicle camera auto-center** (`vehicle_auto_center = 0`, or `LARP_VEHICLE_AUTO_CENTER=0`): in a vehicle the camera stays where you left it.
 
-- **Horn / radio / headlights** (Classic PC binds `G`, `Q` and `H`). With keyboard driving enabled, these keys sound the horn, open the radio / vehicle menu, and toggle headlights.
+- **Horn / radio / headlights** (Classic PC binds `G`, `Q` and `H`). With keyboard driving enabled, these keys sound the horn, open the radio / vehicle menu, and toggle headlights. For NOS in a boost-equipped vehicle, try the horn key (`G` by default in Classic PC). It sends left-stick click (`LS`) at the wheel; rebind `horn` in `controls.ini` to change it.
 
 - **Pilot-seat flight keys** (Classic PC, configurable with the flight bindings in `controls.ini`). Hold `W` to accelerate or climb in a helicopter and `S` to brake or descend. `A` / `D` work the rudder. To take off in a plane, build speed with `W` and keep it held while pulling the nose up with `Num5` or `K`. `Num8` / `I` lower the nose. `Num4` / `J` and `Num6` / `L` roll left and right. `Num+` / `Num-` are alternate throttle keys and `Num7` / `Num9` are alternate rudder keys. `Space` / `Num0` fire and `G` toggles the landing gear. Turn NumLock on to use the numpad. Mouse buttons keep their trigger inputs unless a flight binding claims them. Set `flight_mouse = 1` (or `LARP_FLIGHT_MOUSE=1`) to control pitch and roll with the mouse in the pilot seat.
 
@@ -67,13 +68,17 @@ Classic PC uses **Mouse4** for left-stick puzzles. Both drag bindings are editab
 ### Customizing Keybinds & Sensitivity (`controls.ini`)
 `controls.ini` is **optional** (defaults work automatically without creating it). To customize bindings or sensitivity:
 1. Copy [`docs/controls.example.ini`](controls.example.ini) into your main **`Larp\`** folder and rename it to **`controls.ini`** (next to `options.ini`).
-2. Edit any key or sensitivity value and restart the game.
+2. Edit any key or sensitivity value and restart the game. The four `right_stick_*` bindings can also be changed live in **F10 → Controls**. They act only while the mouse is idle, and only in mouse & keyboard mode (with `LARP_CONTROLS=pad` the keyboard stand-in pad keeps `I` `J` `K` `L`).
 
 ### Showing PC Key-Cap Button Prompts In-Game
-With `LARP_PROMPTS=auto` (the default) and `LARP_CONTROLS=auto`, prompts follow the last device you used: key caps after a key, a mouse click or a deliberate mouse movement; PlayStation symbols after a DualSense/DS4; Xbox prompts after another pad. Prompts already on screen (doors, vehicle and quick-time prompts) switch as soon as you change device. With `LARP_CONTROLS=mnk` or `pad`, `auto` is chosen once at start (key caps for `mnk` or when no controller is connected). To force key caps always, set in `Larp\bin\launch.ps1`:
+With `LARP_PROMPTS=auto` (the default) and `LARP_CONTROLS=auto`, prompts follow the device you are playing with. A pad takes them back at once (PlayStation symbols for a DualSense/DS4, Xbox prompts for another pad). Key caps show at once when no pad is connected; with a pad connected they show only after sustained keyboard/mouse use (about half a second of continuous use, or three quick key or button presses), so a nudged mouse, one key tap or a click while you play on the pad keeps the pad's prompts. The camera takes the mouse and the right stick together whichever prompts show. Mouse movement alone within 2 s of using the pad counts as the pad's own gyro or trackpad (Steam Input) and never switches anything; keys and clicks do.
+
+**Targeting follows the same device.** With a pad, the game's own Targeting setting applies. With the keyboard and mouse, `mouse_targeting` in `controls.ini` (`LARP_MOUSE_TARGETING`) applies: `free` (Free Aim with no assist, the default), `partial`, `full`, or `controller` for the game's own. Only the live targeting changes; the game's saved setting is never written. Prompts already on screen (doors, vehicle and quick-time prompts) switch as soon as you change device. With `LARP_CONTROLS=mnk` or `pad`, `auto` is chosen once at start (key caps for `mnk` or when no controller is connected). To force key caps always, set in `Larp\bin\launch.ps1`:
 ```powershell
 $env:LARP_PROMPTS = 'keys'
 ```
+
+Original exported icon classes follow the live style too, including hint UI that caches a class instead of looking it up again. Consumers that do not execute the UI scripts retain stock Xbox artwork rather than a keyboard-styled snapshot.
 
 ---
 

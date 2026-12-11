@@ -241,6 +241,9 @@ dependencies = [
 [[package]]
 name = "larp-formats"
 version = "0.1.0"
+dependencies = [
+ "larp-core",
+]
 
 [[package]]
 name = "larp-game"
@@ -269,7 +272,6 @@ dependencies = [
  "larp-pipeline",
  "larp-shader",
  "larp-tracy",
- "mimalloc",
  "tracing",
  "windows",
  "windows-sys",

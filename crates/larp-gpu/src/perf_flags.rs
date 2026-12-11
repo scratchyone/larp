@@ -7,7 +7,7 @@ use std::sync::OnceLock;
 #[inline]
 pub(crate) fn env_bool(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
     *cell.get_or_init(|| {
-        let on = flag_on(std::env::var_os(var).as_deref());
+        let on = flag_on(larp_core::switch::var_os(var).as_deref());
         tracing::info!(on, "perf: {label} ({var})");
         on
     })
@@ -33,6 +33,28 @@ pub(crate) fn fast_heap_tables() -> bool {
 pub(crate) fn opt_copy_batch() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_bool(&ON, "LARP_OPT_COPY_BATCH", "copy-upload batching & coalescing")
+}
+
+/// The copy queue's batch of a submission (fed heap, taken buffers and
+/// buffer objects, pieces) planned, recorded and sent by the copy sender
+/// thread (`crate::host`'s `copy_async`), not the submitting thread.
+/// On by default (Rachel, 2026-12-10, after the visual smoke A/B);
+/// `LARP_OPT_ASYNC_COPY=0` sends the batch from the submitting thread.
+#[inline]
+pub(crate) fn opt_async_copy() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    opt_copy_batch()
+        && *ON.get_or_init(|| {
+            let on = async_copy_said(larp_core::switch::var_os("LARP_OPT_ASYNC_COPY").as_deref());
+            tracing::info!(on, "perf: copy-queue batch sent from its own thread (LARP_OPT_ASYNC_COPY)");
+            on
+        })
+}
+
+/// `LARP_OPT_ASYNC_COPY`'s value read with the shared switch words
+/// (`larp_core::switch`): unset or empty on, `0`/`off`/`false`/`no` off.
+fn async_copy_said(value: Option<&std::ffi::OsStr>) -> bool {
+    larp_core::switch::value_flag("LARP_OPT_ASYNC_COPY", value, true)
 }
 
 #[inline]
@@ -125,7 +147,7 @@ pub(crate) fn parse_late_most(value: Option<&str>) -> usize {
 pub(crate) fn late_most() -> usize {
     static CAP: OnceLock<usize> = OnceLock::new();
     *CAP.get_or_init(|| {
-        let cap = parse_late_most(std::env::var("LARP_LATE_MOST").ok().as_deref());
+        let cap = parse_late_most(larp_core::switch::var("LARP_LATE_MOST").ok().as_deref());
         tracing::info!(cap, "perf: in-flight host list cap (LARP_LATE_MOST)");
         cap
     })
@@ -174,7 +196,7 @@ pub(crate) fn opt_state_elision() -> bool {
 #[inline]
 pub(crate) fn env_bool_default_off(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
     *cell.get_or_init(|| {
-        let on = flag_on_default_off(std::env::var_os(var).as_deref());
+        let on = flag_on_default_off(larp_core::switch::var_os(var).as_deref());
         tracing::info!(on, "perf: {label} ({var})");
         on
     })
@@ -274,6 +296,19 @@ pub(crate) fn opt_merge_groups() -> bool {
 mod tests {
     use super::{flag_on, flag_on_default_off};
     use std::ffi::OsStr;
+
+    /// `LARP_OPT_ASYNC_COPY` is on by default and reads the shared switch
+    /// words: `off`/`false`/`no`/`0` off, `true`/`yes`/`on`/`1` on.
+    #[test]
+    fn async_copy_reads_the_shared_switch_words() {
+        for off in ["0", "off", "OFF", "false", "no", " 0 "] {
+            assert!(!super::async_copy_said(Some(OsStr::new(off))), "{off:?} should read off");
+        }
+        for on in ["1", "on", "true", "TRUE", "yes", " 1 ", ""] {
+            assert!(super::async_copy_said(Some(OsStr::new(on))), "{on:?} should read on");
+        }
+        assert!(super::async_copy_said(None), "unset is on (the default)");
+    }
 
     #[test]
     fn unset_or_other_values_leave_the_optimization_on() {

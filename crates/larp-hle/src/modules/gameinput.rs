@@ -24,6 +24,7 @@ use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
+mod device;
 pub mod mouse;
 pub mod steam_haptics;
 mod haptics;
@@ -266,44 +267,22 @@ pub enum LastInput {
     PlayStationPad,
 }
 
-/// [`LastInput`] as a number; 0 until anything is used.
-static LAST_INPUT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-
-impl LastInput {
-    const fn code(self) -> u8 {
-        match self {
-            Self::KeyboardMouse => 1,
-            Self::Pad => 2,
-            Self::PlayStationPad => 3,
-        }
-    }
-
-    const fn from_code(code: u8) -> Option<Self> {
-        match code {
-            1 => Some(Self::KeyboardMouse),
-            2 => Some(Self::Pad),
-            3 => Some(Self::PlayStationPad),
-            _ => None,
-        }
-    }
+/// A pad of `kind` was used: its prompts show at once ([`device`]).
+fn note_input(kind: LastInput) {
+    device::note_pad(kind, now());
 }
 
-fn note_input(input: LastInput) {
-    LAST_INPUT.store(input.code(), Ordering::Relaxed);
-}
-
-/// The kind of device the player used last; `None` until any is used.
+/// The device whose prompts show: a pad at once when it is used, the
+/// keyboard and mouse after sustained use ([`device`]); `None` until any is
+/// used.
 pub fn last_input() -> Option<LastInput> {
-    LastInput::from_code(LAST_INPUT.load(Ordering::Relaxed))
+    device::shown()
 }
 
-#[cfg(test)]
-#[test]
-fn each_last_device_kind_reads_back_and_nothing_used_reads_as_none() {
-    for input in [LastInput::Pad, LastInput::KeyboardMouse, LastInput::PlayStationPad] {
-        assert_eq!(LastInput::from_code(input.code()), Some(input));
-    }
-    assert_eq!(LastInput::from_code(0), None);
+/// Whether the keyboard and mouse are the device in use (prompts and
+/// targeting follow it).
+pub fn kbm_in_use() -> bool {
+    device::kbm_shown()
 }
 
 /// A pad of the host's (not the script, not the keyboard) has pressed
@@ -686,16 +665,40 @@ fn profile_key_from(value: Option<&str>) -> Option<u8> {
     }
 }
 
-/// Diagnostics: F7 captures the next frame with its targets
+/// The diagnostics keys: F7 (frame capture), F8 (pass recorder).
+#[cfg(any(test, feature = "diagnostics"))]
+const RECORD_KEYS: [u8; 2] = [0x76, 0x77];
+
+/// The keys left once the diagnostics keys in use (`taken`, in the order
+/// of [`RECORD_KEYS`]) are taken out.
+#[cfg(any(test, feature = "diagnostics"))]
+fn without_record_keys(mut keys: Vec<KeyState>, taken: [bool; 2]) -> Vec<KeyState> {
+    keys.retain(|k| !RECORD_KEYS.iter().zip(taken).any(|(&key, taken)| taken && k.virtual_key == key));
+    keys
+}
+
+/// Which diagnostics keys are in use, in the order of [`RECORD_KEYS`]:
+/// F7 while frames are captured, F8 while the pass recorder is on.
+#[cfg(any(test, feature = "diagnostics"))]
+fn record_keys_taken() -> [bool; 2] {
+    #[cfg(feature = "diagnostics")]
+    let recorder = larp_gpu::passrec::on();
+    #[cfg(not(feature = "diagnostics"))]
+    let recorder = false;
+    [larp_gpu::capture::on(), recorder]
+}
+
+/// Diagnostics: F7, while frames are captured (`LARP_CAPTURE`,
+/// `larp_gpu::capture::on`), captures the next frame with its targets
 /// (`larp_gpu::capture::key`); F8, while the pass recorder is on
 /// (`larp_gpu::passrec`), starts or stops its continuous recording. The
-/// title is not given a key taken here.
+/// title and the settings menu are not given a key taken here; a key not
+/// in use stays theirs (F7 also switches the first-person view).
 #[cfg(feature = "diagnostics")]
-fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
-    const KEYS: [u8; 2] = [0x76, 0x77];
+fn record_keys(keys: Vec<KeyState>) -> Vec<KeyState> {
     static HELD: [std::sync::atomic::AtomicBool; 2] = [const { std::sync::atomic::AtomicBool::new(false) }; 2];
-    let taken = [true, larp_gpu::passrec::on()];
-    for (i, key) in KEYS.into_iter().enumerate() {
+    let taken = record_keys_taken();
+    for (i, key) in RECORD_KEYS.into_iter().enumerate() {
         if !taken[i] {
             continue;
         }
@@ -708,8 +711,7 @@ fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
             }
         }
     }
-    keys.retain(|k| !KEYS.iter().zip(taken).any(|(&key, taken)| taken && k.virtual_key == key));
-    keys
+    without_record_keys(keys, taken)
 }
 
 /// Extracts the settings-menu action bitmask, digital gamepad button bitmask
@@ -867,6 +869,33 @@ fn menu_poll_state_boundary_between_analog_drift_and_digital_close_button() {
     assert!(sw_chord.active(mh, mb, &mv, at_1s));
     assert!(!sw_chord.active(held_drift, btns_drift, &vks_drift, at_1s + Duration::from_millis(50)));
     assert!(!sw_chord.active(ch, cb, &cv, t0 + menu::SWALLOW_MAX));
+}
+
+#[cfg(test)]
+#[test]
+fn f7_switches_first_person_unless_frame_capture_is_on() {
+    use crate::settings as menu;
+    let key = |virtual_key| KeyState { virtual_key, ..Default::default() };
+    let first_person = |keys: Vec<KeyState>| menu_poll_state(&[None; PADS], &keys).0 & menu::FIRST_PERSON;
+    // No capture folder, recorder off: F7 and F8 are left alone, and F7
+    // reaches the first-person switch.
+    let kept = without_record_keys(vec![key(0x76), key(0x77), key(b'W')], [false, false]);
+    assert_eq!(kept.iter().map(|k| k.virtual_key).collect::<Vec<_>>(), [0x76, 0x77, b'W']);
+    assert_eq!(first_person(kept), menu::FIRST_PERSON);
+    // Capturing: F7 is the capture key's alone.
+    let kept = without_record_keys(vec![key(0x76), key(0x77), key(b'W')], [true, false]);
+    assert_eq!(kept.iter().map(|k| k.virtual_key).collect::<Vec<_>>(), [0x77, b'W']);
+    assert_eq!(first_person(kept), 0);
+    // Recorder on: only F8 is taken.
+    let kept = without_record_keys(vec![key(0x76), key(0x77)], [false, true]);
+    assert_eq!(kept.iter().map(|k| k.virtual_key).collect::<Vec<_>>(), [0x76]);
+    // What record_keys takes: F7 only with a capture folder, so with
+    // LARP_CAPTURE unset (as in CI) F7 reaches the first-person switch.
+    let capturing = std::env::var_os("LARP_CAPTURE").is_some();
+    assert_eq!(record_keys_taken()[0], capturing);
+    if !capturing {
+        assert_eq!(first_person(without_record_keys(vec![key(0x76)], record_keys_taken())), menu::FIRST_PERSON);
+    }
 }
 
 #[repr(C)]
@@ -1058,6 +1087,8 @@ struct Slot {
 
 struct State {
     mapped: bool,
+    /// The virtual keys held at the last poll, to tell a press from a hold.
+    held_keys: Vec<u8>,
     taps: [taps::Taps; FALLBACK + 1],
     slots: [Slot; DEVICES],
     callbacks: Vec<Registration>,
@@ -1118,6 +1149,7 @@ impl Hub {
             source: Mutex::new(source),
             state: Mutex::new(State {
                 mapped: true,
+                held_keys: Vec::new(),
                 taps: Default::default(),
                 slots: Default::default(),
                 callbacks: Vec::new(),
@@ -1219,6 +1251,7 @@ impl Hub {
         // Neutralise mapped mouse buttons as well as host keys/pads while
         // the settings overlay or pipeline prewarm owns input.
         let blocked = menu_input(&pads, &keys) || larp_gpu::pipeline::holding_input();
+        mouse::poll_pointer();
         if !blocked && pads.iter().flatten().any(PadState::pressed) {
             mouse::on_pad_activity();
         }
@@ -1276,10 +1309,20 @@ impl State {
             pads = pads.map(|p| p.map(|_| PadState::default()));
             keys.clear();
         }
-        if !keys.is_empty() {
-            note_input(LastInput::KeyboardMouse);
-        }
         let any_pad = pads.iter().any(Option::is_some);
+        device::set_pad_present(any_pad);
+        // Volume, media and browser keys (0xA6..=0xB7) are not playing.
+        let playing = |k: &&KeyState| !(0xA6..=0xB7).contains(&k.virtual_key);
+        let pressed_now = keys.iter().filter(playing).any(|k| !self.held_keys.contains(&k.virtual_key));
+        let held_now = keys.iter().any(|k| playing(&k));
+        self.held_keys.clear();
+        self.held_keys.extend(keys.iter().map(|k| k.virtual_key));
+        if pressed_now {
+            device::note_kbm(device::Kbm::Press, now);
+        } else if held_now {
+            device::note_kbm(device::Kbm::Held, now);
+        }
+        crate::targeting::tick(device::kbm_shown());
         let mapped = !blocked && maps_keys();
         let mixed = !blocked && any_pad && mouse::mixed_input_active_now();
         if std::mem::replace(&mut self.mapped, mapped) != mapped && !mixed {

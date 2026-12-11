@@ -5,8 +5,11 @@
 //!   MMB = Right Stick Click, XButton1 = LB, XButton2 = RB
 //! - Scroll wheel (`WM_MOUSEWHEEL`) for weapon/radio cycling (`LARP_WHEEL_SENS`, `LARP_WHEEL_SCROLL_INVERT`)
 //! - Natural PC action-game keybinds + customizable `controls.ini` beside `larp`
-//! - Auto cursor capture on window click (when in `mnk` mode or no controller used),
-//!   auto release on focus loss, `F10` menu open, or `Alt+Tab`
+//! - In the world the cursor is hidden and captured with no click needed
+//!   (`pointer_want`): on keyboard activation, when the F10 menu, the mouse map
+//!   or shader prewarm goes away, and on the first move over the client; a click
+//!   activation captures on the click without firing. Released on focus loss,
+//!   `F10` menu open, the mouse map, or `Alt+Tab`; `F6` keeps it free until a click
 //! - In gamepad-only mode, hide the OS cursor only over the client area while
 //!   the game window is foreground; keep title-bar and resize cursors visible
 //! - While captured, the OS cursor is centre-locked (`ClipCursor` 1×1) so relative
@@ -73,6 +76,35 @@ fn deliberate_motion(dx: i32, dy: i32) -> bool {
     dx.saturating_abs().saturating_add(dy.saturating_abs()) >= DELIBERATE_MOTION_COUNTS
 }
 
+/// Packets closer together than this add up toward [`deliberate_motion`]:
+/// a fast-polling mouse moves one or two counts per packet.
+#[cfg(any(windows, test))]
+const MOTION_JOIN_US: u64 = 20_000;
+
+/// The counts moved since the last deliberate movement, after a packet of
+/// `dx`, `dy` that came `gap_us` after the one before.
+#[cfg(any(windows, test))]
+fn pending_motion(pending: i32, gap_us: u64, dx: i32, dy: i32) -> i32 {
+    let kept = if gap_us <= MOTION_JOIN_US { pending } else { 0 };
+    kept.saturating_add(dx.saturating_abs()).saturating_add(dy.saturating_abs())
+}
+
+#[cfg(windows)]
+static MOTION_PENDING: AtomicI32 = AtomicI32::new(0);
+#[cfg(windows)]
+static MOTION_LAST_US: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the packet of `dx`, `dy` makes the movement under way a
+/// deliberate one (only `WM_INPUT`'s thread calls this).
+#[cfg(windows)]
+fn deliberate_packet(dx: i32, dy: i32, now_us: u64) -> bool {
+    let gap = now_us.saturating_sub(MOTION_LAST_US.swap(now_us, Ordering::Relaxed));
+    let moved = pending_motion(MOTION_PENDING.load(Ordering::Relaxed), gap, dx, dy);
+    let deliberate = deliberate_motion(moved, 0);
+    MOTION_PENDING.store(if deliberate { 0 } else { moved }, Ordering::Relaxed);
+    deliberate
+}
+
 static RAW_DX: AtomicI32 = AtomicI32::new(0);
 static RAW_DY: AtomicI32 = AtomicI32::new(0);
 static WHEEL_ACCUM: AtomicI32 = AtomicI32::new(0);
@@ -97,11 +129,18 @@ static LMB_MELEE: AtomicBool = AtomicBool::new(false);
 /// `ads_sensitivity` / `LARP_ADS_SENS` (1.0 by default: no change): the look
 /// sensitivity multiplier while aiming a weapon on foot (stick and direct camera).
 static ADS_SENS_BITS: AtomicU32 = AtomicU32::new(0);
+/// `mouse_targeting` / `LARP_MOUSE_TARGETING`: the targeting mode while the
+/// keyboard and mouse are the device in use (`crate::targeting`).
+static MOUSE_TARGETING: AtomicU8 = AtomicU8::new(0);
 /// Aiming a weapon on foot now (set by `mnk_pad`).
 static ARMED_AIMING: AtomicBool = AtomicBool::new(false);
 /// `walk_scale` / `LARP_WALK_SCALE`: the left stick's length while the walk key is held.
 static WALK_SCALE_BITS: AtomicU32 = AtomicU32::new(0);
 const DEFAULT_WALK_SCALE: f32 = 0.4;
+/// `wheel_radial_panels` / `LARP_WHEEL_RADIAL_PANELS`: when enabled, scrolling
+/// the mouse wheel while the radial wheel is open steps panels (LB / RB)
+/// instead of sending D-pad Left / Right (#5304).
+static WHEEL_RADIAL_PANELS: AtomicBool = AtomicBool::new(false);
 /// Vehicle camera auto-center mode (`vehicle_auto_center` / `LARP_VEHICLE_AUTO_CENTER`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
@@ -162,6 +201,19 @@ const MENU_CAP_IDLE: u8 = 0;
 const MENU_CAP_F10_PENDING: u8 = 1;
 const MENU_CAP_OPEN: u8 = 2;
 static MENU_CAPTURE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(MENU_CAP_IDLE);
+/// When F10 armed [`MENU_CAP_F10_PENDING`] (µs, `super::now()`). A menu that
+/// has not opened [`MENU_PENDING_MAX_US`] later no longer keeps the pointer.
+#[cfg(windows)]
+static MENU_PENDING_SINCE_US: AtomicU64 = AtomicU64::new(0);
+#[cfg(any(windows, test))]
+const MENU_PENDING_MAX_US: u64 = 500_000;
+/// F6 let the pointer go on purpose: it stays free until the player takes it
+/// back (a click in the window or F6 again).
+#[cfg(windows)]
+static POINTER_KEPT_FREE: AtomicBool = AtomicBool::new(false);
+/// Whether something that wants the pointer (F10 menu, mouse map, shader
+/// prewarm) was up at the last input poll; its edges post `WM_APP_POINTER_SYNC`.
+static POINTER_OVERLAY_UP: AtomicBool = AtomicBool::new(false);
 /// True while the player holds `right_stick_mouse` (default Alt) under
 /// `LARP_MOUSE_CAMERA=direct` to steer the 360-degree Right Stick with the mouse.
 static RIGHT_STICK_MOUSE_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -454,6 +506,8 @@ static MIXED_FILTER: Mutex<MixedMotionFilter> = Mutex::new(MixedMotionFilter::ne
 
 #[cfg(windows)]
 const WM_APP_PAD_CURSOR_HIDE: u32 = 0x8000 + 0x4E;
+#[cfg(windows)]
+const WM_APP_POINTER_SYNC: u32 = 0x8000 + 0x4F;
 
 fn pack_cursor_anchor(x: i32, y: i32) -> u64 {
     let x16 = x.clamp(i16::MIN as i32, i16::MAX as i32) as i16 as u16 as u64;
@@ -531,6 +585,99 @@ fn should_accept_raw_mouse(
 /// HID, e.g. Steam Input trackpad/gyro) while mixed input is active even if captured.
 fn should_apply_mixed_filter(captured: bool, mixed_active: bool, is_virtual: bool) -> bool {
     mixed_active && (!captured || is_virtual)
+}
+
+/// Everything that decides what the OS pointer does over the game window.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PointerScene {
+    /// The window is the foreground window.
+    foreground: bool,
+    /// The mouse drives play (`mnk_enabled()` or forced mixed input).
+    mouse_play: bool,
+    /// Keyboard and mouse own the mapped input (`super::maps_keys()`).
+    mouse_has_keys: bool,
+    /// The F10 menu is open, or F10 was just pressed and it is opening.
+    menu_open: bool,
+    /// Shader prewarm holds input (its own screen, not the world).
+    prewarm: bool,
+    map_open: bool,
+    /// `LARP_MAP_MOUSE=wheel`: the map keeps the mouse captured.
+    map_wheel_only: bool,
+    /// F6 let the pointer go ([`POINTER_KEPT_FREE`]).
+    kept_free: bool,
+    /// A controller hid the pointer ([`PAD_CURSOR_HIDDEN`]).
+    pad_hidden: bool,
+}
+
+/// What the OS pointer should do over the game window's client area.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PointerWant {
+    /// Hidden and centre-locked: the mouse turns the camera.
+    Captured,
+    /// Hidden but free (a controller is playing).
+    Hidden,
+    /// Visible: a menu, the mouse map or the desktop needs it.
+    Shown,
+}
+
+#[cfg(any(windows, test))]
+fn pointer_want(s: PointerScene) -> PointerWant {
+    if !s.foreground || s.menu_open || s.prewarm || s.kept_free {
+        return PointerWant::Shown;
+    }
+    if s.map_open && s.mouse_play && !s.map_wheel_only && !s.pad_hidden {
+        return PointerWant::Shown;
+    }
+    if s.mouse_play && s.mouse_has_keys && !s.pad_hidden {
+        PointerWant::Captured
+    } else {
+        PointerWant::Hidden
+    }
+}
+
+/// Why the window thread looks at taking the pointer without a click.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PointerCue {
+    /// `WM_ACTIVATE` with `WA_ACTIVE` (Alt+Tab, taskbar, start): not a click,
+    /// which `WM_LBUTTONDOWN` handles so the activating click never fires.
+    Activated,
+    /// `WM_MOUSEMOVE`: the pointer is over the client area.
+    MovedInClient,
+    /// The poll saw a menu, the map or prewarm come or go (`WM_APP_POINTER_SYNC`).
+    Sync { in_client: bool },
+}
+
+/// True when `cue` should capture the mouse for the window.
+#[cfg(any(windows, test))]
+fn take_pointer_on(cue: PointerCue, want: PointerWant, owns_capture: bool) -> bool {
+    if owns_capture || want != PointerWant::Captured {
+        return false;
+    }
+    match cue {
+        PointerCue::Activated | PointerCue::MovedInClient => true,
+        PointerCue::Sync { in_client } => in_client,
+    }
+}
+
+/// True while an F10 press is still opening the menu.
+#[cfg(any(windows, test))]
+fn menu_pending(state: u8, since_us: u64, now_us: u64) -> bool {
+    state == MENU_CAP_F10_PENDING && now_us.saturating_sub(since_us) < MENU_PENDING_MAX_US
+}
+
+#[cfg(windows)]
+fn arm_menu_pending() {
+    MENU_PENDING_SINCE_US.store(super::now(), Ordering::Relaxed);
+    MENU_CAPTURE.store(MENU_CAP_F10_PENDING, Ordering::Relaxed);
+}
+
+/// True when the poll should tell the window thread to look at the pointer
+/// again: something that wants the pointer came up or went away.
+fn pointer_overlay_changed(was_up: bool, up: bool) -> bool {
+    was_up != up
 }
 
 fn clear_pad_cursor_hidden() {
@@ -641,8 +788,8 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
     ControlMeta {
         key: "reload",
         aliases: &["b"],
-        label: "Crouch / Back (B)",
-        about: "Default game layout: crouch on foot and go back in menus.",
+        label: "Reload / Crouch / Back (B)",
+        about: "Default game layout: reload, crouch on foot, and go back in menus (Classic PC binds this to Ctrl; R is puzzle drag).",
         default_text: "R",
     },
     ControlMeta {
@@ -763,6 +910,34 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
         label: "Mouse -> Right stick",
         about: "Hold under LARP_MOUSE_CAMERA=direct to steer the 360-degree Right Stick with mouse (minigames).",
         default_text: "Alt",
+    },
+    ControlMeta {
+        key: "right_stick_up",
+        aliases: &["rightstickup"],
+        label: "Right Stick Up",
+        about: "Right stick up while the mouse is idle (camera, minigames). Mouse & keyboard mode only.",
+        default_text: "I",
+    },
+    ControlMeta {
+        key: "right_stick_down",
+        aliases: &["rightstickdown"],
+        label: "Right Stick Down",
+        about: "Right stick down while the mouse is idle (camera, minigames). Mouse & keyboard mode only.",
+        default_text: "K",
+    },
+    ControlMeta {
+        key: "right_stick_left",
+        aliases: &["rightstickleft"],
+        label: "Right Stick Left",
+        about: "Right stick left while the mouse is idle (camera, minigames). Mouse & keyboard mode only.",
+        default_text: "J",
+    },
+    ControlMeta {
+        key: "right_stick_right",
+        aliases: &["rightstickright"],
+        label: "Right Stick Right",
+        about: "Right stick right while the mouse is idle (camera, minigames). Mouse & keyboard mode only.",
+        default_text: "L",
     },
     ControlMeta {
         key: "walk",
@@ -948,6 +1123,11 @@ struct Bindings {
     /// Modifier held under `LARP_MOUSE_CAMERA=direct` to steer the analog Right Stick
     /// with the mouse (carjacking, lockpicking, fishing; default Alt).
     right_stick_mouse_vk: u8,
+    /// Keyboard fallback for the right stick (default I/K/J/L).
+    right_stick_up: Vec<u8>,
+    right_stick_down: Vec<u8>,
+    right_stick_left: Vec<u8>,
+    right_stick_right: Vec<u8>,
     /// Held: walk (the left stick shortened to `walk_scale`). None unless
     /// `walk` in controls.ini or `LARP_WALK_KEY` names keys.
     walk_vks: Vec<u8>,
@@ -1383,6 +1563,10 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
         move_right: key_list(custom, &["moveright", "move_right"], b'D'),
         handbrake_vk: single_key(&["handbrake"], 0x20),
         right_stick_mouse_vk: single_key(&["rightstickmouse", "right_stick_mouse"], 0x12),
+        right_stick_up: key_list(custom, &["rightstickup", "right_stick_up"], b'I'),
+        right_stick_down: key_list(custom, &["rightstickdown", "right_stick_down"], b'K'),
+        right_stick_left: key_list(custom, &["rightstickleft", "right_stick_left"], b'J'),
+        right_stick_right: key_list(custom, &["rightstickright", "right_stick_right"], b'L'),
         walk_vks: walk_keys(custom),
         horn_vks: optional_keys(&["horn"]),
         radio_vks: optional_keys(&["radio_wheel"]),
@@ -1594,6 +1778,12 @@ fn store() -> &'static Mutex<LiveStore> {
             .get("flight_mouse")
             .map(|v| on_off(v))
             .unwrap_or_else(|| std::env::var("LARP_FLIGHT_MOUSE").is_ok_and(|v| on_off(v.trim())));
+        let wheel_radial_panels = custom
+            .get("wheel_radial_panels")
+            .map(|v| on_off(v))
+            .unwrap_or_else(|| {
+                std::env::var("LARP_WHEEL_RADIAL_PANELS").is_ok_and(|v| on_off(v.trim()))
+            });
         let drag_range = custom
             .get("stick_drag_range")
             .and_then(|v| v.parse::<f32>().ok())
@@ -1602,9 +1792,17 @@ fn store() -> &'static Mutex<LiveStore> {
             .unwrap_or(DEFAULT_DRAG_RANGE)
             .clamp(50.0, 5000.0);
         FLIGHT_MOUSE.store(flight_mouse, Ordering::Relaxed);
+        WHEEL_RADIAL_PANELS.store(wheel_radial_panels, Ordering::Relaxed);
         DRAG_RANGE_BITS.store(drag_range.to_bits(), Ordering::Relaxed);
         LMB_MELEE.store(lmb_melee, Ordering::Relaxed);
         ADS_SENS_BITS.store(ads_sens.to_bits(), Ordering::Relaxed);
+        let mouse_targeting = custom
+            .get("mouse_targeting")
+            .map(|v| crate::targeting::MouseTargeting::parse(v))
+            .unwrap_or_else(|| {
+                crate::targeting::MouseTargeting::parse(&std::env::var("LARP_MOUSE_TARGETING").unwrap_or_default())
+            });
+        MOUSE_TARGETING.store(mouse_targeting as u8, Ordering::Relaxed);
         WALK_SCALE_BITS.store(walk_scale.to_bits(), Ordering::Relaxed);
 
         let bindings = Arc::new(build_bindings(&custom));
@@ -2334,8 +2532,8 @@ pub(crate) fn reset_defaults() -> Result<PathBuf, String> {
 
 /// The keys mouse & keyboard binds to each gamepad control (`controls.ini`,
 /// or the defaults), first choice first: what the key-cap prompts show
-/// (`larp_game::prompts::use_bound_keys`). The right stick's directions are
-/// the mouse and are left out, so their prompts keep the stick's picture.
+/// (`larp_game::prompts::use_bound_keys`). Right-stick directions include the
+/// keyboard fallback as well as mouse look.
 pub fn bound_keys() -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
     let cfg = load_config();
     bound_keys_of(&cfg)
@@ -2375,6 +2573,16 @@ fn bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
             || cfg.walk_vks.contains(&vk)
             || cfg.left_drag_vks.contains(&vk)
             || cfg.right_drag_vks.contains(&vk)
+            || cfg.left_trigger_vk == vk
+            || cfg.right_trigger_vk == vk
+            || [
+                &cfg.right_stick_up,
+                &cfg.right_stick_down,
+                &cfg.right_stick_left,
+                &cfg.right_stick_right,
+            ]
+            .iter()
+            .any(|vks| vks.contains(&vk))
     };
     let then_mouse = |first: Vec<u8>, vk: u8| -> Vec<u8> {
         if mouse_claimed(vk) {
@@ -2405,6 +2613,10 @@ fn bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
         (C::LeftStickDown, cfg.move_down.clone()),
         (C::LeftStickLeft, cfg.move_left.clone()),
         (C::LeftStickRight, cfg.move_right.clone()),
+        (C::RightStickUp, cfg.right_stick_up.clone()),
+        (C::RightStickDown, cfg.right_stick_down.clone()),
+        (C::RightStickLeft, cfg.right_stick_left.clone()),
+        (C::RightStickRight, cfg.right_stick_right.clone()),
     ]
 }
 
@@ -2541,6 +2753,18 @@ pub fn flight_keys_wanted() -> bool {
     mnk_enabled() && load_config().flight.any()
 }
 
+/// The targeting mode while the keyboard and mouse are in use
+/// (`mouse_targeting`; Free Aim by default).
+pub fn mouse_targeting() -> crate::targeting::MouseTargeting {
+    let _ = load_config();
+    crate::targeting::MouseTargeting::from_u8(MOUSE_TARGETING.load(Ordering::Relaxed))
+}
+
+/// Whether a weapon is aimed now (for the look diagnostics).
+pub fn armed_aiming() -> bool {
+    ARMED_AIMING.load(Ordering::Relaxed)
+}
+
 /// Whether the mouse's vertical look is inverted (`invert_y`).
 pub fn look_invert_y() -> bool {
     let _ = load_config();
@@ -2657,6 +2881,8 @@ struct MockOsState {
     raw_mouse_delta: Option<(i32, i32)>,
     ops: Vec<MockOsOp>,
     thread_cursor_counts: HashMap<std::thread::ThreadId, (usize, usize)>,
+    foreground: usize,
+    cursor_in_client: bool,
 }
 
 #[cfg(all(windows, test))]
@@ -2747,6 +2973,75 @@ fn os_unclip() {
     use windows_sys::Win32::UI::WindowsAndMessaging::ClipCursor;
     unsafe {
         ClipCursor(std::ptr::null());
+    }
+}
+
+#[cfg(windows)]
+fn os_foreground(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
+    #[cfg(test)]
+    if let Some(fg) = with_mock_os(|mock| mock.foreground) {
+        return hwnd as usize != 0 && fg == hwnd as usize;
+    }
+    !hwnd.is_null() && unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() == hwnd }
+}
+
+#[cfg(windows)]
+fn os_cursor_in_client(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
+    #[cfg(test)]
+    if let Some(inside) = with_mock_os(|mock| mock.cursor_in_client) {
+        return inside;
+    }
+    cursor_in_client_area(hwnd)
+}
+
+/// The [`PointerScene`] right now, for a window that is (or is not) in front.
+#[cfg(windows)]
+fn pointer_scene(foreground: bool) -> PointerScene {
+    PointerScene {
+        foreground,
+        mouse_play: mnk_enabled() || mixed_input_forced(),
+        mouse_has_keys: super::maps_keys(),
+        menu_open: crate::settings::is_open()
+            || menu_pending(
+                MENU_CAPTURE.load(Ordering::Relaxed),
+                MENU_PENDING_SINCE_US.load(Ordering::Relaxed),
+                super::now(),
+            ),
+        prewarm: larp_gpu::pipeline::holding_input(),
+        map_open: crate::mapmouse::is_map_active(),
+        map_wheel_only: crate::mapmouse::wheel_only(),
+        kept_free: POINTER_KEPT_FREE.load(Ordering::Relaxed),
+        pad_hidden: PAD_CURSOR_HIDDEN.load(Ordering::Acquire),
+    }
+}
+
+/// Called on every input poll: when the F10 menu, the mouse map or shader
+/// prewarm comes up or goes away, the window thread looks at the pointer again
+/// at once instead of waiting for the next mouse message.
+pub(super) fn poll_pointer() {
+    if !mnk_enabled() && !mixed_input_forced() {
+        POINTER_OVERLAY_UP.store(false, Ordering::Relaxed);
+        return;
+    }
+    let up = crate::settings::is_open()
+        || larp_gpu::pipeline::holding_input()
+        || (crate::mapmouse::is_map_active() && !crate::mapmouse::wheel_only());
+    if !pointer_overlay_changed(POINTER_OVERLAY_UP.swap(up, Ordering::Relaxed), up) {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        // The window Raw Input follows is the one that last had focus.
+        let hwnd = match raw_input_hwnd() {
+            0 => PRESENTATION_HWND.load(Ordering::Acquire),
+            focused => focused,
+        };
+        if hwnd != 0 {
+            use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
+            let _ = unsafe {
+                PostMessageW(hwnd as windows_sys::Win32::Foundation::HWND, WM_APP_POINTER_SYNC, 0, 0)
+            };
+        }
     }
 }
 
@@ -2927,6 +3222,7 @@ pub fn set_capture(hwnd: windows_sys::Win32::Foundation::HWND, capture: bool) ->
         if !register_raw_mouse_for(target) {
             return false;
         }
+        POINTER_KEPT_FREE.store(false, Ordering::Relaxed);
         let hidden_here = thread_hidden_by_hwnd();
         let prev_hwnd = CAPTURE_HWND.swap(target, Ordering::AcqRel);
         let prev = CAPTURED.swap(true, Ordering::AcqRel);
@@ -3138,7 +3434,7 @@ pub fn handle_window_message(
             return true;
         }
         wm::WM_SETCURSOR => {
-            let foreground = unsafe { wm::GetForegroundWindow() == hwnd };
+            let foreground = os_foreground(hwnd);
             let hit_test = (lparam as u32 & 0xFFFF) as u16;
             if should_hide_cursor_on_setcursor(
                 PAD_CURSOR_HIDDEN.load(Ordering::Acquire),
@@ -3151,6 +3447,13 @@ pub fn handle_window_message(
             }
             // Gamepad-only mode still hides the cursor over the client area below.
             if mnk_enabled() || mixed_input_forced() {
+                if foreground
+                    && hit_test == HTCLIENT_CODE
+                    && pointer_want(pointer_scene(true)) != PointerWant::Shown
+                {
+                    unsafe { wm::SetCursor(std::ptr::null_mut()) };
+                    return true;
+                }
                 return false;
             }
         }
@@ -3173,7 +3476,17 @@ pub fn handle_window_message(
                             captured,
                         ) =>
                     {
-                        unhide_pad_cursor(hwnd);
+                        let scene = PointerScene {
+                            pad_hidden: false,
+                            ..pointer_scene(os_foreground(hwnd))
+                        };
+                        if scene.mouse_play && pointer_want(scene) != PointerWant::Shown {
+                            // The mouse is back in play: no arrow over the world;
+                            // the capture below takes it.
+                            clear_pad_cursor_hidden();
+                        } else {
+                            unhide_pad_cursor(hwnd);
+                        }
                     }
                     Some(_) => {
                         if mixed && cursor_in_client_area(hwnd) {
@@ -3214,6 +3527,9 @@ pub fn handle_window_message(
     }
 
     if !mnk_enabled() && !mixed_input_forced() {
+        if message == WM_APP_POINTER_SYNC {
+            return true;
+        }
         if owns_capture(target) {
             MAP_RELEASED.store(false, Ordering::Relaxed);
             MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
@@ -3276,16 +3592,29 @@ pub fn handle_window_message(
             crate::mapmouse::on_message(hwnd, message, wparam, lparam);
             return false;
         }
-    } else if (MAP_RELEASED.load(Ordering::Relaxed)
-        || MENU_CAPTURE.load(Ordering::Relaxed) == MENU_CAP_OPEN)
-        && !PAD_CURSOR_HIDDEN.load(Ordering::Acquire)
-        && matches!(message, wm::WM_MOUSEMOVE | wm::WM_INPUT)
+    } else if !PAD_CURSOR_HIDDEN.load(Ordering::Acquire)
         && !menu_open
+        && !owns_capture(target)
         && owns_window_focus(capture_hwnd(), raw_input_hwnd(), target)
-        && set_capture(hwnd, true)
     {
-        MAP_RELEASED.store(false, Ordering::Relaxed);
-        MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
+        let resume = (MAP_RELEASED.load(Ordering::Relaxed)
+            || MENU_CAPTURE.load(Ordering::Relaxed) == MENU_CAP_OPEN)
+            && matches!(message, wm::WM_MOUSEMOVE | wm::WM_INPUT);
+        let cue = match message {
+            wm::WM_MOUSEMOVE => Some(PointerCue::MovedInClient),
+            WM_APP_POINTER_SYNC => Some(PointerCue::Sync {
+                in_client: os_cursor_in_client(hwnd),
+            }),
+            _ => None,
+        };
+        let take = resume
+            || cue.is_some_and(|cue| {
+                take_pointer_on(cue, pointer_want(pointer_scene(os_foreground(hwnd))), false)
+            });
+        if take && set_capture(hwnd, true) {
+            MAP_RELEASED.store(false, Ordering::Relaxed);
+            MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
+        }
     }
 
     if !menu_open
@@ -3298,7 +3627,7 @@ pub fn handle_window_message(
                 | wm::WM_MOUSEWHEEL
         )
     {
-        super::note_input(super::LastInput::KeyboardMouse);
+        super::device::note_kbm(super::device::Kbm::Press, super::now());
     }
 
     match message {
@@ -3340,6 +3669,16 @@ pub fn handle_window_message(
                 }
                 if owns_capture(target) {
                     os_clip_center(hwnd);
+                } else if (wparam & 0xFFFF) == wm::WA_ACTIVE as usize
+                    && take_pointer_on(
+                        PointerCue::Activated,
+                        pointer_want(pointer_scene(true)),
+                        false,
+                    )
+                    && set_capture(hwnd, true)
+                {
+                    MAP_RELEASED.store(false, Ordering::Relaxed);
+                    MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
                 }
             }
             false
@@ -3455,7 +3794,7 @@ pub fn handle_window_message(
             // Release capture when opening the menu and mark it to re-capture on close.
             if wparam == 0x79 /* VK_F10 */ && owns_capture(target) && !menu_open {
                 set_capture(hwnd, false);
-                MENU_CAPTURE.store(MENU_CAP_F10_PENDING, Ordering::Relaxed);
+                arm_menu_pending();
             }
             false
         }
@@ -3467,7 +3806,7 @@ pub fn handle_window_message(
             if wparam == 0x79 /* VK_F10 */ {
                 if owns_capture(target) && !menu_open {
                     set_capture(hwnd, false);
-                    MENU_CAPTURE.store(MENU_CAP_F10_PENDING, Ordering::Relaxed);
+                    arm_menu_pending();
                 }
             } else if !is_repeat
                 && !menu_open
@@ -3482,6 +3821,7 @@ pub fn handle_window_message(
                         if owns_capture(target) {
                             MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
                             set_capture(hwnd, false);
+                            POINTER_KEPT_FREE.store(true, Ordering::Relaxed);
                             return true;
                         }
                     } else if set_capture(hwnd, true) {
@@ -3566,8 +3906,12 @@ pub fn handle_window_message(
                     crate::vehicle::note_mouse_motion();
                 }
                 // Gyro/trackpad aim through a virtual mouse is the pad's input, not the mouse's.
-                if !is_virtual && deliberate_motion(dx, dy) {
-                    super::note_input(super::LastInput::KeyboardMouse);
+                if !is_virtual && (dx != 0 || dy != 0) && deliberate_packet(dx, dy, super::now()) {
+                    // Under mixed input (a pad used lately, or Steam Input's
+                    // gyro/trackpad keeping it alive) motion alone is the pad's.
+                    if !mixed {
+                        super::device::note_kbm(super::device::Kbm::Motion, super::now());
+                    }
                 }
                 // The direct camera's share (LARP_MOUSE_CAMERA=direct; nothing otherwise).
                 if !RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed) {
@@ -3576,6 +3920,7 @@ pub fn handle_window_message(
             }
             false
         }
+        WM_APP_POINTER_SYNC => true,
         _ => false,
     }
 }
@@ -3729,6 +4074,14 @@ fn eval_buttons(
             || cfg.walk_vks.contains(&vk)
             || cfg.left_drag_vks.contains(&vk)
             || cfg.right_drag_vks.contains(&vk)
+            || [
+                &cfg.right_stick_up,
+                &cfg.right_stick_down,
+                &cfg.right_stick_left,
+                &cfg.right_stick_right,
+            ]
+            .iter()
+            .any(|vks| vks.contains(&vk))
             || (in_vehicle
                 && (cfg.horn_vks.contains(&vk)
                     || cfg.radio_vks.contains(&vk)
@@ -3775,14 +4128,19 @@ fn apply_driving_overrides(
     // sends A (in `eval_buttons`). In normal driving, LMB fires RB without RMB
     // strobing the LB wheel; in Cinematic Camera, RMB / LMB stay LT / RT so
     // `SPEED 1 / 2 / 3 [RMB] [LMB]` prompts work directly alongside W / S.
-    if cinematic {
-        *left_trigger = (*left_trigger).max(on_any(&cfg.move_down));
-        *right_trigger = (*right_trigger).max(on_any(&cfg.move_up));
-    } else {
-        *left_trigger = on(cfg.left_trigger_vk).max(on_any(&cfg.move_down));
-        *right_trigger = on(cfg.right_trigger_vk).max(on_any(&cfg.move_up));
-        if !radial_wheel_active && (mb & MB_LEFT) != 0 {
-            *buttons |= RIGHT_SHOULDER;
+    // While the radial wheel is open, leave the on-foot LT / RT triggers
+    // (RMB / LMB) intact for cycling items inside a slot without letting W / S
+    // latch the triggers or LMB fire RB.
+    if !radial_wheel_active {
+        if cinematic {
+            *left_trigger = (*left_trigger).max(on_any(&cfg.move_down));
+            *right_trigger = (*right_trigger).max(on_any(&cfg.move_up));
+        } else {
+            *left_trigger = on(cfg.left_trigger_vk).max(on_any(&cfg.move_down));
+            *right_trigger = on(cfg.right_trigger_vk).max(on_any(&cfg.move_up));
+            if (mb & MB_LEFT) != 0 {
+                *buttons |= RIGHT_SHOULDER;
+            }
         }
     }
     *left_y = on(0x10) - on(0x11);
@@ -3937,19 +4295,36 @@ fn trigger_for_seat(
     }
 }
 
-/// Keyboard arrow-style fallback for the right stick (`I/J/K/L`), normalized
-/// to the unit circle. While flying, any of `I/J/K/L` claimed by a pilot-seat
-/// flight bind (e.g. `flight_pitch_down = I`) is excluded so aircraft controls
-/// do not spin the camera.
-fn ijkl_right_stick(keys: &[KeyState], flying: bool, flight: &FlightBinds) -> (f32, f32) {
-    let axis = |vk: u8| -> f32 {
-        if !(flying && flight.claims(vk)) && key_held(keys, vk) {
+/// Keyboard fallback for the right stick (default `I/J/K/L`, rebindable in
+/// F10), normalized to the unit circle, used while the mouse is idle. Mouse
+/// buttons count too, like every other binding. While flying, any key claimed
+/// by a pilot-seat flight bind (e.g. `flight_pitch_down = I`) is excluded so
+/// aircraft controls do not spin the camera.
+fn keyboard_right_stick(cfg: &Bindings, keys: &[KeyState], mb: u32, flying: bool) -> (f32, f32) {
+    let axis = |vks: &[u8]| -> f32 {
+        if vks.iter().any(|&vk| !(flying && cfg.flight.claims(vk)) && bound_vk_held(keys, mb, vk)) {
             1.0
         } else {
             0.0
         }
     };
-    normalize_unit_circle(axis(b'L') - axis(b'J'), axis(b'I') - axis(b'K'))
+    normalize_unit_circle(
+        axis(&cfg.right_stick_right) - axis(&cfg.right_stick_left),
+        axis(&cfg.right_stick_up) - axis(&cfg.right_stick_down),
+    )
+}
+
+/// Maps accumulated mouse-wheel notches to pad buttons: D-pad Left/Right by
+/// default, or LB/RB (`LEFT_SHOULDER`/`RIGHT_SHOULDER`) while the radial wheel
+/// is open when `wheel_radial_panels` / `LARP_WHEEL_RADIAL_PANELS` is enabled (#5304).
+fn wheel_scroll_buttons(wheel: i32, wheel_open: bool, radial_panels: bool) -> u32 {
+    if wheel > 0 {
+        if wheel_open && radial_panels { LEFT_SHOULDER } else { LEFT }
+    } else if wheel < 0 {
+        if wheel_open && radial_panels { RIGHT_SHOULDER } else { RIGHT }
+    } else {
+        0
+    }
 }
 
 /// Builds a `PadState` from PC Mouse & Keyboard when `LARP_CONTROLS=mnk` or mouse is captured.
@@ -4016,11 +4391,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     };
 
     let wheel = WHEEL_ACCUM.swap(0, Ordering::Relaxed);
-    if wheel > 0 {
-        buttons |= LEFT;
-    } else if wheel < 0 {
-        buttons |= RIGHT;
-    }
+    buttons |= wheel_scroll_buttons(wheel, wheel_open, WHEEL_RADIAL_PANELS.load(Ordering::Relaxed));
 
     // Triggers: a mouse-button bind (e.g. `rt = Mouse4`) is read from the
     // mouse buttons; the hard LMB/RMB claims only stand while that trigger
@@ -4122,10 +4493,10 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         smooth_mouse_stick(dx, dy, sens, invert_y)
     };
 
-    // Keyboard arrow-style fallback for right stick (I/J/K/L) normalized to unit circle
-    // so diagonal minigame sweeps stay circular instead of sqrt(2) corners.
+    // Keyboard fallback for right stick (I/J/K/L by default), normalized to a
+    // unit circle so diagonal minigame sweeps do not exceed full stick deflection.
     if rx == 0.0 && ry == 0.0 {
-        (rx, ry) = ijkl_right_stick(keys, flying, &cfg.flight);
+        (rx, ry) = keyboard_right_stick(&cfg, keys, mb, flying);
     }
 
     if !driving && !flying && cfg.walk_vks.iter().any(|&vk| bound_vk_held(keys, mb, vk)) {
@@ -4151,10 +4522,15 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
 }
 
 #[cfg(test)]
+pub(crate) fn test_lock() -> std::sync::MutexGuard<'static, ()> {
+    tests::MOUSE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
-    static MOUSE_TEST_LOCK: Mutex<()> = Mutex::new(());
+    pub(super) static MOUSE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     #[cfg(windows)]
@@ -4518,6 +4894,18 @@ mod tests {
     }
 
     #[test]
+    fn a_fast_polling_mouse_adds_up_its_small_packets() {
+        let mut pending = 0;
+        for _ in 0..3 {
+            pending = pending_motion(pending, 125, 1, 0);
+            assert!(!deliberate_motion(pending, 0));
+        }
+        pending = pending_motion(pending, 125, 0, -1);
+        assert!(deliberate_motion(pending, 0));
+        assert_eq!(pending_motion(3, MOTION_JOIN_US + 1, 1, 0), 1, "a pause starts the sum again");
+    }
+
+    #[test]
     fn discard_motion_clears_armed_aiming_so_look_sensitivity_stays_at_the_base() {
         let _guard = MOUSE_TEST_LOCK
             .lock()
@@ -4587,6 +4975,10 @@ mod tests {
             move_right: vec![b'D'],
             handbrake_vk: 0x20,
             right_stick_mouse_vk: 0x12,
+            right_stick_up: vec![b'I'],
+            right_stick_down: vec![b'K'],
+            right_stick_left: vec![b'J'],
+            right_stick_right: vec![b'L'],
             walk_vks: Vec::new(),
             horn_vks: Vec::new(),
             radio_vks: Vec::new(),
@@ -4624,8 +5016,10 @@ mod tests {
         assert_eq!(keys_of(&bound, C::RightTrigger), vec![0x01, b'X']);
         assert_eq!(keys_of(&bound, C::LeftTrigger), vec![0x02, b'Z']);
         assert_eq!(keys_of(&bound, C::LeftStickUp), vec![b'W']);
-        // The mouse is the right stick: no keys, so its prompts stay a stick.
-        assert!(keys_of(&bound, C::RightStickUp).is_empty());
+        assert_eq!(keys_of(&bound, C::RightStickUp), vec![b'I']);
+        assert_eq!(keys_of(&bound, C::RightStickDown), vec![b'K']);
+        assert_eq!(keys_of(&bound, C::RightStickLeft), vec![b'J']);
+        assert_eq!(keys_of(&bound, C::RightStickRight), vec![b'L']);
     }
 
     #[test]
@@ -4729,6 +5123,20 @@ mod tests {
         let b = build_bindings(&map);
         assert_eq!(b.right_trigger_vk, 0x05);
         assert_eq!(eval_buttons(&b, &[], MB_X1, false, false, false), 0);
+        // `right_stick_left = Mouse4`: Mouse4 moves the right stick only, and
+        // no longer also presses the LB fallback (the weapon wheel).
+        let b = build_bindings(&parse_ini_text("right_stick_left = Mouse4\n"));
+        assert_eq!(eval_buttons(&b, &[], MB_X1, false, false, false), 0);
+        assert_eq!(eval_buttons(&b, &[], MB_X2, false, false, false), RIGHT_SHOULDER);
+        // The prompts agree: Mouse4 shows on the right-stick row, not on LB.
+        use larp_core::pad::PadControl as C;
+        let bound = bound_keys_of(&b);
+        assert!(!keys_of(&bound, C::LeftShoulder).contains(&0x05));
+        assert_eq!(keys_of(&bound, C::RightStickLeft), vec![0x05]);
+        assert!(keys_of(&bound, C::RightShoulder).contains(&0x06));
+        // `rt = Mouse4`: the trigger claims Mouse4, so the LB prompt drops it too.
+        let b = build_bindings(&parse_ini_text("rt = Mouse4\n"));
+        assert!(!keys_of(&bound_keys_of(&b), C::LeftShoulder).contains(&0x05));
     }
 
     #[test]
@@ -4784,6 +5192,65 @@ mod tests {
     }
 
     #[test]
+    fn driving_radial_wheel_keeps_mouse_triggers_without_ws_latching() {
+        let cfg = default_bindings();
+
+        // While driving with the radial wheel open, on-foot mouse triggers
+        // (RMB -> LT, LMB -> RT) stay intact for cycling items in a slot,
+        // and LMB must not fire RB.
+        let (mut buttons, mut lt, mut rt, mut ly) = (0u32, 1.0, 0.0, 0.0);
+        apply_driving_overrides(
+            &cfg,
+            &[],
+            MB_RIGHT,
+            true,
+            false,
+            &mut buttons,
+            &mut lt,
+            &mut rt,
+            &mut ly,
+        );
+        assert_eq!((buttons, lt, rt), (0, 1.0, 0.0));
+
+        let (mut buttons, mut lt, mut rt, mut ly) = (0u32, 0.0, 1.0, 0.0);
+        apply_driving_overrides(
+            &cfg,
+            &[],
+            MB_LEFT,
+            true,
+            false,
+            &mut buttons,
+            &mut lt,
+            &mut rt,
+            &mut ly,
+        );
+        assert_eq!((buttons, lt, rt), (0, 0.0, 1.0));
+
+        // Holding W / S while the radial wheel is open must not latch RT / LT
+        // (which would otherwise block fresh LMB / RMB clicks or cycle items).
+        let ws = [ks(b'W'), ks(b'S')];
+        for cinematic in [false, true] {
+            let (mut buttons, mut lt, mut rt, mut ly) = (0u32, 0.0, 0.0, 0.0);
+            apply_driving_overrides(
+                &cfg,
+                &ws,
+                0,
+                true,
+                cinematic,
+                &mut buttons,
+                &mut lt,
+                &mut rt,
+                &mut ly,
+            );
+            assert_eq!(
+                (buttons, lt, rt),
+                (0, 0.0, 0.0),
+                "W/S must not drive LT/RT while radial wheel is open (cinematic={cinematic})"
+            );
+        }
+    }
+
+    #[test]
     fn driving_preserves_gas_brake_and_motorcycle_lean() {
         let cfg = default_bindings();
         let keys = [ks(b'W'), ks(0xA0)];
@@ -4826,6 +5293,25 @@ mod tests {
         assert_eq!(AutoCenterMode::parse("invalid"), None);
 
         assert_eq!(normalize_unit_circle(1.0, 0.0), (1.0, 0.0));
+
+        let defaults = build_bindings(&HashMap::new());
+        assert_eq!(keyboard_right_stick(&defaults, &[ks(b'I')], 0, false), (0.0, 1.0));
+        assert_eq!(keyboard_right_stick(&defaults, &[ks(b'K')], 0, false), (0.0, -1.0));
+        assert_eq!(keyboard_right_stick(&defaults, &[ks(b'J')], 0, false), (-1.0, 0.0));
+        assert_eq!(keyboard_right_stick(&defaults, &[ks(b'L')], 0, false), (1.0, 0.0));
+        let (x, y) = keyboard_right_stick(&defaults, &[ks(b'I'), ks(b'L')], 0, false);
+        assert!((x.hypot(y) - 1.0).abs() < 1e-5);
+
+        let custom = build_bindings(&parse_ini_text(
+            "right_stick_up = U\nright_stick_down = N\nright_stick_left = H\nright_stick_right = K\n",
+        ));
+        assert_eq!(keyboard_right_stick(&custom, &[ks(b'U')], 0, false), (0.0, 1.0));
+        assert_eq!(keyboard_right_stick(&custom, &[ks(b'K')], 0, false), (1.0, 0.0));
+
+        // A mouse button bound to a direction moves the stick like a key.
+        let mouse = build_bindings(&parse_ini_text("right_stick_left = Mouse4\n"));
+        assert_eq!(keyboard_right_stick(&mouse, &[], MB_X1, false), (-1.0, 0.0));
+        assert_eq!(keyboard_right_stick(&mouse, &[], 0, false), (0.0, 0.0));
         let (dx, dy) = normalize_unit_circle(1.0, 1.0);
         assert!((dx.hypot(dy) - 1.0).abs() < 1e-5);
     }
@@ -4985,7 +5471,7 @@ mod tests {
         for vk in [0x65, b'K'] {
             let held = [ks(b'W'), ks(vk)];
             assert_eq!(fly(&b, &held, 0), (0, 0.0, 1.0, 0.0, -1.0));
-            assert_eq!(ijkl_right_stick(&held, true, &b.flight), (0.0, 0.0));
+            assert_eq!(keyboard_right_stick(&b, &held, 0, true), (0.0, 0.0));
         }
         // Helicopter: climb and pitch forward together, without mouse input.
         assert_eq!(fly(&b, &[ks(b'W'), ks(b'I')], 0), (0, 0.0, 1.0, 0.0, 1.0));
@@ -5139,6 +5625,8 @@ mod tests {
                 raw_mouse_delta: None,
                 ops: Vec::new(),
                 thread_cursor_counts: HashMap::new(),
+                foreground: 0,
+                cursor_in_client: false,
             });
             Self
         }
@@ -5161,6 +5649,14 @@ mod tests {
             let mut guard = MOCK_OS.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(mock) = guard.as_mut() {
                 mock.raw_mouse_delta = delta;
+            }
+        }
+
+        fn set_foreground(hwnd: usize, cursor_in_client: bool) {
+            let mut guard = MOCK_OS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(mock) = guard.as_mut() {
+                mock.foreground = hwnd;
+                mock.cursor_in_client = cursor_in_client;
             }
         }
 
@@ -5202,6 +5698,10 @@ mod tests {
         map_released: bool,
         menu_open: bool,
         menu_capture: u8,
+        menu_pending_since_us: u64,
+        pointer_kept_free: bool,
+        pad_cursor_hidden: bool,
+        pad_hide_anchor: u64,
         mouse_buttons: u32,
         right_stick_mouse_active: bool,
         raw_dx: i32,
@@ -5230,6 +5730,10 @@ mod tests {
                 map_released: MAP_RELEASED.load(Ordering::Relaxed),
                 menu_open: crate::settings::is_open(),
                 menu_capture: MENU_CAPTURE.load(Ordering::Relaxed),
+                menu_pending_since_us: MENU_PENDING_SINCE_US.load(Ordering::Relaxed),
+                pointer_kept_free: POINTER_KEPT_FREE.load(Ordering::Relaxed),
+                pad_cursor_hidden: PAD_CURSOR_HIDDEN.load(Ordering::Relaxed),
+                pad_hide_anchor: PAD_HIDE_ANCHOR.load(Ordering::Relaxed),
                 mouse_buttons: MOUSE_BUTTONS.load(Ordering::Relaxed),
                 right_stick_mouse_active: RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed),
                 raw_dx: RAW_DX.load(Ordering::Relaxed),
@@ -5241,6 +5745,10 @@ mod tests {
             MAP_RELEASED.store(false, Ordering::Relaxed);
             crate::settings::set_menu_open_for_test(false);
             MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
+            MENU_PENDING_SINCE_US.store(0, Ordering::Relaxed);
+            POINTER_KEPT_FREE.store(false, Ordering::Relaxed);
+            PAD_CURSOR_HIDDEN.store(false, Ordering::Relaxed);
+            PAD_HIDE_ANCHOR.store(u64::MAX, Ordering::Relaxed);
             CAPTURED.store(false, Ordering::Relaxed);
             *RAW_INPUT_HWND.lock().unwrap_or_else(|e| e.into_inner()) = 0;
             CAPTURE_HWND.store(0, Ordering::Relaxed);
@@ -5269,6 +5777,10 @@ mod tests {
             MAP_RELEASED.store(self.map_released, Ordering::Relaxed);
             crate::settings::set_menu_open_for_test(self.menu_open);
             MENU_CAPTURE.store(self.menu_capture, Ordering::Relaxed);
+            MENU_PENDING_SINCE_US.store(self.menu_pending_since_us, Ordering::Relaxed);
+            POINTER_KEPT_FREE.store(self.pointer_kept_free, Ordering::Relaxed);
+            PAD_CURSOR_HIDDEN.store(self.pad_cursor_hidden, Ordering::Relaxed);
+            PAD_HIDE_ANCHOR.store(self.pad_hide_anchor, Ordering::Relaxed);
             MOUSE_BUTTONS.store(self.mouse_buttons, Ordering::Relaxed);
             RIGHT_STICK_MOUSE_ACTIVE.store(self.right_stick_mouse_active, Ordering::Relaxed);
             RAW_DX.store(self.raw_dx, Ordering::Relaxed);
@@ -6094,11 +6606,27 @@ mod tests {
         assert_eq!(trigger_for_seat(&[], MB_RIGHT, cfg.left_trigger_vk, MB_RIGHT, 0x02, true, &cfg.flight), 1.0);
 
         // I/J/K/L drive the right-stick fallback on foot, but not while claimed by flight keys.
-        assert_eq!(ijkl_right_stick(&[ks(b'I')], false, &cfg.flight), (0.0, 1.0));
-        assert_eq!(ijkl_right_stick(&[ks(b'I')], true, &cfg.flight), (0.0, 0.0));
-        assert_eq!(ijkl_right_stick(&[ks(b'J')], true, &cfg.flight), (0.0, 0.0));
-        assert_eq!(ijkl_right_stick(&[ks(b'K')], true, &cfg.flight), (0.0, 0.0));
-        assert_eq!(ijkl_right_stick(&[ks(b'L')], true, &cfg.flight), (0.0, 0.0));
+        assert_eq!(keyboard_right_stick(&cfg, &[ks(b'I')], 0, false), (0.0, 1.0));
+        assert_eq!(keyboard_right_stick(&cfg, &[ks(b'I')], 0, true), (0.0, 0.0));
+        assert_eq!(keyboard_right_stick(&cfg, &[ks(b'J')], 0, true), (0.0, 0.0));
+        assert_eq!(keyboard_right_stick(&cfg, &[ks(b'K')], 0, true), (0.0, 0.0));
+        assert_eq!(keyboard_right_stick(&cfg, &[ks(b'L')], 0, true), (0.0, 0.0));
+    }
+
+    #[test]
+    fn wheel_scroll_steps_radial_panels_when_enabled_and_wheel_open() {
+        // Default off: always D-pad Left / Right regardless of wheel_open.
+        assert_eq!(wheel_scroll_buttons(1, false, false), LEFT);
+        assert_eq!(wheel_scroll_buttons(-1, false, false), RIGHT);
+        assert_eq!(wheel_scroll_buttons(1, true, false), LEFT);
+        assert_eq!(wheel_scroll_buttons(-1, true, false), RIGHT);
+        assert_eq!(wheel_scroll_buttons(0, true, true), 0);
+
+        // Enabled: D-pad outside radial wheel, LB/RB while radial wheel is open.
+        assert_eq!(wheel_scroll_buttons(1, false, true), LEFT);
+        assert_eq!(wheel_scroll_buttons(-1, false, true), RIGHT);
+        assert_eq!(wheel_scroll_buttons(1, true, true), LEFT_SHOULDER);
+        assert_eq!(wheel_scroll_buttons(-1, true, true), RIGHT_SHOULDER);
     }
 
     #[test]
@@ -6246,5 +6774,258 @@ mod tests {
             sum_x += dx;
         }
         assert!(sum_x > 150 && sum_x <= 200, "smoothed sum should track input cleanly: {sum_x}");
+    }
+
+    fn world() -> PointerScene {
+        PointerScene {
+            foreground: true,
+            mouse_play: true,
+            mouse_has_keys: true,
+            ..PointerScene::default()
+        }
+    }
+
+    #[test]
+    fn pointer_is_captured_in_the_world_and_shown_only_where_it_is_needed() {
+        use PointerWant::{Captured, Hidden, Shown};
+        assert_eq!(pointer_want(world()), Captured);
+        // Whatever needs the pointer shows it.
+        assert_eq!(pointer_want(PointerScene { foreground: false, ..world() }), Shown);
+        assert_eq!(pointer_want(PointerScene { menu_open: true, ..world() }), Shown);
+        assert_eq!(pointer_want(PointerScene { prewarm: true, ..world() }), Shown);
+        assert_eq!(pointer_want(PointerScene { kept_free: true, ..world() }), Shown);
+        assert_eq!(pointer_want(PointerScene { map_open: true, ..world() }), Shown);
+        // The wheel-only map keeps the mouse captured.
+        let wheel_map = PointerScene { map_open: true, map_wheel_only: true, ..world() };
+        assert_eq!(pointer_want(wheel_map), Captured);
+        // A controller in play hides the pointer without capturing it, on the
+        // map it opened too.
+        assert_eq!(pointer_want(PointerScene { pad_hidden: true, ..world() }), Hidden);
+        let pad_map = PointerScene { pad_hidden: true, map_open: true, ..world() };
+        assert_eq!(pointer_want(pad_map), Hidden);
+        assert_eq!(pointer_want(PointerScene { mouse_has_keys: false, ..world() }), Hidden);
+        // Gamepad-only mode never captures and never routes the map to the mouse.
+        let pad_mode = PointerScene { mouse_play: false, ..world() };
+        assert_eq!(pointer_want(pad_mode), Hidden);
+        assert_eq!(pointer_want(PointerScene { map_open: true, ..pad_mode }), Hidden);
+        // The menu wins over every hiding state.
+        assert_eq!(pointer_want(PointerScene { menu_open: true, ..pad_mode }), Shown);
+        assert_eq!(pointer_want(PointerScene { menu_open: true, pad_hidden: true, ..world() }), Shown);
+    }
+
+    #[test]
+    fn the_pointer_is_taken_back_without_a_click_only_when_the_world_wants_it() {
+        use PointerCue::{Activated, MovedInClient, Sync};
+        use PointerWant::{Captured, Hidden, Shown};
+        for cue in [Activated, MovedInClient, Sync { in_client: true }] {
+            assert!(take_pointer_on(cue, Captured, false), "{cue:?}");
+            assert!(!take_pointer_on(cue, Captured, true), "{cue:?}: already captured");
+            assert!(!take_pointer_on(cue, Hidden, false), "{cue:?}: pad hides it");
+            assert!(!take_pointer_on(cue, Shown, false), "{cue:?}: a menu needs it");
+        }
+        // A menu or map closing with the pointer off the window (another
+        // monitor) leaves it there; the next move over the window takes it.
+        assert!(!take_pointer_on(Sync { in_client: false }, Captured, false));
+    }
+
+    #[test]
+    fn an_f10_press_holds_the_pointer_only_while_its_menu_is_opening() {
+        let t = 10_000_000;
+        assert!(menu_pending(MENU_CAP_F10_PENDING, t, t));
+        assert!(menu_pending(MENU_CAP_F10_PENDING, t, t + MENU_PENDING_MAX_US - 1));
+        assert!(!menu_pending(MENU_CAP_F10_PENDING, t, t + MENU_PENDING_MAX_US));
+        assert!(!menu_pending(MENU_CAP_OPEN, t, t));
+        assert!(!menu_pending(MENU_CAP_IDLE, t, t));
+    }
+
+    #[test]
+    fn the_poll_wakes_the_window_only_on_a_menu_or_map_edge() {
+        assert!(pointer_overlay_changed(false, true));
+        assert!(pointer_overlay_changed(true, false));
+        assert!(!pointer_overlay_changed(false, false));
+        assert!(!pointer_overlay_changed(true, true));
+    }
+
+    #[cfg(windows)]
+    fn pointer_test_window(raw: usize) -> windows_sys::Win32::Foundation::HWND {
+        assert!(super::super::maps_keys(), "no pad may own the keys in these tests");
+        assert!(mnk_enabled(), "these tests need the mouse in play");
+        assert!(!larp_gpu::pipeline::holding_input());
+        assert!(!crate::mapmouse::is_map_active());
+        raw as windows_sys::Win32::Foundation::HWND
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn focus_return_by_keyboard_recaptures_and_a_click_activation_leaves_it_to_the_click() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+        let _guard = MOUSE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+        const RAW: usize = 0x4004;
+        let hwnd = pointer_test_window(RAW);
+
+        // Start: the window is activated (not by a click) and takes the mouse at once.
+        MockOsGuard::set_foreground(RAW, false);
+        assert!(!handle_window_message(hwnd, wm::WM_ACTIVATE, wm::WA_ACTIVE as usize, 0));
+        assert!(owns_capture(RAW));
+        let ops = MockOsGuard::take_ops();
+        assert!(ops.contains(&MockOsOp::ClipCenter(RAW)), "{ops:?}");
+        assert!(ops.contains(&MockOsOp::HideCursor), "{ops:?}");
+
+        // Alt+Tab away releases and shows the pointer.
+        MockOsGuard::set_foreground(0, false);
+        assert!(!handle_window_message(hwnd, wm::WM_ACTIVATE, wm::WA_INACTIVE as usize, 0));
+        assert!(!mouse_captured());
+        assert_eq!(MockOsGuard::take_ops(), vec![MockOsOp::Unclip, MockOsOp::ShowCursor]);
+
+        // Alt+Tab back: captured again with no click.
+        MockOsGuard::set_foreground(RAW, false);
+        assert!(!handle_window_message(hwnd, wm::WM_ACTIVATE, wm::WA_ACTIVE as usize, 0));
+        assert!(owns_capture(RAW));
+
+        // Clicking the window back in front: the activation leaves it alone and
+        // the click takes the mouse without shooting.
+        assert!(!set_capture(hwnd, false));
+        let _ = MockOsGuard::take_ops();
+        assert!(!handle_window_message(hwnd, wm::WM_ACTIVATE, wm::WA_CLICKACTIVE as usize, 0));
+        assert!(!mouse_captured());
+        assert!(handle_window_message(hwnd, wm::WM_LBUTTONDOWN, 0, 0));
+        assert!(owns_capture(RAW));
+        assert_eq!(MOUSE_BUTTONS.load(Ordering::Relaxed) & MB_LEFT, 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_uncaptured_pointer_over_the_world_is_hidden_and_taken_on_its_first_move() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+        let _guard = MOUSE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+        const RAW: usize = 0x5005;
+        let hwnd = pointer_test_window(RAW);
+        MockOsGuard::set_foreground(RAW, true);
+        let client = wm::HTCLIENT as isize;
+
+        // Over the client area the arrow is never drawn in the world; the
+        // title bar and frame keep theirs.
+        assert!(handle_window_message(hwnd, wm::WM_SETCURSOR, RAW, client));
+        assert!(!handle_window_message(hwnd, wm::WM_SETCURSOR, RAW, wm::HTCAPTION as isize));
+        assert!(!mouse_captured());
+        // The first move over the client takes the mouse.
+        assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0));
+        assert!(owns_capture(RAW));
+
+        // F6 lets it go on purpose: shown, and neither moves nor focus take it back.
+        assert!(handle_window_message(hwnd, wm::WM_KEYDOWN, 0x75, 0));
+        assert!(!mouse_captured());
+        assert!(!handle_window_message(hwnd, wm::WM_SETCURSOR, RAW, client));
+        assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0));
+        assert!(!handle_window_message(hwnd, wm::WM_ACTIVATE, wm::WA_ACTIVE as usize, 0));
+        assert!(!mouse_captured());
+        // A click takes it back and ends the F6 hold.
+        assert!(handle_window_message(hwnd, wm::WM_LBUTTONDOWN, 0, 0));
+        assert!(owns_capture(RAW));
+        assert!(!POINTER_KEPT_FREE.load(Ordering::Relaxed));
+
+        // A window that is not in front never hides or takes the pointer.
+        assert!(!set_capture(hwnd, false));
+        MockOsGuard::set_foreground(0, true);
+        assert!(!handle_window_message(hwnd, wm::WM_SETCURSOR, RAW, client));
+        assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0));
+        assert!(!mouse_captured());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn closing_the_f10_menu_recaptures_at_once_with_the_pointer_still() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+        let _guard = MOUSE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+        const RAW: usize = 0x6006;
+        let hwnd = pointer_test_window(RAW);
+        MockOsGuard::set_foreground(RAW, true);
+
+        assert!(set_capture(hwnd, true));
+        assert!(!handle_window_message(hwnd, wm::WM_SYSKEYDOWN, 0x79, 0));
+        assert!(!mouse_captured());
+        // Opening: a move while the menu comes up does not grab the pointer back.
+        assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0));
+        assert!(!mouse_captured());
+        crate::settings::set_menu_open_for_test(true);
+        assert!(handle_window_message(hwnd, WM_APP_POINTER_SYNC, 0, 0));
+        assert!(!mouse_captured());
+        assert_eq!(MENU_CAPTURE.load(Ordering::Relaxed), MENU_CAP_OPEN);
+        assert!(!handle_window_message(hwnd, wm::WM_SETCURSOR, RAW, wm::HTCLIENT as isize));
+
+        // Closed with the pointer resting over the world: the poll's sync takes it.
+        crate::settings::set_menu_open_for_test(false);
+        assert!(handle_window_message(hwnd, WM_APP_POINTER_SYNC, 0, 0));
+        assert!(owns_capture(RAW));
+        assert_eq!(MENU_CAPTURE.load(Ordering::Relaxed), MENU_CAP_IDLE);
+
+        // Closed with the pointer on another monitor: left there until it
+        // comes back over the window.
+        assert!(!handle_window_message(hwnd, wm::WM_KEYDOWN, 0x79, 0));
+        crate::settings::set_menu_open_for_test(true);
+        assert!(handle_window_message(hwnd, WM_APP_POINTER_SYNC, 0, 0));
+        crate::settings::set_menu_open_for_test(false);
+        MockOsGuard::set_foreground(RAW, false);
+        assert!(handle_window_message(hwnd, WM_APP_POINTER_SYNC, 0, 0));
+        assert!(!mouse_captured());
+        assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0));
+        assert!(owns_capture(RAW));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_f10_press_whose_menu_never_opens_does_not_strand_the_pointer() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+        let _guard = MOUSE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+        const RAW: usize = 0x7007;
+        let hwnd = pointer_test_window(RAW);
+        MockOsGuard::set_foreground(RAW, true);
+
+        assert!(set_capture(hwnd, true));
+        assert!(!handle_window_message(hwnd, wm::WM_KEYDOWN, 0x79, 0));
+        assert_eq!(MENU_CAPTURE.load(Ordering::Relaxed), MENU_CAP_F10_PENDING);
+        // `now()` counts from process start: let it pass the window first.
+        while super::super::now() < MENU_PENDING_MAX_US {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        MENU_PENDING_SINCE_US
+            .store(super::super::now() - MENU_PENDING_MAX_US, Ordering::Relaxed);
+        assert!(handle_window_message(hwnd, wm::WM_SETCURSOR, RAW, wm::HTCLIENT as isize));
+        assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0));
+        assert!(owns_capture(RAW));
+        assert_eq!(MENU_CAPTURE.load(Ordering::Relaxed), MENU_CAP_IDLE);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn moving_the_mouse_after_pad_play_recaptures_instead_of_showing_the_arrow() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+        let _guard = MOUSE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+        const RAW: usize = 0x8008;
+        let hwnd = pointer_test_window(RAW);
+        MockOsGuard::set_foreground(RAW, true);
+        LAST_PAD_ACTIVITY_US.store(0, Ordering::Release);
+        assert!(!mixed_input_active_now() || mixed_input_forced());
+
+        PAD_CURSOR_HIDDEN.store(true, Ordering::Release);
+        PAD_HIDE_ANCHOR.store(pack_cursor_anchor(100, 100), Ordering::Release);
+        // Desk jitter keeps it hidden and free.
+        assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, (101 << 16) | 101));
+        assert!(PAD_CURSOR_HIDDEN.load(Ordering::Acquire));
+        assert!(!mouse_captured());
+        // A real move hands the camera back to the mouse.
+        assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, (140 << 16) | 140));
+        assert!(!PAD_CURSOR_HIDDEN.load(Ordering::Acquire));
+        assert!(owns_capture(RAW));
     }
 }

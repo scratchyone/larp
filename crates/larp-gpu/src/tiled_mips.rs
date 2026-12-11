@@ -74,7 +74,7 @@ pub(crate) fn note_copy_avoided(subresources: u64, bytes: u64) {
 pub(crate) fn is_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = crate::gpu_detile::parse_opt_in(std::env::var("LARP_TILED_MIPS").ok().as_deref());
+        let on = crate::gpu_detile::parse_opt_in(larp_core::switch::var("LARP_TILED_MIPS").ok().as_deref());
         if on {
             tracing::info!("tiled_mips: D3D12 Tier 4 reserved-resource mip streaming enabled (LARP_TILED_MIPS=1)");
         }
@@ -115,7 +115,7 @@ pub(crate) fn supported() -> bool {
         )
     };
     let raw_tier = if asked.is_ok() { options.TiledResourcesTier.0 } else { 0 };
-    let wine_guard = std::env::var("LARP_WINE_NO_SPARSE").ok();
+    let wine_guard = larp_core::switch::var("LARP_WINE_NO_SPARSE").ok();
     let ok = qualifies_tier4(raw_tier, crate::host::on_wine(), wine_guard.as_deref());
     let effective = if ok { raw_tier } else { 0 };
     TIER.store(effective, Ordering::Relaxed);

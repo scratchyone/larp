@@ -28,10 +28,15 @@ const TOAST_CHARS: usize = 110;
 /// What the thread is asked: a reload, a change of watching.
 struct Asked {
     reload: bool,
+    /// The reload is the hot A/B session's (`crate::hotab`): no line shown.
+    quiet: bool,
     watch_changed: bool,
 }
 
-static ASKED: (Mutex<Asked>, Condvar) = (Mutex::new(Asked { reload: false, watch_changed: false }), Condvar::new());
+static ASKED: (Mutex<Asked>, Condvar) =
+    (Mutex::new(Asked { reload: false, quiet: false, watch_changed: false }), Condvar::new());
+/// Reloads finished (done or failed), for the hot A/B session.
+static RELOADS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static WATCHING: AtomicBool = AtomicBool::new(false);
 static THREAD: OnceLock<()> = OnceLock::new();
 
@@ -53,7 +58,7 @@ static WAKE: AtomicBool = AtomicBool::new(false);
 /// At the start of `larp run`: watching on with `LARP_SHADER_REPLACE_WATCH`
 /// (`1`, `on`, `true`).
 pub fn start() {
-    if watch_from(std::env::var("LARP_SHADER_REPLACE_WATCH").ok().as_deref()) {
+    if watch_from(larp_core::switch::var("LARP_SHADER_REPLACE_WATCH").ok().as_deref()) {
         tracing::info!("shader replacements: watching the folder (LARP_SHADER_REPLACE_WATCH)");
         set_watching(true);
     }
@@ -70,6 +75,24 @@ pub fn request() {
     asked.lock().unwrap_or_else(|e| e.into_inner()).reload = true;
     spawn();
     wake.notify_all();
+}
+
+/// Asks for a reload without the line at the top of the picture (the hot
+/// A/B session, `crate::hotab`): [`reloads_done`] counts it when done.
+pub(crate) fn request_quiet() {
+    let (asked, wake) = &ASKED;
+    {
+        let mut a = asked.lock().unwrap_or_else(|e| e.into_inner());
+        a.reload = true;
+        a.quiet = true;
+    }
+    spawn();
+    wake.notify_all();
+}
+
+/// Reloads finished so far (done or failed).
+pub(crate) fn reloads_done() -> u64 {
+    RELOADS.load(Relaxed)
 }
 
 /// Turns watching the folder on or off.
@@ -110,7 +133,7 @@ fn run() {
     let mut base: Option<u64> = None;
     let mut seen: Option<u64> = None;
     loop {
-        let (reload, watch_changed) = {
+        let (reload, quiet, watch_changed) = {
             let mut a = asked.lock().unwrap_or_else(|e| e.into_inner());
             if !a.reload && !a.watch_changed {
                 a = if WATCHING.load(Relaxed) {
@@ -119,10 +142,10 @@ fn run() {
                     wake.wait(a).unwrap_or_else(|e| e.into_inner())
                 };
             }
-            (std::mem::take(&mut a.reload), std::mem::take(&mut a.watch_changed))
+            (std::mem::take(&mut a.reload), std::mem::take(&mut a.quiet), std::mem::take(&mut a.watch_changed))
         };
         if reload {
-            reload_now("key or menu");
+            reload_now(if quiet { "hot A/B" } else { "key or menu" }, quiet);
             base = crate::shader_replace::stamp();
             seen = base;
             continue;
@@ -138,7 +161,7 @@ fn run() {
         let now = crate::shader_replace::stamp();
         match watch_step(base, seen, now) {
             Watch::Reload => {
-                reload_now("the folder changed");
+                reload_now("the folder changed", false);
                 base = crate::shader_replace::stamp();
                 seen = base;
             }
@@ -170,7 +193,7 @@ fn watch_step(base: Option<u64>, seen: Option<u64>, now: Option<u64>) -> Watch {
     }
 }
 
-fn reload_now(why: &str) {
+fn reload_now(why: &str, quiet: bool) {
     let began = Instant::now();
     let result = crate::pipeline::hotreload::reload();
     let ms = began.elapsed().as_millis();
@@ -198,7 +221,10 @@ fn reload_now(why: &str) {
         }
     };
     *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(line.clone());
-    toast(line, errors);
+    RELOADS.fetch_add(1, Relaxed);
+    if !quiet {
+        toast(line, errors);
+    }
 }
 
 /// The line for a reload's outcome.

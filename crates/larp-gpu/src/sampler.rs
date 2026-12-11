@@ -120,8 +120,8 @@ fn parse_force_aniso(value: Option<&str>) -> Option<u32> {
 fn configured_overrides() -> (f32, Option<u32>) {
     static CFG: OnceLock<(f32, Option<u32>)> = OnceLock::new();
     *CFG.get_or_init(|| {
-        let bias = parse_mip_lod_bias(std::env::var("LARP_MIP_LOD_BIAS").ok().as_deref());
-        let aniso = parse_force_aniso(std::env::var("LARP_FORCE_ANISO").ok().as_deref());
+        let bias = parse_mip_lod_bias(larp_core::switch::var("LARP_MIP_LOD_BIAS").ok().as_deref());
+        let aniso = parse_force_aniso(larp_core::switch::var("LARP_FORCE_ANISO").ok().as_deref());
         if bias != 0.0 || aniso.is_some() {
             tracing::info!(
                 mip_lod_bias_delta = bias,

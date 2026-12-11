@@ -34,11 +34,11 @@ fn probe() -> Option<&'static Probe> {
     static PROBE: OnceLock<Option<Probe>> = OnceLock::new();
     PROBE
         .get_or_init(|| {
-            let dir = PathBuf::from(std::env::var_os("LARP_PSO_PROBE_DIR").filter(|v| !v.is_empty())?);
+            let dir = PathBuf::from(larp_core::switch::var_os("LARP_PSO_PROBE_DIR").filter(|v| !v.is_empty())?);
             std::fs::create_dir_all(&dir).ok()?;
             let file = dir.join("probe.bin");
             std::fs::write(&file, MAGIC).ok()?;
-            let most = std::env::var("LARP_PSO_PROBE_MAX").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(150);
+            let most = larp_core::switch::var("LARP_PSO_PROBE_MAX").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(150);
             tracing::info!(file = %file.display(), most, "pipeline probe: writing pipelines made from their blobs");
             Some(Probe { file, most })
         })
