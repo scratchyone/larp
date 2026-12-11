@@ -964,6 +964,12 @@ fn ground_z(x: f32, y: f32) -> Step<Option<f32>> {
 /// streamed in.
 const GROUND_AROUND_AFTER: Duration = Duration::from_secs(20);
 const GROUND_AROUND: [f32; 3] = [15.0, 30.0, 60.0];
+/// From when, how often and by how much the held player is lowered while
+/// the ground streams in, and the least height above the reference ground.
+const GROUND_LOWER_AFTER: Duration = Duration::from_secs(30);
+const GROUND_LOWER_EVERY: Duration = Duration::from_secs(15);
+const GROUND_LOWER_BY: f32 = 100.0;
+const GROUND_LOWER_TO: f32 = 20.0;
 
 /// The places looked at round (x, y): eight directions at each distance.
 fn around(x: f32, y: f32) -> impl Iterator<Item = (f32, f32)> {
@@ -1464,6 +1470,9 @@ struct Driver {
     started: bool,
     /// The elected thread ended after setup began.
     thread_lost: bool,
+    /// The last step the held player was lowered by while the ground
+    /// streamed in.
+    lowered: Option<u32>,
 }
 
 impl Driver {
@@ -1474,6 +1483,7 @@ impl Driver {
             election: None,
             started: false,
             thread_lost: false,
+            lowered: None,
         }
     }
 
@@ -1631,7 +1641,10 @@ impl Driver {
                             GROUND_WAIT.as_secs()
                         )));
                     }
-                    None => Phase::Ground(since),
+                    None => {
+                        self.nudge_streaming(scene, since.elapsed())?;
+                        Phase::Ground(since)
+                    }
                 }
             }
             Phase::Spawn(mut spawning) => match spawning.poll()? {
@@ -1653,6 +1666,39 @@ impl Driver {
             }
             Phase::Scout(_) | Phase::Stopped => Phase::Stopped,
         };
+        Ok(())
+    }
+
+    /// While the spawn's ground has not streamed in: the title's streaming
+    /// focus is put on the spawn at street level (a path camera's scenes
+    /// have the native), and from [`GROUND_LOWER_AFTER`] the held player is
+    /// lowered by steps, to [`GROUND_LOWER_TO`] m above the reference
+    /// ground. Held 300 m up, the title streamed nothing more under it in
+    /// some boots (3 of 7 of one showcase group, the same spawn loading in
+    /// 12 to 24 s in the other 4).
+    fn nudge_streaming(&mut self, scene: &Scene, waited: Duration) -> Step<()> {
+        let (x, y) = scene.spawn;
+        if matches!(scene.cinema.camera, Camera::Path { .. }) {
+            let at = vector(x, y, scene::DEFAULT_REFERENCE + 2.0);
+            let still = vector(0.0, 0.0, 0.0);
+            call(SET_FOCUS_POS_AND_VEL, &[at[0], at[1], still[0], still[1]])?;
+            FOCUSED.store(true, Relaxed);
+        }
+        let step = (waited.saturating_sub(GROUND_LOWER_AFTER).as_secs()
+            / GROUND_LOWER_EVERY.as_secs()) as u32;
+        if waited >= GROUND_LOWER_AFTER && self.lowered != Some(step) {
+            self.lowered = Some(step);
+            let z = (HOLD_Z - GROUND_LOWER_BY * (step + 1) as f32)
+                .max(scene::DEFAULT_REFERENCE + GROUND_LOWER_TO);
+            let me = player()?;
+            let lifted = KEPT.lock().unwrap_or_else(|e| e.into_inner()).unwrap_or(me);
+            teleport(lifted, x, y, z)?;
+            tracing::info!(
+                "bench route: {}: no ground at ({x:.0}, {y:.0}) after {} s; the held player lowered to {z:.0} m",
+                scene.name,
+                waited.as_secs()
+            );
+        }
         Ok(())
     }
 
