@@ -70,6 +70,7 @@ pub(super) const NATIVES: &[Native] = &[
     GET_PREV_WEATHER,
     GET_MAX_WANTED_LEVEL,
     CLEAR_WEATHER_TYPE_PERSIST,
+    super::ROAD_NODE,
 ];
 
 const IDLE: u8 = 0;
@@ -188,9 +189,10 @@ pub fn request(route_name: Option<&str>, settings: Vec<(String, String)>) -> Res
     }
     let name = route_name.unwrap_or(DEFAULT_ROUTE);
     let scene = builtin(name).ok_or_else(|| format!("{name:?} is not a route ({})", flights().join(", ")))?;
-    // Only natives checked at install: the default route's.
+    // Only natives checked at install: the default route's and the run's.
     let wanted = extra_natives(&Route::Fly(scene.clone()));
-    let checked = builtin(DEFAULT_ROUTE).map(|d| extra_natives(&Route::Fly(d))).unwrap_or_default();
+    let mut checked = builtin(DEFAULT_ROUTE).map(|d| extra_natives(&Route::Fly(d))).unwrap_or_default();
+    checked.extend_from_slice(NATIVES);
     if !wanted.iter().all(|n| checked.iter().any(|c| c.name == n.name)) {
         return Err(format!("{name} needs natives the start did not check"));
     }
@@ -431,7 +433,8 @@ mod tests {
 
     #[test]
     fn every_built_in_route_needs_only_the_natives_the_default_checks() {
-        let checked = extra_natives(&Route::Fly(builtin(DEFAULT_ROUTE).unwrap()));
+        let mut checked = extra_natives(&Route::Fly(builtin(DEFAULT_ROUTE).unwrap()));
+        checked.extend_from_slice(NATIVES);
         for name in flights() {
             let wanted = extra_natives(&Route::Fly(builtin(&name).unwrap()));
             assert!(wanted.iter().all(|n| checked.iter().any(|c| c.name == n.name)), "{name}");

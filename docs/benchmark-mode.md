@@ -34,6 +34,20 @@ A run:
    weather and the wanted-level cap back. Enter / A or Esc / B (or F10) closes
    the results; the game gets no input while they show.
 
+## The routes
+
+- `downtown` (the menu's): the city flyover, 40 m up at 30 m/s over a
+  2400 m square. Dense: a heavy stretch of the city, from above.
+- `drive`: a car-height drive (1.3 m over the road, 28 m/s, looking along
+  the road; traffic and pedestrians on) along the title's own main roads
+  through downtown. Its path is walked from the title's vehicle path nodes
+  before the first run (the streaming focus goes along), steered by anchors
+  inside the downtown square, and kept in `benchmarks/drive-path-v1.txt`;
+  later runs read it back and fly the very same path (the log gives its
+  hash). Delete the file to walk it anew.
+- The showcases (`reflections`, `shadows`, ...): slow eye-level picture
+  scenes, for picture A/B more than for frame rates.
+
 ## What it measures
 
 Each of the game's frames at larp's present (not frame generation's extra
@@ -48,6 +62,11 @@ frames) gives one row:
 | `card_idle_ms` | How long the card had nothing of larp's to run (larp's card clock: a fence per queue). |
 | `bound` | `cap` when the game slept for at least 20 % of the frame; else `gpu` when the card was busy for at least 90 % of it; else `cpu`. |
 | `draws`, `pipelines_compiling` | Draws in the frame; host pipelines being built at its present. |
+
+Also in the JSON and the log line: each whole second's frame rate (its 5th
+and 25th percentiles and median, as a play log's once-a-second frame lines
+count them), and the draws a frame (median, 86th percentile, and the share
+of frames over 7,500), to set a run against a play session.
 
 The summary: **average fps** is frames over time (not the mean of per-frame
 rates). The **1 % / 0.1 % lows** are the mean frame time of the slowest 1 % /

@@ -77,6 +77,7 @@ use std::time::{Duration, Instant};
 
 pub mod benchmark;
 mod cinema;
+mod roads;
 mod scene;
 
 use cinema::{Camera, Cinema, Placed, Subject, View};
@@ -211,6 +212,14 @@ const CLEAR_FOCUS: Native = Native {
     rva: 0x445_C750,
 };
 const PATH_NATIVES: &[Native] = &[SET_ENTITY_VISIBLE, SET_FOCUS_POS_AND_VEL, CLEAR_FOCUS];
+/// The `drive` route's walk along the title's roads ([`roads`]). From the
+/// NativeDB as for the others (its `PATHFIND` namespace).
+const ROAD_NODE: Native = Native {
+    name: "GET_CLOSEST_VEHICLE_NODE_WITH_HEADING",
+    id: 0x34DB_CCAB_DC30_02B3,
+    rva: 0x445_DBE0,
+};
+const ROAD_NATIVES: &[Native] = &[ROAD_NODE];
 
 const CAMERA_NATIVES: &[Native] = &[
     CREATE_CAMERA,
@@ -254,6 +263,9 @@ fn extra_natives(route: &Route) -> Vec<Native> {
             }
             if scene.cinema.subject == Subject::CurrentVehicle {
                 extra.extend_from_slice(VEHICLE_NATIVES);
+            }
+            if scene.name == roads::NAME {
+                extra.extend_from_slice(ROAD_NATIVES);
             }
             extra
         }
@@ -381,6 +393,9 @@ fn builtin(name: &str) -> Option<Scene> {
     if name.eq_ignore_ascii_case("downtown") {
         return Some(downtown());
     }
+    if name.eq_ignore_ascii_case(roads::NAME) {
+        return Some(roads::scene());
+    }
     let showcases =
         scene::parse_file(SHOWCASES, "showcases").expect("the built-in showcases parse");
     showcases
@@ -397,6 +412,7 @@ fn builtin_names() -> Vec<String> {
             .into_iter()
             .map(|s| s.name),
     );
+    names.push(roads::NAME.into());
     names.push("scout".into());
     names
 }
@@ -1164,12 +1180,147 @@ enum Phase {
     /// The car being made at the spawn.
     Spawn(Spawning),
     Fly(Flight),
+    /// `drive`: the walk along the title's roads that makes its path.
+    Roads(RoadWalk),
     /// A benchmark run measured: the player back where it was, the world's
     /// time and weather as they were (`benchmark`).
     Return(Instant),
     /// `scout`: the player's place logged now and then; nothing changed.
     Scout(Scouting),
     Stopped,
+}
+
+/// The `drive` route's walk along the roads ([`roads::Walk`]), or its
+/// path read back from the cache.
+struct RoadWalk {
+    walk: roads::Walk,
+    /// The cache was looked at.
+    looked: bool,
+    /// Frames in a row with no node taken.
+    stuck: u32,
+    /// The first answer was logged (its raw cells).
+    logged: bool,
+}
+
+/// Asks a frame takes of the walk while it goes well; one when it misses.
+const ROAD_ASKS: usize = 4;
+/// Frames in a row without a road ahead before the walk gives up.
+const ROAD_STUCK_FRAMES: u32 = 600;
+
+impl RoadWalk {
+    fn new() -> RoadWalk {
+        RoadWalk { walk: roads::Walk::new(), looked: false, stuck: 0, logged: false }
+    }
+
+    /// The metres of road the flight needs.
+    fn needed() -> f32 {
+        roads::needed_m(benchmark::warmup_s() + benchmark::measure_s())
+    }
+
+    fn cache_path() -> std::path::PathBuf {
+        larp_gpu::benchrec::folder().join(roads::CACHE)
+    }
+
+    /// One frame of the walk: the road points once it is long enough.
+    fn step(&mut self) -> Step<Option<Vec<(f32, f32, f32)>>> {
+        let needed = Self::needed();
+        if !self.looked {
+            self.looked = true;
+            let path = Self::cache_path();
+            if let Some(points) =
+                std::fs::read_to_string(&path).ok().and_then(|t| roads::parse_cache(&t, needed))
+            {
+                tracing::info!(
+                    "bench route: drive: the roads from {} ({} points, {:.1} km, path {:016x})",
+                    path.display(),
+                    points.len(),
+                    roads::length_m(&points) / 1000.0,
+                    roads::path_hash(&points)
+                );
+                return Ok(Some(points));
+            }
+        }
+        let head = self.walk.head();
+        let at = vector(head.0, head.1, head.2 + 2.0);
+        let still = vector(0.0, 0.0, 0.0);
+        call(SET_FOCUS_POS_AND_VEL, &[at[0], at[1], still[0], still[1]])?;
+        FOCUSED.store(true, Relaxed);
+        let asks = if self.walk.misses >= 4 { 1 } else { ROAD_ASKS };
+        let mut took = false;
+        for _ in 0..asks {
+            let ask = self.walk.ask();
+            let node = self.closest_node(ask.at)?;
+            if self.walk.answer(ask, node) {
+                took = true;
+            } else if self.walk.misses >= 4 {
+                break;
+            }
+        }
+        self.stuck = if took { 0 } else { self.stuck + 1 };
+        if self.stuck > ROAD_STUCK_FRAMES {
+            return Err(RouteError::Failed(format!(
+                "the drive found no road ahead of ({:.0}, {:.0}) in {ROAD_STUCK_FRAMES} frames ({} points, {:.0} m so far)",
+                head.0,
+                head.1,
+                self.walk.points.len(),
+                self.walk.length
+            )));
+        }
+        if self.walk.length < needed {
+            return Ok(None);
+        }
+        let points = std::mem::take(&mut self.walk.points);
+        let path = Self::cache_path();
+        let written = std::fs::create_dir_all(path.parent().unwrap_or(std::path::Path::new(".")))
+            .and_then(|()| std::fs::write(&path, roads::cache_text(&points)));
+        tracing::info!(
+            "bench route: drive: walked the roads: {} points, {:.1} km, path {:016x}; {}",
+            points.len(),
+            roads::length_m(&points) / 1000.0,
+            roads::path_hash(&points),
+            match written {
+                Ok(()) => format!("kept in {} for the next runs", path.display()),
+                Err(e) => format!("not kept ({e})"),
+            }
+        );
+        Ok(Some(points))
+    }
+
+    /// The main-road node closest to `p` and its road's heading.
+    fn closest_node(&mut self, p: (f32, f32, f32)) -> Step<Option<((f32, f32, f32), f32)>> {
+        let mut out = [0u64; 4];
+        let mut heading = [0u64; 2];
+        let v = vector(p.0, p.1, p.2);
+        let r = call(
+            ROAD_NODE,
+            &[v[0], v[1], out.as_mut_ptr() as u64, heading.as_mut_ptr() as u64, int(0), f(3.0), int(0)],
+        )?;
+        let found = r[0] & 0xff != 0;
+        let low = |c: u64| f32::from_bits(c as u32);
+        let packed = (low(out[0]), low(out[0] >> 32), low(out[1]));
+        // A vector of three 8-byte cells, if the title writes it so.
+        let cells = (low(out[0]), low(out[1]), low(out[2]));
+        let near = |q: (f32, f32, f32)| q.0.is_finite() && q.1.is_finite() && (q.0 - p.0).hypot(q.1 - p.1) < 600.0;
+        let at = if near(packed) || !near(cells) { packed } else { cells };
+        if !self.logged && found {
+            self.logged = true;
+            tracing::info!(
+                "bench route: drive: the first road node near ({:.0}, {:.0}, {:.0}): cells {:#018x} {:#018x} {:#018x}, heading {:#010x}; read as ({:.1}, {:.1}, {:.1}) heading {:.1}",
+                p.0,
+                p.1,
+                p.2,
+                out[0],
+                out[1],
+                out[2],
+                heading[0] as u32,
+                at.0,
+                at.1,
+                at.2,
+                low(heading[0])
+            );
+        }
+        Ok(found.then_some((at, low(heading[0]))))
+    }
 }
 
 struct Flight {
@@ -1401,6 +1552,13 @@ impl Driver {
                 let v = vector(x, y, HOLD_Z - 200.0);
                 call(REQUEST_COLLISION_AT_COORD, &[v[0], v[1]])?;
                 match ground_z(x, y)? {
+                    Some(_) if scene.name == roads::NAME && scene.path.len() == 1 => {
+                        tracing::info!(
+                            "bench route: {name}: the ground loaded in {:.0} s; finding the roads",
+                            since.elapsed().as_secs_f32()
+                        );
+                        Phase::Roads(RoadWalk::new())
+                    }
                     Some(z) => {
                         let loaded = since.elapsed().as_secs_f32();
                         let me = player()?;
@@ -1465,6 +1623,19 @@ impl Driver {
                     Phase::Fly(flight)
                 }
             }
+            Phase::Roads(mut walk) => match walk.step()? {
+                None => Phase::Roads(walk),
+                Some(points) => {
+                    set_route(Route::Fly(roads::with_path(scene.clone(), &points)));
+                    let built = flying().ok_or_else(|| RouteError::Failed("the drive's scene was lost".into()))?;
+                    let me = player()?;
+                    let p = built.path[0];
+                    teleport(me, p.x, p.y, p.z)?;
+                    let flight = start_flight(built, me, frame)?;
+                    self.started = true;
+                    Phase::Fly(flight)
+                }
+            },
             Phase::Return(since) => {
                 if benchmark::returned(since)? {
                     DONE.store(true, Relaxed);
@@ -2185,7 +2356,7 @@ mod tests {
         let e = asked(Some("drive")).unwrap_err();
         assert!(
             e.contains(
-                "downtown, reflections, reflections_water, shadows, lod_foliage, volumetrics, scout"
+                "downtown, reflections, reflections_water, shadows, lod_foliage, volumetrics, drive, scout"
             ),
             "{e}"
         );
@@ -2353,9 +2524,10 @@ mod tests {
                 .iter()
                 .map(|n| n.name)
                 .collect();
+            let roads = if name == roads::NAME { ROAD_NATIVES.len() } else { 0 };
             assert_eq!(
                 extra.len(),
-                CAMERA_NATIVES.len() + PATH_NATIVES.len(),
+                CAMERA_NATIVES.len() + PATH_NATIVES.len() + roads,
                 "{name}"
             );
             assert!(

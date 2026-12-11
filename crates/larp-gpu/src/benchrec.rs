@@ -136,6 +136,46 @@ pub struct Summary {
     pub draws: f32,
     /// Frames presented while host pipelines were being made.
     pub compiling_frames: usize,
+    /// The rate of each whole second of the run (frames that ended in it):
+    /// its 5th and 25th percentiles and median, as a play log's
+    /// once-a-second frame lines count them.
+    pub fps_1s_p5: f32,
+    pub fps_1s_p25: f32,
+    pub fps_1s_median: f32,
+    /// Draws a frame: median, 86th percentile, and the share of frames
+    /// over [`HEAVY_DRAWS`] (percent).
+    pub draws_median: f32,
+    pub draws_p86: f32,
+    pub heavy_pct: f32,
+}
+
+/// Draws a frame from which a frame counts as heavy (the heaviest seventh
+/// of one long play session had more).
+pub const HEAVY_DRAWS: u32 = 7_500;
+
+/// The value at `share` (0 to 1) of `sorted` (nearest rank).
+fn at_share(sorted: &[f32], share: f32) -> f32 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    sorted[((sorted.len() - 1) as f32 * share).round() as usize]
+}
+
+/// Each whole second's rate: frames whose present fell in it.
+pub fn per_second_fps(samples: &[Sample]) -> Vec<f32> {
+    let Some(start) = samples.first().map(|s| s.at_ms - s.frame_ms) else { return Vec::new() };
+    let mut counts: Vec<u32> = Vec::new();
+    for s in samples {
+        // A present at a second's end counts in that second.
+        let i = ((s.at_ms - start - 1e-3) / 1000.0).floor().max(0.0) as usize;
+        if counts.len() <= i {
+            counts.resize(i + 1, 0);
+        }
+        counts[i] += 1;
+    }
+    let whole = ((samples.last().map_or(0.0, |s| s.at_ms) - start) / 1000.0).floor() as usize;
+    counts.truncate(whole);
+    counts.into_iter().map(|c| c as f32).collect()
 }
 
 /// A hitch is a frame this many times the median, and at least
@@ -161,6 +201,10 @@ pub fn summarize(samples: &[Sample]) -> Option<Summary> {
     let mean = |f: fn(&Sample) -> f32| samples.iter().map(f).sum::<f32>() / n as f32;
     let idle: f32 = samples.iter().map(|s| s.idle_ms.min(s.frame_ms)).sum();
     let fps = |ms: f32| 1000.0 / ms.max(0.001);
+    let mut seconds = per_second_fps(samples);
+    seconds.sort_unstable_by(f32::total_cmp);
+    let mut draws: Vec<f32> = samples.iter().map(|s| s.draws as f32).collect();
+    draws.sort_unstable_by(f32::total_cmp);
     Some(Summary {
         frames: n,
         seconds: total / 1000.0,
@@ -180,6 +224,12 @@ pub fn summarize(samples: &[Sample]) -> Option<Summary> {
         wait_ms: mean(|s| s.wait_ms),
         draws: mean(|s| s.draws as f32),
         compiling_frames: samples.iter().filter(|s| s.compiling > 0).count(),
+        fps_1s_p5: at_share(&seconds, 0.05),
+        fps_1s_p25: at_share(&seconds, 0.25),
+        fps_1s_median: at_share(&seconds, 0.5),
+        draws_median: at_share(&draws, 0.5),
+        draws_p86: at_share(&draws, 0.86),
+        heavy_pct: pct(samples.iter().filter(|s| s.draws > HEAVY_DRAWS).count()),
     })
 }
 
@@ -202,6 +252,11 @@ static SHOWING: AtomicBool = AtomicBool::new(false);
 
 fn run() -> std::sync::MutexGuard<'static, Option<Run>> {
     RUN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The folder the runs are written to: `benchmarks` beside the log.
+pub fn folder() -> PathBuf {
+    crate::gpuprof::folder().join("benchmarks")
 }
 
 /// Whether a run is being recorded (one load: read at every present).
@@ -271,7 +326,7 @@ pub fn finish() {
         let done = report(run, output, generation);
         if let Some(s) = &done.summary {
             tracing::info!(
-                "bench result: avg {:.1} fps, 1% low {:.1}, 0.1% low {:.1}, frames {}, {:.1} s, GPU-bound {:.0}%, CPU-bound {:.0}%, capped {:.0}%, card busy {:.0}%, hitches {}, written {}",
+                "bench result: avg {:.1} fps, 1% low {:.1}, 0.1% low {:.1}, frames {}, {:.1} s, GPU-bound {:.0}%, CPU-bound {:.0}%, capped {:.0}%, card busy {:.0}%, hitches {}, per-second fps median {:.1} p25 {:.1} p5 {:.1}, draws median {:.0} p86 {:.0}, over {} draws {:.0}%, written {}",
                 s.avg_fps,
                 s.low1_fps,
                 s.low01_fps,
@@ -282,6 +337,13 @@ pub fn finish() {
                 s.cap_pct,
                 s.card_busy_pct,
                 s.hitches,
+                s.fps_1s_median,
+                s.fps_1s_p25,
+                s.fps_1s_p5,
+                s.draws_median,
+                s.draws_p86,
+                HEAVY_DRAWS,
+                s.heavy_pct,
                 done.json.as_deref().map_or_else(|| "nothing".to_owned(), |p| p.display().to_string()),
             );
         }
@@ -503,7 +565,7 @@ pub fn json(
     match s {
         Some(s) => {
             o.push_str("  \"summary\": {\n");
-            let fields: [(&str, String); 19] = [
+            let fields: [(&str, String); 25] = [
                 ("frames", s.frames.to_string()),
                 ("seconds", num(s.seconds)),
                 ("avg_fps", num(s.avg_fps)),
@@ -522,6 +584,12 @@ pub fn json(
                 ("cpu_wait_for_gpu_ms", num(s.wait_ms)),
                 ("draws_per_frame", num(s.draws)),
                 ("compiling_frames", s.compiling_frames.to_string()),
+                ("fps_1s_p5", num(s.fps_1s_p5)),
+                ("fps_1s_p25", num(s.fps_1s_p25)),
+                ("fps_1s_median", num(s.fps_1s_median)),
+                ("draws_median", num(s.draws_median)),
+                ("draws_p86", num(s.draws_p86)),
+                ("heavy_frames_pct", num(s.heavy_pct)),
                 ("valid", "true".to_owned()),
             ];
             for (i, (k, v)) in fields.iter().enumerate() {
@@ -576,7 +644,7 @@ fn report(run: Run, output: Option<(String, Option<String>)>, generation: String
     let summary = summarize(&run.samples);
     let (started, stamp) = utc(run.began_wall);
     let hash = settings_hash(&run.meta, &output, &generation);
-    let dir = crate::gpuprof::folder().join("benchmarks");
+    let dir = folder();
     let route = file_safe(&run.meta.route);
     let last_path = dir.join(format!("last-{route}.txt"));
     let previous = std::fs::read_to_string(&last_path).ok().and_then(|t| parse_previous(&t));
@@ -960,6 +1028,31 @@ mod tests {
         // Idle 250 * 4 + 750 * 0.5 = 1375 ms of 10400.
         assert!((s.card_busy_pct - (100.0 * (1.0 - 1375.0 / 10_400.0))).abs() < 0.01, "{}", s.card_busy_pct);
         assert!((s.prep_ms - 2.0).abs() < 1e-4 && (s.wait_ms - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn the_seconds_and_the_draws_are_summed_up_as_a_play_log_counts_them() {
+        // 10 s at 10 ms then 50 frames of 20 ms: 100 a second, then 50.
+        let mut at = 0.0;
+        let samples: Vec<Sample> = (0..1050)
+            .map(|i| {
+                let ms = if i < 1000 { 10.0 } else { 20.0 };
+                at += ms;
+                Sample { draws: if i % 10 == 0 { 9000 } else { 5000 }, ..sample(at, ms, 0.0, 0.0) }
+            })
+            .collect();
+        let per = per_second_fps(&samples);
+        assert_eq!(per.len(), 11);
+        assert!(per[..10].iter().all(|&f| f == 100.0), "{per:?}");
+        assert_eq!(per[10], 50.0);
+        let s = summarize(&samples).unwrap();
+        assert_eq!(s.fps_1s_median, 100.0);
+        // One second of eleven is slow: past the nearest-rank 5th percentile.
+        assert_eq!(s.fps_1s_p5, 100.0);
+        assert_eq!(s.fps_1s_p25, 100.0);
+        assert_eq!(s.draws_median, 5000.0);
+        assert_eq!(s.draws_p86, 5000.0);
+        assert!((s.heavy_pct - 10.0).abs() < 0.01, "{}", s.heavy_pct);
     }
 
     #[test]
