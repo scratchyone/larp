@@ -756,6 +756,14 @@ pub struct TimeStep {
     /// u32, its frame count the u32 after it), which the layer watches
     /// against the wall clock.
     pub game_time: usize,
+    /// `LARP_TIME_STEP=fixed`: whole instructions (offset, stock bytes, new
+    /// bytes of the same length) that make every clamped time set and the
+    /// camera's step exactly the nominal frame time, whatever the frame
+    /// took: each blend of the floor with the measured time becomes a move
+    /// of the floor, and the floors the timer takes without its nominal
+    /// switch (its minimum step, 1/3000 s once its init has run) read the
+    /// nominal frame time instead.
+    pub fixed: &'static [(usize, &'static [u8], &'static [u8])],
 }
 
 /// Game time over wall time for `game_ms` milliseconds of the title's game
@@ -2012,6 +2020,22 @@ const HOOKS: &[Hooks] = &[Hooks {
         nominal: 0x684_9844,
         min_step: 0x684_7660,
         game_time: 0xABB_EF40,
+        // In the step of the clamped time sets (+0x2226040, the game time
+        // set's at +0xabbef40 among them) and the camera's (in +0x22264d0).
+        fixed: &[
+            // vblendvps xmm0, xmm0, xmm4, xmm1 -> vmovaps xmm0, xmm4; nop
+            (0x222_606F, &[0xC4, 0xE3, 0x79, 0x4A, 0xC4, 0x10], &[0xC5, 0xF8, 0x28, 0xC4, 0x66, 0x90]),
+            // vmovss xmm3, [min step] -> vmovss xmm3, [nominal]
+            (0x222_609C, &[0xC5, 0xFA, 0x10, 0x1D, 0xBC, 0x15, 0x62, 0x04], &[0xC5, 0xFA, 0x10, 0x1D, 0xA0, 0x37, 0x62, 0x04]),
+            // vblendvps xmm0, xmm0, xmm3, xmm1 -> vmovaps xmm0, xmm3; nop
+            (0x222_60A9, &[0xC4, 0xE3, 0x79, 0x4A, 0xC3, 0x10], &[0xC5, 0xF8, 0x28, 0xC3, 0x66, 0x90]),
+            // vblendvps xmm2, xmm2, xmm1, xmm3 -> vmovaps xmm2, xmm1; nop
+            (0x222_6861, &[0xC4, 0xE3, 0x69, 0x4A, 0xD1, 0x30], &[0xC5, 0xF8, 0x28, 0xD1, 0x66, 0x90]),
+            // vmovss xmm1, [min step] -> vmovss xmm1, [nominal]
+            (0x222_6880, &[0xC5, 0xFA, 0x10, 0x0D, 0xD8, 0x0D, 0x62, 0x04], &[0xC5, 0xFA, 0x10, 0x0D, 0xBC, 0x2F, 0x62, 0x04]),
+            // vblendvps xmm2, xmm2, xmm1, xmm3 -> vmovaps xmm2, xmm1; nop
+            (0x222_688D, &[0xC4, 0xE3, 0x69, 0x4A, 0xD1, 0x30], &[0xC5, 0xF8, 0x28, 0xD1, 0x66, 0x90]),
+        ],
     }),
     frame_counts: &[
         // cmp eax, 1F5h; jae
@@ -2368,6 +2392,24 @@ mod tests {
             .and_then(|h| h.audio_mix_unlock)
             .expect("the build's entry");
         assert_eq!(p.patched(), Some([0x0F, 0x84, 0x32, 0x05, 0x00, 0x00]));
+    }
+
+    #[test]
+    fn the_fixed_step_patches_keep_lengths_and_aim_the_min_step_loads_at_the_nominal() {
+        let t = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93").and_then(|h| h.time_step).expect("1.0.2.1 has its timer");
+        assert_eq!(t.fixed.len(), 6);
+        for (rva, stock, new) in t.fixed {
+            assert_eq!(stock.len(), new.len(), "+{rva:#x}");
+            if stock.len() == VMOVSS_RIP_LEN {
+                let reg = (stock[3] >> 3) & 7;
+                assert_eq!(stock, &vmovss_rip(*rva, reg, t.min_step).unwrap(), "+{rva:#x} reads the minimum step");
+                assert_eq!(new, &vmovss_rip(*rva, reg, t.nominal).unwrap(), "+{rva:#x} reads the nominal");
+            } else {
+                // vblendvps (VEX3 4A) becomes vmovaps (VEX2 28) of its blended-in register, then a nop.
+                assert_eq!((stock[0], stock[3]), (0xC4, 0x4A), "+{rva:#x}");
+                assert_eq!((new[0], new[2], &new[4..]), (0xC5, 0x28, &[0x66u8, 0x90][..]), "+{rva:#x}");
+            }
+        }
     }
 
     #[test]

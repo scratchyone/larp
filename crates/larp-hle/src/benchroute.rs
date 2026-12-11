@@ -343,6 +343,67 @@ fn clear_around(at: (f32, f32, f32)) -> Step<()> {
     call(CLEAR_AREA, &[v[0], v[1], f(CLEAR_RADIUS), int(0)]).map(drop)
 }
 
+/// The title's global `std::mt19937` (1.0.2.1; seeded once from
+/// `std::random_device` at start-up, +0x415e794): its index (a u32, 624
+/// after seeding) then its 2 × 624 state words, read by +0x1cc3e30.
+const TWISTER: usize = 0x99F_D808;
+const TWISTER_N: usize = 624;
+
+/// The mersenne twister's state for `seed` (its own seeding).
+fn twister_state(seed: u32) -> [u32; TWISTER_N] {
+    let mut s = [0u32; TWISTER_N];
+    s[0] = seed;
+    for i in 1..TWISTER_N {
+        s[i] = 1_812_433_253u32
+            .wrapping_mul(s[i - 1] ^ (s[i - 1] >> 30))
+            .wrapping_add(i as u32);
+    }
+    s
+}
+
+/// With `LARP_BENCH_SEED`, as the flight's time starts: the random
+/// generators the title seeded at start-up are seeded again, so the draws
+/// loading made (more or fewer from boot to boot) do not carry into the
+/// flight: the C runtime's `rand` of this, the script, thread, and the
+/// global mersenne twister (its state written as its own seeding writes
+/// it, when its index is one it can hold).
+fn reseed_world(seed: u64) {
+    let mut bytes = [0u8; 8];
+    crate::modules::benchseed::stream(seed, "route start", 0, 0, &mut bytes);
+    let rand_seed = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let twister_seed = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    type Srand = extern "C" fn(u32);
+    if let Some(srand) = crate::host::function("ucrtbase.dll", "srand") {
+        // SAFETY: the host C runtime's `srand`, on this thread.
+        let srand: Srand = unsafe { std::mem::transmute::<usize, Srand>(srand) };
+        srand(rand_seed);
+    }
+    let base = BASE.load(Relaxed);
+    if base == 0 || TWISTER + 4 * (1 + 2 * TWISTER_N) > SIZE.load(Relaxed) {
+        return;
+    }
+    let at = base + TWISTER;
+    let Some(index) = read::<u32>(at as u64) else {
+        return;
+    };
+    if index as usize > 2 * TWISTER_N {
+        tracing::warn!(
+            index,
+            "bench route: the title's mersenne twister is not as expected; not seeded again"
+        );
+        return;
+    }
+    let state = twister_state(twister_seed);
+    // SAFETY: inside the mapped image's .data (checked above), the
+    // generator's own words, written as its seeding writes them.
+    unsafe {
+        for (i, w) in state.iter().enumerate() {
+            std::ptr::write_volatile((at + 4 + 4 * i) as *mut u32, *w);
+        }
+        std::ptr::write_volatile(at as *mut u32, TWISTER_N as u32);
+    }
+}
+
 /// `LARP_CAPTURE_BENCH_EVERY=<n>` (with `LARP_CAPTURE`): every nth game
 /// frame of the flight is saved as `frame-g<flight frame>.png`, the flight
 /// frame counted from the route's start, so boots whose loading took a
@@ -1741,6 +1802,14 @@ impl Flight {
         let rolling = elapsed < preroll();
         if !rolling && !self.rolled {
             self.rolled = true;
+            if let Some(seed) = crate::modules::benchseed::seed() {
+                reseed_world(seed);
+                tracing::info!(
+                    game_frame = frame,
+                    "bench route: {}: the title's random generators seeded again from the seed as the flight's time starts (the script thread's rand, the global mersenne twister)",
+                    scene.name
+                );
+            }
             if preroll() > 0.0 {
                 tracing::info!(
                     game_frame = frame,
@@ -2279,6 +2348,35 @@ mod tests {
         };
         assert_eq!(view_hash(&v), view_hash(&nudged));
         assert_ne!(view_hash(&v), view_hash(&moved));
+    }
+
+    #[test]
+    fn the_twister_is_seeded_as_std_mt19937_seeds_itself() {
+        // std::mt19937(5489)'s state[1] and state[623], and its first output
+        // after the first twist is 3499211612.
+        let mut s = twister_state(5489);
+        assert_eq!((s[0], s[1]), (5489, 1_301_868_182));
+        // The standard's check: the 10000th output of a default-seeded
+        // std::mt19937 is 4123659995.
+        let mut out = 0;
+        for k in 0..10_000 {
+            let i = k % TWISTER_N;
+            if i == 0 {
+                for j in 0..TWISTER_N {
+                    let y = (s[j] & 0x8000_0000) | (s[(j + 1) % TWISTER_N] & 0x7FFF_FFFF);
+                    s[j] = s[(j + 397) % TWISTER_N]
+                        ^ (y >> 1)
+                        ^ if y & 1 == 1 { 0x9908_B0DF } else { 0 };
+                }
+            }
+            let mut y = s[i];
+            y ^= y >> 11;
+            y ^= (y << 7) & 0x9D2C_5680;
+            y ^= (y << 15) & 0xEFC6_0000;
+            y ^= y >> 18;
+            out = y;
+        }
+        assert_eq!(out, 4_123_659_995);
     }
 
     #[test]

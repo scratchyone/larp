@@ -2638,7 +2638,45 @@ pub fn lod_scale(blake3_hex: &str, base: usize) {
 /// frame-rate cap (`stock`, the default until a 40/60 fps A/B verifies
 /// `measured`).
 fn time_step_measured(value: Option<&std::ffi::OsStr>) -> bool {
-    larp_core::switch::word_in("LARP_TIME_STEP", value, &["measured", "stock"]) == Some("measured")
+    larp_core::switch::word_in("LARP_TIME_STEP", value, &["measured", "stock", "fixed"]) == Some("measured")
+}
+
+/// `LARP_TIME_STEP=fixed`: every frame steps the world exactly one frame
+/// of the cap, whatever it took (for bench runs that must repeat).
+fn time_step_fixed(value: Option<&std::ffi::OsStr>) -> bool {
+    larp_core::switch::word_in("LARP_TIME_STEP", value, &["measured", "stock", "fixed"]) == Some("fixed")
+}
+
+/// Makes the title's step exactly one frame at its cap on every frame
+/// (`larp_game::hooks::TimeStep::fixed`): its world, animations, physics
+/// and population step the same on every boot whatever each frame took,
+/// and run slower than real time when frames are late. All the
+/// instructions, or none.
+fn time_step_fix(t: &larp_game::hooks::TimeStep, base: usize) {
+    let mut done: Vec<(usize, &[u8], &[u8])> = Vec::with_capacity(t.fixed.len());
+    for &(rva, stock, new) in t.fixed {
+        // SAFETY: the table is for this exact image (its hash), mapped at
+        // `base`, before any title code runs; each write checks the
+        // instruction's exact stock bytes and replaces it whole with one
+        // of the same length.
+        match unsafe { larp_loader::patch(base + rva, stock, new) } {
+            Ok(()) => done.push((rva, stock, new)),
+            Err(e) => {
+                for (rva, stock, new) in done.into_iter().rev() {
+                    // SAFETY: puts back the bytes written just above.
+                    if let Err(e) = unsafe { larp_loader::patch(base + rva, new, stock) } {
+                        panic!("time step: the instruction at title+{rva:#x} could not be put back: {e}");
+                    }
+                }
+                tracing::warn!("hook: time step: title+{rva:#x} not patched: {e}; the title's step is kept");
+                return;
+            }
+        }
+    }
+    tracing::info!(
+        "hook: time step: fixed, exactly one frame of the cap every frame, whatever it took (LARP_TIME_STEP=fixed; \
+         the world runs slower than real time when frames are late)"
+    );
 }
 
 /// Steps the title's world by the measured frame time at any frame rate
@@ -2653,6 +2691,13 @@ fn time_step_measured(value: Option<&std::ffi::OsStr>) -> bool {
 /// alone leaves the camera and the world on different clocks. Call before
 /// the title runs.
 pub fn time_step(blake3_hex: &str, base: usize) {
+    if time_step_fixed(std::env::var_os("LARP_TIME_STEP").as_deref()) {
+        match larp_game::hooks::hooks(blake3_hex).and_then(|h| h.time_step) {
+            Some(t) => time_step_fix(&t, base),
+            None => tracing::warn!("hook: none for this build (time step): the title steps at least one frame of its cap"),
+        }
+        return;
+    }
     if !time_step_measured(std::env::var_os("LARP_TIME_STEP").as_deref()) {
         tracing::info!(
             "hook: time step: the title's own, at least one frame of its frame-rate cap \
@@ -2852,6 +2897,9 @@ mod time_step_tests {
         assert!(!time_step_measured(Some(OsStr::new("STOCK"))));
         // Anything else: a warning, and the default.
         assert!(!time_step_measured(Some(OsStr::new("fast"))));
+        assert!(time_step_fixed(Some(OsStr::new("fixed"))));
+        assert!(!time_step_measured(Some(OsStr::new("fixed"))));
+        assert!(!time_step_fixed(None) && !time_step_fixed(Some(OsStr::new("measured"))));
     }
 }
 
