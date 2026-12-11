@@ -67,6 +67,8 @@ const BESPOKE: &[(&str, usize)] = &[
     ("crates/larp-gpu/src/asyncsplit.rs", 3),
     // Not switch reads: the benchmark results' JSON writes "off" and "true" as values.
     ("crates/larp-gpu/src/benchrec.rs", 2),
+    // LARP_SHADER_WARMUP is a word variable (full/start/off), parsed by its own match.
+    ("crates/larp-gpu/src/pipeline/make/warmup.rs", 1),
     ("crates/larp-gpu/src/byteviews.rs", 1),
     ("crates/larp-gpu/src/cardmem.rs", 24),
     ("crates/larp-gpu/src/constcheck.rs", 4),

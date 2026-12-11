@@ -115,6 +115,7 @@ pub(crate) fn structure_view(view: &crate::descriptor::View) -> Option<u64> {
 /// answer for the D3D12 inputs at `inputs` (`crate::rt`), or without host ray tracing the
 /// DLL's own.
 pub extern "system" fn prebuild(this: usize, inputs: *const u8, stream: *const u8, info: *mut u8) {
+    let _reset = crate::resetprof::time(crate::resetprof::Class::Bvh);
     let _zone = larp_tracy::zone!("ray tracing: the title asks a structure's sizes");
     match crate::rt::prebuild(inputs as u64, stream as u64) {
         Some(sizes) if !info.is_null() => {
@@ -135,6 +136,7 @@ pub extern "system" fn prebuild(this: usize, inputs: *const u8, stream: *const u
 /// In place of `XboxBvhBuilder::BuildRaytracingAccelerationStructureBatched2X(
 /// list, count, descs)`: the host structures alone.
 pub extern "system" fn build(_this: usize, list: usize, count: u32, descs: *const u8) {
+    let _reset = crate::resetprof::time(crate::resetprof::Class::Bvh);
     let _zone = larp_tracy::zone!("ray tracing: the title builds structures");
     crate::rt::built(list, count, descs);
 }

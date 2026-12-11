@@ -26,7 +26,7 @@ mod share;
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
 use larp_game::hooks::SettingsManager;
 use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
@@ -245,6 +245,31 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
         .map(Some)
 }
 
+/// A preset's value of a row as the row's pick: the title's own, or the
+/// choice of that text.
+fn preset_pick(def: &Setting, v: larp_game::presets::Value) -> Pick {
+    match v {
+        larp_game::presets::Value::Title => None,
+        larp_game::presets::Value::Text(t) => def.choices.iter().position(|c| c.text == t),
+    }
+}
+
+/// The preset the rows now match (its choice in the preset row), the one
+/// `prefer` names first if it does; none if they match none.
+fn matching_preset(s: &State, prefer: Option<f64>) -> Option<f64> {
+    let matches = |p: &larp_game::presets::Preset| {
+        s.opts.iter().all(|o| {
+            larp_game::presets::value_of(p, o.def.key).is_none_or(|v| o.env.is_some() || o.wanted == preset_pick(o.def, v))
+        })
+    };
+    let presets = larp_game::presets::PRESETS;
+    prefer
+        .and_then(larp_game::presets::by_value)
+        .filter(|p| matches(p))
+        .map(|_| prefer.unwrap_or_default())
+        .or_else(|| presets.iter().position(matches).map(|i| (i + 1) as f64))
+}
+
 /// The environment's value for `s`, if a variable fixes it.
 fn env(s: &Setting) -> Option<(String, f64)> {
     let var = s.env?;
@@ -337,6 +362,25 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "2" if s.target == Target::TextureDetail => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
+        // A preset by its text, or its number (0 custom).
+        Target::Preset => {
+            let t = text.trim();
+            s.choices
+                .iter()
+                .find(|c| c.text.eq_ignore_ascii_case(t))
+                .map(|c| c.value)
+                .or_else(|| t.parse::<f64>().ok().filter(|v| s.choices.iter().any(|c| c.value == *v)))
+        }
+        Target::AutoQuality => match text.trim().to_ascii_lowercase().as_str() {
+            "0" | "off" | "false" | "no" => Some(0.0),
+            "1" | "on" | "true" | "yes" => Some(1.0),
+            _ => None,
+        },
+        // The cap's (0, "frame cap", "cap"), or any frame rate from 15 to 240.
+        Target::AutoQualityTarget => match text.trim() {
+            t if t.eq_ignore_ascii_case("frame cap") || t.eq_ignore_ascii_case("cap") || t == "0" => Some(0.0),
+            t => t.parse::<f64>().ok().filter(|v| (15.0..=240.0).contains(v)),
+        },
         Target::NvapiCvv => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" | "no" => Some(0.0),
             "1" | "on" | "true" | "yes" => Some(1.0),
@@ -398,6 +442,9 @@ fn env_values(s: &Setting) -> String {
         Target::FirstPerson => format!("{}, or 0 or 1", names()),
         Target::NvapiCvv => "on, off, 1, 0, true, false, yes, no".to_owned(),
         Target::Language => format!("auto, system, {}", names()),
+        Target::AutoQuality => "on, off, 1, 0, true, false, yes, no".to_owned(),
+        Target::AutoQualityTarget => format!("{}, cap, 0, or a frame rate from 15 to 240", names()),
+        Target::Preset => format!("{}, or its number (0 custom)", names()),
     }
 }
 
@@ -427,6 +474,9 @@ fn ours(target: Target, value: Option<f64>) {
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::NvapiCvv => larp_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
+        Target::AutoQuality => crate::autoq::set_on(value == Some(1.0)),
+        Target::AutoQualityTarget => crate::autoq::set_target(value.unwrap_or(0.0)),
+        Target::Preset => {}
         Target::Language => {
             const LANG_TAGS: [&str; 11] =
                 ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "es", "pt-BR", "ru", "it"];
@@ -440,7 +490,7 @@ fn ours(target: Target, value: Option<f64>) {
     }
 }
 
-fn display_choice(target: Target, text: &str) -> String {
+pub fn display_choice(target: Target, text: &str) -> String {
     if target == Target::Language {
         return larp_core::i18n::language_name(text).unwrap_or(text).to_owned();
     }
@@ -464,6 +514,8 @@ fn display_choice(target: Target, text: &str) -> String {
         "1 level down" => Some("menu.choice.1_level_down"),
         "2 levels down" => Some("menu.choice.2_levels_down"),
         "auto" => Some("menu.choice.auto"),
+        "daily" => Some("menu.choice.daily"),
+        "frame cap" => Some("menu.choice.frame_cap"),
         _ => None,
     };
     key.map_or_else(|| text.to_owned(), |k| larp_core::i18n::text(k).to_owned())
@@ -484,11 +536,18 @@ fn ours_status(target: Target) -> String {
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::NvapiCvv => larp_gpu::nvapi::status(),
+        Target::AutoQuality | Target::AutoQualityTarget => crate::autoq::status(),
+        Target::Preset => String::new(),
         Target::Language | Target::FirstPerson | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
     }
 }
 
 pub use extra::{env_chooses, set_by_menu, shader_heap_is};
+
+/// When a change of an option reaches the picture, as F10 says it (localised).
+pub fn effect_text(when: larp_game::settings::When) -> String {
+    file::when_localized(when)
+}
 
 /// The menu's own file beside the settings file (`menu::menu_file`).
 fn menu_path(settings: &Path) -> PathBuf {
@@ -873,6 +932,21 @@ pub fn load(path: PathBuf) {
             ),
         }
     }
+    // `LARP_GRAPHICS_PRESET`: the preset's rows for this run (the file
+    // keeps its own), each but those a variable of their own fixes.
+    if let Some(p) = opts
+        .iter()
+        .find(|o| o.def.target == Target::Preset)
+        .and_then(|o| o.env.as_ref())
+        .and_then(|(_, v)| larp_game::presets::by_value(*v))
+    {
+        for o in opts.iter_mut().filter(|o| o.env.is_none()) {
+            if let Some(v) = larp_game::presets::value_of(p, o.def.key) {
+                o.wanted = preset_pick(o.def, v);
+            }
+        }
+        println!("settings       LARP_GRAPHICS_PRESET: the {} preset's rows for this run", p.label);
+    }
     for o in &mut opts {
         o.running = o.wanted;
         if o.def.target != Target::Language || o.written().is_some() {
@@ -972,6 +1046,63 @@ pub fn hooked(manager: &'static SettingsManager, live: bool) {
 /// scale's hold in it) runs every frame.
 pub fn live() -> bool {
     LIVE.load(Ordering::Relaxed)
+}
+
+/// Number of selectable values for `key` (`0` = default, `1..=choices.len()`
+/// = explicit choices), or `None` if `key` is unknown.
+pub fn setting_choice_count(key: &str) -> Option<usize> {
+    let def = SETTINGS.iter().find(|s| s.key == key)?;
+    Some(def.choices.len() + 1)
+}
+
+/// Current selected choice index for `key` (`0` = default, `1..=len` = explicit
+/// choice), or `None` if settings are not loaded or `key` is unknown.
+pub fn get_setting_choice(key: &str) -> Option<usize> {
+    let guard = state();
+    let s = guard.as_ref()?;
+    let opt = s.opts.iter().find(|o| o.def.key == key)?;
+    // A row an environment variable fixes shows that variable's value, as F10 does.
+    if let Some((_, value)) = &opt.env {
+        return Some(opt.def.choices.iter().position(|c| c.value == *value).map_or(0, |i| i + 1));
+    }
+    Some(match opt.wanted {
+        None => 0,
+        Some(i) => i + 1,
+    })
+}
+
+/// Whether an environment variable fixes `key` for this run: F10 refuses to
+/// change such a row, and so does [`set_setting_choice`].
+pub fn setting_locked(key: &str) -> bool {
+    let guard = state();
+    guard
+        .as_ref()
+        .and_then(|s| s.opts.iter().find(|o| o.def.key == key))
+        .is_some_and(|o| o.env.is_some())
+}
+
+/// Applies and persists a choice index (`0` = default, `1..=len` = explicit
+/// choice) for `key` through the existing `settings.ini` persistence and live
+/// apply path. Returns `false` if `key` is unknown, settings are not loaded,
+/// or `idx` is out of range.
+pub fn set_setting_choice(key: &str, idx: usize) -> bool {
+    let mut guard = state();
+    let Some(s) = guard.as_mut() else {
+        return false;
+    };
+    let Some(pos) = s.opts.iter().position(|o| o.def.key == key) else {
+        return false;
+    };
+    if s.opts[pos].env.is_some() {
+        return false;
+    }
+    let max_idx = s.opts[pos].def.choices.len();
+    if idx > max_idx {
+        return false;
+    }
+    let pick = if idx == 0 { None } else { Some(idx - 1) };
+    menu::change(s, pos, pick);
+    true
 }
 
 /// Where the title keeps its world LOD scale, in the image
@@ -1185,6 +1316,9 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
+            | Target::AutoQuality
+            | Target::AutoQualityTarget
+            | Target::Preset
             | Target::Language => None,
         }
     }
@@ -1234,6 +1368,9 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
+            | Target::AutoQuality
+            | Target::AutoQualityTarget
+            | Target::Preset
             | Target::Language => {}
         }
     }
@@ -1268,8 +1405,14 @@ pub unsafe fn applying(block: *mut u8) {
     let mut ours = Vec::new();
     let mut own = Vec::new();
     for o in &mut s.opts {
+        // A value auto quality gives now, over the player's.
+        let auto = match o.def.target {
+            Target::Field { at, .. } => crate::autoq::field_value(at),
+            _ => None,
+        };
+        let written = auto.or_else(|| o.written());
         if o.def.key == LOD_KEY {
-            lod_want(o.written());
+            lod_want(written);
         }
         // SAFETY: the caller's block.
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
@@ -1278,7 +1421,7 @@ pub unsafe fn applying(block: *mut u8) {
         if first {
             own.push((o.def.key, o.number(was)));
         }
-        match o.written() {
+        match written {
             None => o.title = Some(was),
             Some(v) => {
                 if first {
@@ -1343,6 +1486,41 @@ pub unsafe fn updating(manager: usize) {
     unsafe { count::entered(manager) };
 }
 
+/// Block fields auto quality gives the title at the manager's next set.
+static AUTO_GIVES: Mutex<Vec<(usize, Kind, f64)>> = Mutex::new(Vec::new());
+
+/// Auto quality's frame (`crate::autoq::tick`): what it gives the title
+/// goes the way a change of the menu goes. A block field waits in
+/// [`AUTO_GIVES`] for the manager's set below; the render scale goes to the
+/// upscaler, which asks the title for its frame reset; the LOD scale is
+/// also held ([`lod_want`]).
+fn auto_quality() {
+    use larp_game::autoq::Place;
+    let gives = {
+        let guard = state();
+        let Some(s) = guard.as_ref() else { return };
+        let player = |key: &str| s.opts.iter().find(|o| o.def.key == key).and_then(|o| o.written().or(o.title));
+        crate::autoq::tick(player, menu_open())
+    };
+    if gives.is_empty() {
+        return;
+    }
+    let mut fields = AUTO_GIVES.lock().unwrap_or_else(|e| e.into_inner());
+    for g in gives {
+        match crate::autoq::knob(g.knob) {
+            (_, Place::UpscalerScale) => larp_gpu::dlss::ask_scale(g.value),
+            (key, Place::Field { at, kind }) => {
+                if key == LOD_KEY {
+                    lod_want(Some(g.value));
+                }
+                fields.retain(|f| f.0 != at);
+                fields.push((at, kind, g.value));
+            }
+        }
+    }
+    QUEUED.store(true, Ordering::Release);
+}
+
 /// At the entry of `frame_settings_mgr_needs_update(manager)`: a change
 /// waiting to take effect in this run goes to the manager's set in a copy
 /// of its current block, unless the manager holds a pending or a
@@ -1369,8 +1547,11 @@ pub unsafe fn updating(manager: usize) {
 /// update's condition.
 pub unsafe fn asking(manager: usize) {
     lod_scale_once();
+    auto_quality();
     #[cfg(feature = "diagnostics")]
     count::asked();
+    // SAFETY: the caller's.
+    unsafe { photo_scaling_give(manager) };
     if !QUEUED.load(Ordering::Acquire) {
         return;
     }
@@ -1398,6 +1579,11 @@ pub unsafe fn asking(manager: usize) {
         std::ptr::copy_nonoverlapping((manager + m.current_at) as *const u8, block, BLOCK_SIZE)
     };
     let mut given = Vec::new();
+    for (at, kind, v) in AUTO_GIVES.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
+        // SAFETY: our copy, BLOCK_SIZE bytes.
+        unsafe { put(block, Target::Field { at, kind }, v) };
+        given.push(format!("auto {at:#x}={v}"));
+    }
     for o in &mut s.opts {
         let Some(pick) = o.queued.take() else {
             continue;
@@ -1438,6 +1624,87 @@ pub unsafe fn asking(manager: usize) {
         }
     );
     drop(copy);
+}
+
+/// The title's scaling mode a photo asks for ([`photo_scaling`]): a mode,
+/// [`PHOTO_RESTORE`], or [`PHOTO_NONE`] when nothing waits.
+static PHOTO_WANT: AtomicI32 = AtomicI32::new(PHOTO_NONE);
+/// The mode the title had before a photo's, while a photo's holds.
+static PHOTO_BEFORE: AtomicI32 = AtomicI32::new(PHOTO_NONE);
+/// Changes of the scaling mode for photos the manager has taken.
+static PHOTO_GIVEN: AtomicU32 = AtomicU32::new(0);
+const PHOTO_NONE: i32 = -1;
+const PHOTO_RESTORE: i32 = -2;
+
+/// For a supersampled photo (`modules::screenshots`): `Some(mode)` gives the
+/// title's render-scale mode `mode` (`advancedGraphics.scalingMode`; 11 to
+/// 15 render above the output size) at the next frame, `None` gives back
+/// the mode it had. Not saved: the settings file and the menu keep theirs.
+/// A field of the title's restart list, so the title takes it at a frame
+/// reset it asks for itself.
+pub fn photo_scaling(mode: Option<i32>) {
+    PHOTO_WANT.store(mode.unwrap_or(PHOTO_RESTORE), Ordering::Release);
+}
+
+/// How many photo scaling changes the title's manager has taken.
+pub fn photo_scalings_given() -> u32 {
+    PHOTO_GIVEN.load(Ordering::Acquire)
+}
+
+/// [`asking`]'s part for [`photo_scaling`]: the change goes to the manager's
+/// set in a copy of its current block, unless it holds a block of its own.
+///
+/// # Safety
+/// As [`asking`].
+unsafe fn photo_scaling_give(manager: usize) {
+    if PHOTO_WANT.load(Ordering::Acquire) == PHOTO_NONE {
+        return;
+    }
+    let Some(m) = state().as_ref().and_then(|s| s.manager) else { return };
+    let Some(Target::Field { at, kind }) = SETTINGS.iter().find(|s| s.key == "scaling_mode").map(|s| s.target) else {
+        return;
+    };
+    // SAFETY: the manager's flag bytes (the caller; offsets of the table).
+    let busy = unsafe {
+        ((manager + m.pending_flag_at) as *const u8).read() != 0
+            || ((manager + m.restart_flag_at) as *const u8).read() != 0
+    };
+    if busy {
+        return;
+    }
+    let want = PHOTO_WANT.swap(PHOTO_NONE, Ordering::AcqRel);
+    let mut copy = vec![0u128; BLOCK_SIZE.div_ceil(16)];
+    let block = copy.as_mut_ptr().cast::<u8>();
+    // SAFETY: the manager's current block, BLOCK_SIZE bytes, into our copy.
+    let had = unsafe {
+        std::ptr::copy_nonoverlapping((manager + m.current_at) as *const u8, block, BLOCK_SIZE);
+        read(block, at, kind) as i32
+    };
+    let mode = match want {
+        PHOTO_RESTORE => match PHOTO_BEFORE.swap(PHOTO_NONE, Ordering::AcqRel) {
+            PHOTO_NONE => return,
+            before => before,
+        },
+        mode => {
+            let _ = PHOTO_BEFORE.compare_exchange(PHOTO_NONE, had, Ordering::AcqRel, Ordering::Acquire);
+            mode
+        }
+    };
+    if mode == had {
+        PHOTO_GIVEN.fetch_add(1, Ordering::AcqRel);
+        return;
+    }
+    // SAFETY: our copy; the manager's set as in [`asking`].
+    let changed = unsafe {
+        write(block, at, kind, f64::from(mode));
+        let vtable = *(manager as *const usize);
+        let set: extern "system" fn(usize, usize) -> u8 =
+            std::mem::transmute(*((vtable + m.set_slot) as *const usize));
+        set(manager, block as usize)
+    };
+    drop(copy);
+    PHOTO_GIVEN.fetch_add(1, Ordering::AcqRel);
+    tracing::info!(from = had, to = mode, took = changed & 1 != 0, "photo: the title's scaling mode given for a photo");
 }
 
 /// Resolves the legacy UI surface size (`+0x63C/+0x640`) for sub-4K outputs.
@@ -1543,8 +1810,11 @@ mod tests {
     /// ours goes in); an explicit 0, 1 or 2 is written over it. Either way
     /// the title's value is read first. The only test of this module that
     /// sets [`super::STATE`].
+    static STATE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn taa_at_default_leaves_the_titles_value_untouched() {
+        let _test_guard = STATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let taa = SETTINGS
             .iter()
             .find(|s| s.key == "taa")
@@ -1764,6 +2034,116 @@ mod tests {
         assert_eq!(shadow_med.display_text(None), "游戏原值 (中)");
         assert_eq!(blur_on.display_text(None), "游戏原值 (开)");
         assert_eq!(ssro_four.display_text(None), "游戏原值 (4)");
+    }
+
+    #[test]
+    fn setting_choice_round_trips_and_persists_to_file() {
+        let _test_guard = STATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!(
+            "larp-settings-choice-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("settings.ini");
+        let _ = std::fs::remove_file(&path);
+
+        let def = SETTINGS
+            .iter()
+            .find(|s| s.key == "motion_blur")
+            .expect("motion_blur exists");
+        assert_eq!(super::setting_choice_count("motion_blur"), Some(def.choices.len() + 1));
+        assert_eq!(super::setting_choice_count("no_such_setting"), None);
+
+        *state() = Some(State {
+            path: path.clone(),
+            file: file::File::parse(""),
+            opts: vec![Opt {
+                def,
+                wanted: None,
+                running: None,
+                queued: None,
+                title: None,
+                env: None,
+            }],
+            menu: menu::Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        });
+
+        assert_eq!(super::get_setting_choice("motion_blur"), Some(0));
+        // Index 1 = "off", index 2 = "on", index 3 = out of range.
+        assert!(super::set_setting_choice("motion_blur", 1));
+        assert_eq!(super::get_setting_choice("motion_blur"), Some(1));
+        assert!(!super::set_setting_choice("motion_blur", def.choices.len() + 1));
+        assert_eq!(super::get_setting_choice("motion_blur"), Some(1));
+
+        // Verify persisted on disk and reloads to the same value (writes go
+        // through the background saver on this base).
+        crate::settings::flush_saves();
+        let disk = std::fs::read_to_string(&path).expect("settings.ini written");
+        let parsed = file::File::parse(&disk);
+        let val = parsed
+            .entries()
+            .find(|e| e.key == "motion_blur")
+            .map(|e| e.value);
+        assert_eq!(val, Some("off"));
+
+        // Reset back to default (0) and confirm persistence updates.
+        assert!(super::set_setting_choice("motion_blur", 0));
+        assert_eq!(super::get_setting_choice("motion_blur"), Some(0));
+        crate::settings::flush_saves();
+        let disk2 = std::fs::read_to_string(&path).expect("settings.ini rewritten");
+        let parsed2 = file::File::parse(&disk2);
+        let val2 = parsed2
+            .entries()
+            .find(|e| e.key == "motion_blur")
+            .map(|e| e.value);
+        assert_eq!(val2, Some("default"));
+
+        let _ = state().take();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A row an environment variable fixes, as the native settings rows see
+    /// it: the variable's value, locked, and a change refused without a
+    /// write to `settings.ini` (F10 refuses it the same way).
+    #[test]
+    fn an_env_fixed_setting_shows_the_env_value_and_refuses_changes() {
+        let _test_guard = STATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("larp-settings-env-lock-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("settings.ini");
+        let _ = std::fs::remove_file(&path);
+        let def = SETTINGS.iter().find(|s| s.key == "frame_rate").expect("frame_rate exists");
+        let sixty = def.choices.iter().position(|c| c.value == 60.0).expect("60 is offered");
+        *state() = Some(State {
+            path: path.clone(),
+            file: file::File::parse(""),
+            opts: vec![Opt {
+                def,
+                wanted: Some(0),
+                running: Some(0),
+                queued: None,
+                title: None,
+                env: Some(("60".to_owned(), 60.0)),
+            }],
+            menu: menu::Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        });
+        assert!(super::setting_locked("frame_rate"));
+        assert_eq!(super::get_setting_choice("frame_rate"), Some(sixty + 1));
+        assert!(!super::set_setting_choice("frame_rate", 1));
+        assert!(!super::set_setting_choice("frame_rate", 0));
+        assert_eq!(super::get_setting_choice("frame_rate"), Some(sixty + 1));
+        crate::settings::flush_saves();
+        assert!(!path.exists(), "a refused change wrote settings.ini");
+        assert_eq!(state().as_ref().map(|s| s.opts[0].wanted), Some(Some(0)));
+        assert!(!super::setting_locked("no_such_setting"));
+        let _ = state().take();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

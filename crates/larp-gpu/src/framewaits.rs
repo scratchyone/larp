@@ -291,6 +291,7 @@ thread_local! {
 /// milliseconds asked for. A `Sleep(0)` poll that no yield answers parks
 /// instead after [`SPIN0_FREE`] yields ([`Spin0`]) unless `LARP_SPIN_PARK=0`.
 pub fn title_sleep(at: usize, ms: u32, sleep: impl FnOnce(u32)) {
+    let _reset = crate::resetprof::time(crate::resetprof::Class::Wait);
     let park_enabled = ms == 0 && crate::perf_flags::opt_spin_park();
     let asked = if park_enabled {
         let entry = Instant::now();

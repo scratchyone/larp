@@ -682,6 +682,9 @@ fn act_on(s: &mut State, act: u32) {
             Some(var) => {
                 s.menu.note = Some(larp_core::i18n::format("menu.note.fixed_by_env", &[&var]));
             }
+            None if crate::autoq::on() && larp_game::settings::driven_by_auto(s.opts[o].def.key) => {
+                s.menu.note = Some(format!("Auto quality drives this now: {}", crate::autoq::status()));
+            }
             None => s.menu.edit = Some(index(s.opts[o].wanted)),
         }
     } else if act & BACK != 0 {
@@ -932,8 +935,64 @@ fn act_on_controls(s: &mut State, act: u32) {
 }
 
 /// The file's value of option `o` becomes `to`: written to the file at
-/// once, and given to the title at once or at the next start.
+/// once, and given to the title at once or at the next start. The graphics
+/// preset sets each of its rows so ([`apply_preset`]); a row of a preset
+/// changed by itself makes the preset row show custom.
 pub(super) fn change(s: &mut State, o: usize, to: Pick) {
+    change_one(s, o, to);
+    let def = s.opts[o].def;
+    if def.target == Target::Preset {
+        if let Some(p) = to.and_then(|i| larp_game::presets::by_value(def.choices[i].value)) {
+            apply_preset(s, p);
+        }
+    } else if larp_game::presets::in_preset(def.key) {
+        follow_preset(s);
+    }
+}
+
+/// Every row of preset `p` to its value, each through [`change_one`]: one
+/// copy of the block to the title's settings manager at its next ask, so
+/// one frame reset for all the rows of its restart list. Rows a variable
+/// fixes keep the variable's value.
+fn apply_preset(s: &mut State, p: &larp_game::presets::Preset) {
+    let mut fixed = Vec::new();
+    for o in 0..s.opts.len() {
+        let def = s.opts[o].def;
+        let Some(v) = larp_game::presets::value_of(p, def.key) else { continue };
+        if s.opts[o].env.is_some() {
+            fixed.push(def.key);
+            continue;
+        }
+        change_one(s, o, super::preset_pick(def, v));
+    }
+    println!(
+        "settings       preset {}: its rows given{}",
+        p.label,
+        if fixed.is_empty() { String::new() } else { format!("; fixed by variables, kept: {}", fixed.join(", ")) }
+    );
+}
+
+/// After a row of a preset changed: the preset row shows the preset the
+/// rows match, else custom (kept in the file, nothing given to the title).
+fn follow_preset(s: &mut State) {
+    let Some(p) = s.opts.iter().position(|o| o.def.target == Target::Preset) else { return };
+    if s.opts[p].env.is_some() {
+        return;
+    }
+    let def = s.opts[p].def;
+    let was = s.opts[p].wanted.map(|i| def.choices[i].value);
+    let now = super::matching_preset(s, was).unwrap_or(0.0);
+    let pick = def.choices.iter().position(|c| c.value == now);
+    if s.opts[p].wanted != pick {
+        s.opts[p].wanted = pick;
+        s.opts[p].running = pick;
+        let text = pick.map_or("default", |i| def.choices[i].text);
+        s.file.set(def.key, text, def.page);
+        super::saves::later(&s.path, s.file.text());
+    }
+}
+
+fn change_one(s: &mut State, o: usize, to: Pick) {
     let opt = &mut s.opts[o];
     if opt.wanted == to {
         return;

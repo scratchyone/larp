@@ -405,6 +405,64 @@ pub struct UpscalerMode {
     /// Offset in the image of `g_frame_reset_request`, the byte the
     /// title's settings set to 1 to have the frame reset run.
     pub reset_request: usize,
+    /// Offset in the image of the render size the frame reset sets
+    /// (`g_render_width`, `g_render_height` 4 bytes after it, both `u32`):
+    /// one writer, `frame_render_size_set` under `reset_sizes`.
+    pub render_size_at: usize,
+}
+
+/// `LARP_PRESET_DUMP` (`apps/larp` `preset_dump`): the boot's overlay of
+/// the platform's settings preset and the title's preset apply.
+#[derive(Debug, Clone, Copy)]
+pub struct PresetDump {
+    /// `frame_settings_overlay_platform_preset_q(manager, block) -> u32`:
+    /// the key by platform tier (`0xbeefbabe` Series X, `0xdeadbeef`
+    /// Series S) written at block+0x6F0, then the preset apply with it.
+    pub overlay: Function,
+    /// `frame_settings_mgr_apply_preset(manager, key, block) -> u32`, the
+    /// manager's vt+0xE8: the entry of `platform:/data/settings/presets.zmt`
+    /// under `key` loaded over `block` by the parser.
+    pub apply: Function,
+    /// Offset in the manager of the presets' hash map (group count, then
+    /// the groups' address at +8).
+    pub map_at: usize,
+}
+
+/// `LARP_DRS_DIAG` (`larp_gpu::drsdiag`): the title's render size and the
+/// refresh of its render phases' viewports from it.
+#[derive(Debug, Clone, Copy)]
+pub struct DrsDiag {
+    /// Offset in the image of `g_frame_render_size` (two `u32`s, width then
+    /// height), written only by `frame_set_output_render_size_q` in the
+    /// frame reset.
+    pub render_size: usize,
+    /// `frame_phase_viewports_refresh_q()`: for every render phase, its
+    /// viewport set to (0, 0) and the render or the output size (by the
+    /// phase), the viewport's derived constants with it; the body of the
+    /// frame reset's callback that does this, taking nothing.
+    pub refresh: Function,
+}
+
+/// `LARP_RESET_PROFILE` (`larp_gpu::resetprof`): the title's frame reset,
+/// its callbacks timed one by one.
+#[derive(Debug, Clone, Copy)]
+pub struct FrameReset {
+    /// `frame_reset_run_q(manager)`, the reset manager's virtual +0x80: when
+    /// the reset is asked for, the pre-step (if the pool flag is set), every
+    /// registered callback in order through its delegate's invoker
+    /// (`call [entry+0x18]` with the entry in rcx), then the post-step.
+    pub run: Function,
+    /// `frame_reset_pre_q()`: the pools' items released before the
+    /// callbacks (only with the pool flag).
+    pub pre: Function,
+    /// `frame_reset_post_q()`: the pools rebuilt after the callbacks (only
+    /// with the pool flag); also called outside the reset.
+    pub post: Function,
+    /// Offset in the image of the callbacks' count (`i32`).
+    pub count: usize,
+    /// Offset in the image of the first callback's delegate (32 bytes
+    /// each: +0 the function, +0x18 the invoker).
+    pub entries: usize,
 }
 
 /// The textures the card writes and the title's CPU reads by address
@@ -1436,6 +1494,59 @@ pub struct FenceWait {
     pub default_compare: usize,
 }
 
+/// Native Settings -> Display menu hook (`apps/larp` `display_menu.rs`):
+/// surfaces larp's own Display settings (`settings.ini`) in the title's
+/// native Display tab using its own toggle/stepper widgets and item pool.
+#[derive(Debug, Clone, Copy)]
+pub struct DisplayMenu {
+    /// `CSettingsList::LoadCategory(list, *tab_id)`: populates the groups
+    /// and items of a Settings tab.
+    pub load_category: Function,
+    /// `CTextDatabase::Lookup(ctx, hash, flag) -> *const c_char`: resolves
+    /// GXT2 text hashes for UI labels and descriptions.
+    pub text_lookup: Function,
+    /// `CSettingsList::FindOrCreateGroup(list, &[group_hash, 0]) -> group`.
+    pub find_or_create_group: usize,
+    /// `CSettingsItem::NotifyInt(field_ptr, new_val, ctx, prop_hash)`: updates
+    /// an integer/hash property and notifies Scaleform when its value changes.
+    pub notify_int: usize,
+    /// Posts a `PAUSE_PAGE_SETTINGS` (`0x7241_7E17`) refresh event so the UI
+    /// runs `Sync(this, ctx)` immediately after an option changes.
+    pub post_settings_sync: usize,
+    /// `CSettingsList::CountVisibleRows(list, &mut vis_items) -> total_rows`.
+    pub count_visible_rows: usize,
+    /// `CSettingsList::SetRowCount(list, rows)`.
+    pub set_row_count: usize,
+    /// Updates the UI observable item count at `list + 0x228`.
+    pub set_observable_count: usize,
+    /// Grows a group's item pointer array when full.
+    pub grow_item_array: usize,
+    /// Global pointer to the title's `CSettingsItem` pool.
+    pub item_pool: usize,
+    /// Registers a newly allocated item slot with the pool tracker.
+    pub pool_register_alloc: usize,
+    /// Base interface vtables copied onto synthesized `CSettingsItem` slots.
+    pub vt_iface1: usize,
+    pub vt_iface2: usize,
+    /// Native boolean toggle item main and inner vtables.
+    pub vt_toggle_main: usize,
+    pub vt_toggle_inner: usize,
+    /// Native integer stepper item main and inner vtables.
+    pub vt_int_main: usize,
+    pub vt_int_inner: usize,
+    /// Tab ID hash for `Settings -> Display`.
+    pub display_tab_id: u32,
+    /// The settings app's tab list builder (`provider`): clears the tabs and
+    /// adds the title's own, one `add_category` each.
+    pub build_categories: Function,
+    /// `AddCategory(provider, &id, key, label_hash, layout)`.
+    pub add_category: usize,
+    /// The `DEFAULT` tab layout (`joaat("default")`).
+    pub category_layout_default: u32,
+    /// UI template hash (`+0x34`) for native boolean toggles.
+    pub toggle_type_hash: u32,
+}
+
 /// The hooks of one build.
 #[derive(Debug, Clone, Copy)]
 pub struct Hooks {
@@ -1469,6 +1580,9 @@ pub struct Hooks {
     pub descriptor_tables: Option<DescriptorTables>,
     pub wcheap: Option<WcHeapWrites>,
     pub upscaler_mode: Option<UpscalerMode>,
+    pub drs_diag: Option<DrsDiag>,
+    pub preset_dump: Option<PresetDump>,
+    pub frame_reset: Option<FrameReset>,
     pub capacities: Option<Capacities>,
     /// The title's 16-bit range allocator: its slot ensure wrapped in the
     /// allocator's own lock, and its free-node check made to reject the -1
@@ -1516,6 +1630,7 @@ pub struct Hooks {
     /// `stream_band`).
     pub stream_band: Option<Function>,
     pub settings: Option<SettingsManager>,
+    pub display_menu: Option<DisplayMenu>,
     /// The title's world LOD scale and the metres global beside it, which
     /// the layer's `lod_scale` option holds (`apps/larp` `hooks.rs`
     /// `lod_scale`).
@@ -1947,6 +2062,50 @@ const HOOKS: &[Hooks] = &[Hooks {
         head_a: 0x908_F030,
         head_b: 0x908_F032,
     }),
+    preset_dump: Some(PresetDump {
+        // push rsi; push rdi; sub rsp, 28h.
+        overlay: Function { rva: 0x5B5_6BC0, entry: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x28], rip_relative: &[] },
+        // push r15; push r14; push rsi; push rdi; push rbp; push rbx; sub rsp, 48h
+        // (compared only: called, not detoured).
+        apply: Function {
+            rva: 0x1D7_04F0,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x48],
+            rip_relative: &[],
+        },
+        map_at: 0x2470,
+    }),
+    drs_diag: Some(DrsDiag {
+        render_size: 0x99F_ECF8,
+        // push r15; push r14; push r12; push rsi; push rdi; push rbx; sub rsp, 78h
+        // (compared only: the function is called, not detoured).
+        refresh: Function {
+            rva: 0x323_90D0,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x78],
+            rip_relative: &[],
+        },
+    }),
+    frame_reset: Some(FrameReset {
+        // push r15; push r14; push r12; push rsi; push rdi; push rbx; sub rsp, 28h.
+        run: Function {
+            rva: 0x247_3560,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x28],
+            rip_relative: &[],
+        },
+        // push r14; push rsi; push rdi; push rbx; sub rsp, 28h.
+        pre: Function {
+            rva: 0x247_3690,
+            entry: &[0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x28],
+            rip_relative: &[],
+        },
+        // push rbp; push r15; push r14; push r13; push r12; push rsi; push rdi; push rbx; sub rsp, 38h.
+        post: Function {
+            rva: 0x247_3850,
+            entry: &[0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x38],
+            rip_relative: &[],
+        },
+        count: 0x75D_DC1C,
+        entries: 0x75D_DC20,
+    }),
     upscaler_mode: Some(UpscalerMode {
         pick: Function {
             rva: 0x7E_93F0,
@@ -1969,6 +2128,7 @@ const HOOKS: &[Hooks] = &[Hooks {
             rip_relative: &[],
         },
         reset_request: 0x75D_E420,
+        render_size_at: 0x99F_ECF8,
     }),
     // sub rsp, 28h; mov dl, 1.
     bvh_alloc: Some(Function { rva: 0x56A_BF90, entry: &[0x48, 0x83, 0xEC, 0x28, 0xB2, 0x01], rip_relative: &[] }),
@@ -2000,6 +2160,48 @@ const HOOKS: &[Hooks] = &[Hooks {
         pending_flag_at: 0x2488,
         restart_flag_at: 0x248B,
         set_slot: 0x40,
+    }),
+    display_menu: Some(DisplayMenu {
+        load_category: Function {
+            rva: 0x0239_D470,
+            // push r15..rbx; sub rsp, 1B8h.
+            entry: &[
+                0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48,
+                0x81, 0xEC, 0xB8, 0x01, 0x00, 0x00,
+            ],
+            rip_relative: &[],
+        },
+        text_lookup: Function {
+            rva: 0x0375_D280,
+            // push rsi, rdi, rbx; sub rsp, 40h; xor r9d, r9d; xor esi, esi.
+            entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x40, 0x45, 0x31, 0xC9, 0x31, 0xF6],
+            rip_relative: &[],
+        },
+        find_or_create_group: 0x0239_E120,
+        notify_int: 0x023A_38E0,
+        post_settings_sync: 0x023A_3420,
+        count_visible_rows: 0x0239_E0A0,
+        set_row_count: 0x0230_F020,
+        set_observable_count: 0x05A0_ECA0,
+        grow_item_array: 0x022B_E480,
+        item_pool: 0x0752_77B8,
+        pool_register_alloc: 0x0004_C030,
+        vt_iface1: 0x061C_5DF0,
+        vt_iface2: 0x061C_5E20,
+        vt_toggle_main: 0x061C_AE80,
+        vt_toggle_inner: 0x061C_AED0,
+        vt_int_main: 0x061C_ACA0,
+        vt_int_inner: 0x061C_ACF0,
+        display_tab_id: 0x8CB1_18F1,
+        build_categories: Function {
+            rva: 0x023A_5590,
+            // push rsi; push rdi; sub rsp, 58h.
+            entry: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x58],
+            rip_relative: &[],
+        },
+        add_category: 0x023A_5790,
+        category_layout_default: 0xE4DF_46D5,
+        toggle_type_hash: 0x21FD_55A2,
     }),
     // The world LOD scale (a f32, reset to 1.0 at +0x1df504d and zeroed at
     // +0x5c7c855) and the metres global it is made into. The latter is

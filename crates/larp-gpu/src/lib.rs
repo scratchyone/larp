@@ -52,7 +52,9 @@ mod shows;
 #[cfg(feature = "diagnostics")]
 pub mod tableslots;
 pub mod bvh;
+pub mod autoq;
 pub mod dlss;
+pub mod drsdiag;
 pub mod dlssfg;
 /// The programs of the title's depth of field, listed; nothing acts on them yet.
 pub mod dof;
@@ -116,6 +118,7 @@ mod record_stats;
 pub mod reflex;
 pub mod regions;
 mod residency;
+pub mod resetprof;
 pub mod resource;
 pub mod root;
 pub mod rootsize;

@@ -93,6 +93,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.output", &["+stretch"]),
             ("look.section.menu", &["*style", "*see", "*text", "*export", "*import", "*restart"]),
             ("look.section.shaders", &["*shader_reload", "*shader_watch"]),
+            ("look.section.warmup", &["+shader_warmup", "+shader_threads"]),
         ],
     ),
     (

@@ -2436,6 +2436,11 @@ fn presents_ahead_line() {
 static CARD_CLOCK_WATCHED: [std::sync::atomic::AtomicBool; 2] =
     [const { std::sync::atomic::AtomicBool::new(false) }; 2];
 
+/// Whether the card's clock watches both host queues ([`CARD_CLOCK_WATCHED`]).
+pub(crate) fn card_clock_watched() -> bool {
+    CARD_CLOCK_WATCHED.iter().all(|w| w.load(Ordering::Relaxed))
+}
+
 /// For the frame-rate line: [`CARD_CLOCK_US`] per frame, `ms` being the
 /// frame's time. Returns the card's busy share by this count, in percent;
 /// `None`, with no line, while the clock's threads do not watch both queues
@@ -19613,6 +19618,7 @@ impl Host {
         frame: u64,
     ) -> Option<bool> {
         let _zone = larp_tracy::zone!("present: copy and Present");
+        crate::autoq::presented();
         let shown = &*scene.texture;
         let texture = &shown.texture;
         // SAFETY: a live resource.

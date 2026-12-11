@@ -242,8 +242,25 @@ pub(crate) fn frame_drew(frame: u64, drawn: u64) {
     }
 }
 
+/// The frame [`picture`] asked for, `u64::MAX` for none.
+static PICTURE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+
+/// The picture of a frame soon presented is saved (with `LARP_CAPTURE`),
+/// without its targets (`crate::drsdiag`).
+pub(crate) fn picture() {
+    if folder().is_none() {
+        return;
+    }
+    let frame = crate::queue::presented() + 2;
+    PICTURE.store(frame, std::sync::atomic::Ordering::Relaxed);
+    tracing::info!(frame, "capture: this frame's picture is saved");
+}
+
 /// Whether frame `n` is saved.
 pub(crate) fn wanted(n: u64) -> bool {
+    if PICTURE.load(std::sync::atomic::Ordering::Relaxed) == n && folder().is_some() {
+        return true;
+    }
     // Before the world, with `LARP_CAPTURE_WORLD`: every 16th frame too
     // (small pictures of menus, loading screens and title cards).
     let before_world = world_on() && n.is_multiple_of(16) && WORLD.load(std::sync::atomic::Ordering::Relaxed) == u64::MAX;

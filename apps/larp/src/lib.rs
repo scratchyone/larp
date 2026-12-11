@@ -7,6 +7,8 @@ mod advisor;
 mod agility;
 mod census;
 mod copyback;
+mod display_menu;
+mod native_text;
 mod header;
 mod heap_events;
 mod hooks;
@@ -18,6 +20,7 @@ mod mods;
 #[cfg(windows)]
 mod nvprofile;
 mod pieces;
+mod preset_dump;
 mod run;
 mod shader;
 mod startup_report;

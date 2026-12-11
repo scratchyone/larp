@@ -1459,6 +1459,8 @@ extern "system" fn frame_token_posting(token: u64) -> u64 {
     let original: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(POST_FRAME_TOKEN.load(Ordering::Acquire)) };
     larp_hle::reflex::frame_posted(token);
     larp_hle::dlss::render_frame_begins();
+    larp_hle::drsdiag::frame_begins();
+    larp_hle::resetprof::frame_begins();
     crate::hud_virtual::frame_begins();
     original(token)
 }
@@ -1490,11 +1492,168 @@ pub fn reflex(blake3_hex: &str, base: usize) {
                 tracing::debug!("hook: {name} at title+{:#x} (Reflex)", f.rva);
                 if std::ptr::eq(original, &POST_FRAME_TOKEN) {
                     larp_hle::dlss::render_thread_hooked();
+                    drs_diag(hooks.and_then(|h| h.drs_diag), base);
                 }
             }
             Err(e) => tracing::warn!("hook: {name} at title+{:#x} not placed: {e}; {without}", f.rva),
         }
     }
+}
+
+/// `LARP_RESET_PROFILE` (`larp_gpu::resetprof`): the frame reset's run, its
+/// pre- and post-steps, and each callback through its delegate's invoker.
+#[derive(Clone, Copy)]
+struct ResetTable {
+    base: usize,
+    count: usize,
+    entries: usize,
+}
+
+static RESET_TABLE: std::sync::OnceLock<ResetTable> = std::sync::OnceLock::new();
+static RESET_RUN: AtomicUsize = AtomicUsize::new(0);
+static RESET_PRE: AtomicUsize = AtomicUsize::new(0);
+static RESET_POST: AtomicUsize = AtomicUsize::new(0);
+/// The callbacks' invokers as they were while ours stand in for them.
+const RESET_SLOTS: usize = 128;
+static RESET_INVOKERS: [AtomicUsize; RESET_SLOTS] = [const { AtomicUsize::new(0) }; RESET_SLOTS];
+/// One run is profiled at a time; a second runs as it was.
+static RESET_BUSY: AtomicBool = AtomicBool::new(false);
+
+/// Detours the frame reset's run and its two steps in the image at `base`
+/// when `LARP_RESET_PROFILE` asks for it. Call before the title runs.
+pub fn reset_profile(blake3_hex: &str, base: usize) {
+    if !larp_hle::resetprof::enabled() {
+        return;
+    }
+    let Some(r) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.frame_reset) else {
+        tracing::warn!("reset profile: LARP_RESET_PROFILE set, but this build has no frame reset hooks; off");
+        return;
+    };
+    let _ = RESET_TABLE.set(ResetTable { base, count: base + r.count, entries: base + r.entries });
+    let places = [
+        ("frame_reset_run_q", r.run, reset_run as *const () as usize, &RESET_RUN),
+        ("frame_reset_pre_q", r.pre, reset_pre as *const () as usize, &RESET_PRE),
+        ("frame_reset_post_q", r.post, reset_post as *const () as usize, &RESET_POST),
+    ];
+    for (name, f, replacement, original) in places {
+        // SAFETY: the table is for this exact image (its hash), mapped at
+        // `base`, and no title code runs yet.
+        match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, replacement, original) } {
+            Ok(()) => tracing::info!("reset profile: {name} at title+{:#x} timed", f.rva),
+            Err(e) => tracing::warn!("reset profile: {name} at title+{:#x} not placed: {e}", f.rva),
+        }
+    }
+}
+
+/// In place of the reset manager's run: the callbacks' invokers swapped for
+/// [`reset_invoke`] while the run as it was goes through them, then put
+/// back.
+extern "system" fn reset_run(manager: usize) {
+    // SAFETY: the function as it was (one argument, nothing returned).
+    let original: extern "system" fn(usize) = unsafe { std::mem::transmute(RESET_RUN.load(Ordering::Acquire)) };
+    let Some(table) = RESET_TABLE.get().copied() else {
+        return original(manager);
+    };
+    if RESET_BUSY.swap(true, Ordering::Acquire) {
+        return original(manager);
+    }
+    // SAFETY: the title's callback count, an `i32` in its data.
+    let count = (unsafe { (table.count as *const i32).read_volatile() }).clamp(0, RESET_SLOTS as i32) as usize;
+    let ours = reset_invoke as *const () as usize;
+    for (i, slot) in RESET_INVOKERS.iter().enumerate().take(count) {
+        let at = (table.entries + i * 0x20 + 0x18) as *mut usize;
+        // SAFETY: the delegate's invoker pointer, in the title's data; the
+        // run reads it only after this, on this thread.
+        let was = unsafe { at.read_volatile() };
+        if was != ours {
+            slot.store(was, Ordering::Relaxed);
+            unsafe { at.write_volatile(ours) };
+        }
+    }
+    larp_hle::resetprof::begin();
+    original(manager);
+    larp_hle::resetprof::end();
+    for (i, slot) in RESET_INVOKERS.iter().enumerate().take(count) {
+        let at = (table.entries + i * 0x20 + 0x18) as *mut usize;
+        let was = slot.load(Ordering::Relaxed);
+        // SAFETY: as above.
+        if was != 0 && unsafe { at.read_volatile() } == ours {
+            unsafe { at.write_volatile(was) };
+        }
+    }
+    RESET_BUSY.store(false, Ordering::Release);
+}
+
+/// In place of a callback's invoker (`entry` in rcx, as the run calls it):
+/// the invoker as it was, timed, under the callback's function.
+extern "system" fn reset_invoke(entry: usize) {
+    let table = RESET_TABLE.get().copied().expect("the table is set before any invoker is swapped");
+    let index = entry.wrapping_sub(table.entries) / 0x20;
+    let invoker = RESET_INVOKERS.get(index).map(|s| s.load(Ordering::Relaxed)).unwrap_or(0);
+    assert!(invoker != 0, "reset profile: an invoker of ours for entry {entry:#x} without the title's");
+    // SAFETY: the delegate's function pointer (+0).
+    let function = unsafe { (entry as *const usize).read_volatile() };
+    // SAFETY: the title's invoker, which takes the entry and returns nothing.
+    let invoke: extern "system" fn(usize) = unsafe { std::mem::transmute(invoker) };
+    let before = larp_hle::resetprof::PROFILE.mark();
+    let start = std::time::Instant::now();
+    invoke(entry);
+    let ns = start.elapsed().as_nanos() as u64;
+    larp_hle::resetprof::PROFILE.callback(index, function.wrapping_sub(table.base), ns, &before);
+}
+
+/// In place of the reset's pre-step: timed.
+extern "system" fn reset_pre() {
+    // SAFETY: the function as it was, which takes nothing.
+    let original: extern "system" fn() = unsafe { std::mem::transmute(RESET_PRE.load(Ordering::Acquire)) };
+    let start = std::time::Instant::now();
+    original();
+    reset_step(true, start);
+}
+
+/// In place of the reset's post-step: timed; also called outside the
+/// reset, where a long one is told on its own.
+extern "system" fn reset_post() {
+    // SAFETY: the function as it was, which takes nothing.
+    let original: extern "system" fn() = unsafe { std::mem::transmute(RESET_POST.load(Ordering::Acquire)) };
+    let start = std::time::Instant::now();
+    original();
+    reset_step(false, start);
+}
+
+fn reset_step(pre: bool, start: std::time::Instant) {
+    let ns = start.elapsed().as_nanos() as u64;
+    if larp_hle::resetprof::PROFILE.resetting() {
+        larp_hle::resetprof::PROFILE.step(pre, ns);
+    } else if ns >= 1_000_000 {
+        let step = if pre { "pre" } else { "post" };
+        tracing::info!("reset profile: the {step}-step outside a reset took {:.2}ms", ns as f64 / 1e6);
+    }
+}
+
+/// `LARP_DRS_DIAG` (`larp_gpu::drsdiag`): the title's render size and its
+/// viewports' refresh in the image at `base`, the refresh's first bytes
+/// compared before it is ever called.
+fn drs_diag(diag: Option<larp_game::hooks::DrsDiag>, base: usize) {
+    if larp_hle::drsdiag::asked().is_none() {
+        return;
+    }
+    let Some(d) = diag else {
+        tracing::warn!("drs diag: LARP_DRS_DIAG set, but this build has no render size to write; off");
+        return;
+    };
+    let f = &d.refresh;
+    // SAFETY: the title's image, mapped at `base`; `entry` is within its
+    // text.
+    let found = unsafe { std::slice::from_raw_parts((base + f.rva) as *const u8, f.entry.len()) };
+    if found != f.entry {
+        tracing::warn!("drs diag: frame_phase_viewports_refresh_q at title+{:#x} is not as expected; off", f.rva);
+        return;
+    }
+    // SAFETY: the function at that address, checked above, takes nothing
+    // and returns nothing (`larp_game::hooks::DrsDiag`).
+    let refresh: extern "system" fn() = unsafe { std::mem::transmute(base + f.rva) };
+    larp_hle::drsdiag::install(larp_hle::drsdiag::Title { size: base + d.render_size, refresh });
 }
 
 /// The two functions that bind a global block's shared table, as they
@@ -2099,6 +2258,7 @@ pub fn frame_reset_for_hud(base: usize, mode: &larp_game::hooks::UpscalerMode) -
     match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, reset_sizes as *const () as usize, &RESET_SIZES) } {
         Ok(()) => {
             larp_hle::dlss::reset_hooked(base + mode.reset_request);
+            RENDER_SIZE_AT.store(base + mode.render_size_at, Ordering::Release);
             true
         }
         Err(e) => {
@@ -2118,8 +2278,18 @@ extern "system" fn reset_sizes() {
     // SAFETY: what the detour stored before this could be reached: the
     // function as it was, which takes nothing and returns nothing.
     let original: extern "system" fn() = unsafe { std::mem::transmute(RESET_SIZES.load(Ordering::Acquire)) };
-    original()
+    original();
+    let at = RENDER_SIZE_AT.load(Ordering::Acquire);
+    if at != 0 {
+        // SAFETY: the title's two u32 render-size globals, which the call
+        // above has just written (the table's offset in this image).
+        let (w, h) = unsafe { ((at as *const u32).read_volatile(), ((at + 4) as *const u32).read_volatile()) };
+        tracing::info!(width = w, height = h, "frame reset: the title's render size");
+    }
 }
+
+/// Where the title's render size lives in this image (0 where not known).
+static RENDER_SIZE_AT: AtomicUsize = AtomicUsize::new(0);
 
 /// In place of `frame_upscaler_fsr_render_size`: the function itself, then
 /// a render size of ours over its results. On a device that is not a
@@ -2212,6 +2382,7 @@ pub fn upscaler_mode(base: usize, mode: &larp_game::hooks::UpscalerMode) -> bool
             match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, entry, &RESET_SIZES) } {
                 Ok(()) => {
                     larp_hle::dlss::reset_hooked(base + mode.reset_request);
+                    RENDER_SIZE_AT.store(base + mode.render_size_at, Ordering::Release);
                     tracing::debug!(
                         "hook: frame_reset_cb_output_render_size at title+{:#x} (LARP_UPSCALER): the settings' \
                          upscaler and render size taken at the title's frame reset",

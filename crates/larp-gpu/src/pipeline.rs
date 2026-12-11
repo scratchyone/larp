@@ -1249,6 +1249,7 @@ pub(crate) extern "system" fn create_graphics(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    let _reset = crate::resetprof::time(crate::resetprof::Class::Pipeline);
     // SAFETY: the title passes a description (null is tolerated).
     let Some(desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
@@ -1265,6 +1266,7 @@ pub(crate) extern "system" fn create_compute(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    let _reset = crate::resetprof::time(crate::resetprof::Class::Pipeline);
     // SAFETY: the title passes a description (null is tolerated).
     let Some(desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
@@ -1290,6 +1292,7 @@ pub(crate) extern "system" fn create_compute_x(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    let _reset = crate::resetprof::time(crate::resetprof::Class::Pipeline);
     create_compute(this, desc, iid, out)
 }
 
@@ -1360,6 +1363,7 @@ pub(crate) extern "system" fn create_stream(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    let _reset = crate::resetprof::time(crate::resetprof::Class::Pipeline);
     // SAFETY: the title passes a description (null is tolerated).
     let Some(desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
@@ -1483,6 +1487,12 @@ pub fn feed_watchdog_at(at: usize) {
 /// (`make::holding_input`).
 pub fn holding_input() -> bool {
     make::holding_input()
+}
+
+/// Whether the keys that end the shader warm-up early (Enter, Space, the
+/// pad's A or Menu) are held, at each input poll (`make::warmup_skip_input`).
+pub fn warmup_skip_input(held: bool) {
+    make::warmup_skip_input(held);
 }
 
 /// Holds the calling title thread until every queued pipeline is made

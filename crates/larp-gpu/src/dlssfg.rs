@@ -2035,6 +2035,7 @@ impl Presenting {
 
 /// Makes the feature `made` names (NGX's on `list`).
 fn make_feature(list: &ID3D12GraphicsCommandList, made: Made) -> Option<Feature> {
+    let _reset = crate::resetprof::time(crate::resetprof::Class::Upscaler);
     let _zone = larp_tracy::zone!("frame generation: make the feature");
     let (picture, render) = (made.picture, made.render);
     // (What the feature takes of the card is in no pool of the account:

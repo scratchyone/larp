@@ -46,7 +46,7 @@
 //! virtual functions, whose layout is checked at start ([`Layout`]).
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -163,6 +163,9 @@ fn upscaler_of(taken: u64) -> u32 {
 /// is ready, else FSR where it is, else the title's own; one asked that is
 /// not ready leaves the title's own ([`status`] says why).
 fn asked_upscaler() -> u32 {
+    if PHOTO_OWN.load(Relaxed) {
+        return OWN;
+    }
     match ASKED_UPSCALER.load(Relaxed) {
         DEFAULT => [DLSS, FSR].into_iter().find(|&u| ready(u)).unwrap_or(OWN),
         u if ready(u) => u,
@@ -172,6 +175,25 @@ fn asked_upscaler() -> u32 {
 
 fn asked_for() -> u64 {
     u64::from(ASKED_SCALE.load(Relaxed)) | u64::from(asked_upscaler()) << UPSCALER_SHIFT
+}
+
+/// A supersampled photo is being taken (`larp_hle`'s screenshots): the
+/// title's own upscaler is asked for in place of the settings' choice, for
+/// it alone resolves a render size above the output size.
+static PHOTO_OWN: AtomicBool = AtomicBool::new(false);
+
+/// Frame resets the title has run (from [`resetting`]).
+static FRAME_RESETS: AtomicU64 = AtomicU64::new(0);
+
+/// While `on`, the title's own upscaler is asked for whatever the settings
+/// ask (a supersampled photo); taken at the title's next frame reset.
+pub fn photo_own(on: bool) {
+    PHOTO_OWN.store(on, Relaxed);
+}
+
+/// The number of frame resets the title has run so far.
+pub fn frame_resets() -> u64 {
+    FRAME_RESETS.load(Relaxed)
 }
 
 /// Asks for an upscaler: [`OWN`], [`DLSS`] or [`FSR`]; `None` (or any other
@@ -306,6 +328,7 @@ pub(crate) fn on() -> bool {
 /// The title's frame reset is about to set its output and render size, the
 /// first thing it makes again: what is asked is taken from here on.
 pub fn resetting() {
+    FRAME_RESETS.fetch_add(1, Relaxed);
     crate::slotfree::frame_reset();
     let asked = asked_for();
     let was = TAKEN.swap(asked, Relaxed);
@@ -1550,6 +1573,19 @@ pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
             QUERIES[1].fetch_add(1, Relaxed);
             let index: i32 = read(desc, 0x10);
             let count: i32 = read(desc, 0x14);
+            // `LARP_DRS_DIAG`: the phase count of the scaled width (the
+            // title asked for its count once, at the full width).
+            let count = match crate::drsdiag::current() {
+                Some([width, _]) if width > 0 && SIZES[2].load(Relaxed) > 0 => {
+                    let scaled = jitter_phase_count(width, SIZES[2].load(Relaxed));
+                    static LAST_COUNT: AtomicI32 = AtomicI32::new(0);
+                    if LAST_COUNT.swap(scaled, Relaxed) != scaled {
+                        tracing::info!(title = count, scaled, width, "drs diag: jitter phase count of the scaled width");
+                    }
+                    scaled
+                }
+                _ => count,
+            };
             let (x, y): (*mut f32, *mut f32) = (read(desc, 0x18), read(desc, 0x20));
             if count <= 0 || x.is_null() || y.is_null() {
                 return FFX_PARAMETER;
@@ -1626,6 +1662,7 @@ fn make_feature(
     auto_exposure: bool,
     packed: Option<bool>,
 ) -> Option<Feature> {
+    let _reset = crate::resetprof::time(crate::resetprof::Class::Upscaler);
     let _zone = larp_tracy::zone!("upscaler: make the feature");
     let mut params = std::ptr::null_mut();
     // SAFETY: the export; it writes the map's pointer.
@@ -2063,6 +2100,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         frame_ms,
     );
     if let Some(fsr) = &ctx.fsr {
+        crate::autoq::upscaled();
         return crate::fsr::dispatch(fsr, ctx.flags, desc, title_list);
     }
     let Some(ngx) = NGX.get() else { return FFX_ERROR };
@@ -2112,6 +2150,26 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 );
             }
         }
+        // `LARP_DRS_DIAG`: the frame drew into the top-left part of the
+        // targets (`crate::drsdiag`); DLSS takes that part.
+        let eval_render = match crate::drsdiag::current() {
+            Some(part) => {
+                let part = [part[0].min(render[0]), part[1].min(render[1])];
+                let part = if crop_padding_on() { crop_grid_padding(part, upscale) } else { part };
+                static LAST_PART: AtomicU64 = AtomicU64::new(0);
+                let key = (u64::from(part[0]) << 32) | u64::from(part[1]);
+                if LAST_PART.swap(key, Relaxed) != key {
+                    tracing::info!(
+                        texture = format_args!("{}x{}", render[0], render[1]),
+                        subrect = format_args!("{}x{}", part[0], part[1]),
+                        output = format_args!("{}x{}", upscale[0], upscale[1]),
+                        "drs diag: DLSS evaluates the scaled subrect"
+                    );
+                }
+                part
+            }
+            None => eval_render,
+        };
         let max_eval = if crop_padding_on() {
             crop_grid_padding(ctx.max_render, upscale)
         } else {
@@ -2290,6 +2348,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         }
 
         if code == FFX_OK {
+            crate::autoq::upscaled();
             crate::sharpen::record(list, state, out, ctx.flags & FFX_HDR != 0);
             // The frame's depth, motion vectors and camera, for the frame
             // generated at its present.
