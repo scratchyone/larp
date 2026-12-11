@@ -300,6 +300,8 @@
         "pool.streamed": "streamed textures",
         "pool.textures": "texture objects",
         "pool.upload": "upload, staging",
+        "screenshot.saved": "Photo saved: {0}",
+        "screenshot.saved_hdr": "Photo saved: {0} (+ HDR as JXR and PNG)",
         "setting.alpha_transmission.about": "Quality of light through thin surfaces (leaves, cloth).",
         "setting.alpha_transmission.label": "Light through thin surfaces",
         "setting.async_compute_enabled.about": "Lets the title run work on its asynchronous compute queue.",

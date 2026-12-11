@@ -299,6 +299,8 @@
         "pool.streamed": "tekstury strumieniowane",
         "pool.textures": "obiekty tekstur",
         "pool.upload": "przesył do GPU",
+        "screenshot.saved": "Zapisano zdjęcie: {0}",
+        "screenshot.saved_hdr": "Zapisano zdjęcie: {0} (+ HDR jako JXR i PNG)",
         "setting.alpha_transmission.about": "Jakość światła przechodzącego przez cienkie powierzchnie (liście, tkaniny).",
         "setting.alpha_transmission.label": "Przenikanie światła",
         "setting.async_compute_enabled.about": "Pozwala grze wykonywać pracę w kolejce obliczeń asynchronicznych.",

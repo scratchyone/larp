@@ -286,6 +286,8 @@
     "pool.streamed": "стрим. текстуры",
     "pool.textures": "объекты текстур",
     "pool.upload": "загрузка, staging",
+    "screenshot.saved": "Фото сохранено: {0}",
+    "screenshot.saved_hdr": "Фото сохранено: {0} (+ HDR в JXR и PNG)",
     "setting.alpha_transmission.about": "Качество прохождения света через тонкие поверхности (листва, ткань).",
     "setting.alpha_transmission.label": "Свет через листву/ткань",
     "setting.async_compute_enabled.about": "Разрешает игре выполнять задачи в очереди асинхронных вычислений.",
