@@ -189,6 +189,8 @@ void rt_count(uint i, bool lanes)
 Buffer<float4> heap_buf(uint i) { Buffer<float4> r = ResourceDescriptorHeap[i]; return r; }
 RWBuffer<float4> heap_rwbuf(uint i) { RWBuffer<float4> r = ResourceDescriptorHeap[i]; return r; }
 RWTexture2D<float4> heap_rwtex2d(uint i) { RWTexture2D<float4> r = ResourceDescriptorHeap[i]; return r; }
+RWBuffer<uint4> heap_rwbuf_u(uint i) { RWBuffer<uint4> r = ResourceDescriptorHeap[i]; return r; }
+RWTexture2D<uint4> heap_rwtex2d_u(uint i) { RWTexture2D<uint4> r = ResourceDescriptorHeap[i]; return r; }
 // A table's constant view (README "Descriptors"): with the top bit of its dword set, its constants lie in the
 // heap view (the raw view of the title's graphics heap as the card reads it in place, at the view heap slot
 // after the null slot that ends the title's slots, 606783) at the offset in its low 28 bits times 16;
@@ -291,8 +293,8 @@ void comp_main()
         bool _261 = _191 != 0u;
         uint tl_171_640 = _50.Load<uint>(((((_171 + 640u) >> 5u) << 2u) >> 2u) * 4 + 0);
         uint s_171_640 = min(tl_171_640, NULL_SLOT);
-        RWTexture2D<float4> h_rwtex2d_171_640 = heap_rwtex2d(s_171_640);
-        float4 _262 = h_rwtex2d_171_640[uint2(_244, _245)];
+        RWTexture2D<uint4> h_rwtex2d_171_640 = heap_rwtex2d_u(s_171_640);
+        float4 _262 = asfloat(h_rwtex2d_171_640[uint2(_244, _245)]);
         uint _266 = asuint(_262.x);
         uint _315;
         uint tl_204_4128 = _50.Load<uint>(((((_204 + 4128u) >> 5u) << 2u) >> 2u) * 4 + 0);
@@ -9953,7 +9955,7 @@ void comp_main()
                     bool _33109;
                     uint tl_171_384 = _50.Load<uint>(((((_171 + 384u) >> 5u) << 2u) >> 2u) * 4 + 0);
                     uint s_171_384 = min(tl_171_384, NULL_SLOT);
-                    RWBuffer<float4> h_rwbuf_171_384 = heap_rwbuf(s_171_384);
+                    RWBuffer<uint4> h_rwbuf_171_384 = heap_rwbuf_u(s_171_384);
                     uint tl_171_672 = _50.Load<uint>(((((_171 + 672u) >> 5u) << 2u) >> 2u) * 4 + 0);
                     bool cbp_171_672 = (tl_171_672 >> 31u) != 0u;
                     uint cbo_171_672 = cbp_171_672 ? (tl_171_672 << 4u) : 0u;
@@ -10313,7 +10315,7 @@ void comp_main()
                                 if (4294967295u != _24716)
                                 {
                                     uint _24917 = ((_24712 + (((_24673 * uint(float(_24610))) * _24673) * _24680)) + (_24680 * _24714)) + ((_24680 * _24716) * _24673);
-                                    h_rwbuf_171_384[min(_24917, 134217727u)] = 8.9683101716788292539118693330555e-44f.xxxx;
+                                    h_rwbuf_171_384[min(_24917, 134217727u)] = 64u.xxxx;
                                     _31494 = _24917;
                                 }
                                 else
@@ -11244,7 +11246,7 @@ void comp_main()
                                         uint _31461;
                                         if (4294967295u != _26011)
                                         {
-                                            h_rwbuf_171_384[min((((_26007 + (((_25970 * uint(float(_25909))) * _25970) * _25976)) + (_25976 * _26009)) + ((_25976 * _26011) * _25970)), 134217727u)] = 8.9683101716788292539118693330555e-44f.xxxx;
+                                            h_rwbuf_171_384[min((((_26007 + (((_25970 * uint(float(_25909))) * _25970) * _25976)) + (_25976 * _26009)) + ((_25976 * _26011) * _25970)), 134217727u)] = 64u.xxxx;
                                             _31457 = 64u;
                                             _31458 = _26088;
                                             _31459 = _26155;
@@ -11715,8 +11717,8 @@ void comp_main()
                                     precise float _28919 = _28912 + _28852;
                                     uint tl_171_544 = _50.Load<uint>(((((_171 + 544u) >> 5u) << 2u) >> 2u) * 4 + 0);
                                     uint s_171_544 = min(tl_171_544, NULL_SLOT);
-                                    RWTexture2D<float4> h_rwtex2d_171_544 = heap_rwtex2d(s_171_544);
-                                    h_rwtex2d_171_544[uint2(_244, _245)] = asfloat((((((0.0f <= asfloat(_28822)) ? 0u : 512u) | uint(!(0.0f <= asfloat(_28823)))) | ((0.0f <= asfloat(_28821)) ? 0u : 262144u)) | (510u & asuint(_28919))) | (4294704128u & (((asuint(_28915) << 18u) | ((_28911 << 4u) + 268435456u)) | (asuint(_28913) << 9u)))).xxxx;
+                                    RWTexture2D<uint4> h_rwtex2d_171_544 = heap_rwtex2d_u(s_171_544);
+                                    h_rwtex2d_171_544[uint2(_244, _245)] = ((((((0.0f <= asfloat(_28822)) ? 0u : 512u) | uint(!(0.0f <= asfloat(_28823)))) | ((0.0f <= asfloat(_28821)) ? 0u : 262144u)) | (510u & asuint(_28919))) | (4294704128u & (((asuint(_28915) << 18u) | ((_28911 << 4u) + 268435456u)) | (asuint(_28913) << 9u)))).xxxx;
                                     _31349 = _28342;
                                     _31351 = _28343;
                                     _31353 = _28344;
@@ -11800,7 +11802,7 @@ void comp_main()
                             uint _29184;
                             uint tl_171_512 = _50.Load<uint>(((((_171 + 512u) >> 5u) << 2u) >> 2u) * 4 + 0);
                             uint s_171_512 = min(tl_171_512, NULL_SLOT);
-                            RWBuffer<float4> h_rwbuf_171_512 = heap_rwbuf(s_171_512);
+                            RWBuffer<uint4> h_rwbuf_171_512 = heap_rwbuf_u(s_171_512);
                             if (_29049)
                             {
                                 float _29052 = asfloat(_24482);
@@ -11818,13 +11820,13 @@ void comp_main()
                                 uint _29091 = _29084 - 1u;
                                 uint _29143 = 1023u & _24473;
                                 uint _29158 = (((uint((_29058 == 0.0f) ? 0.0f : _29059) << 16u) | (_24471 << 27u)) | ((0u != _28981) ? 32768u : 0u)) | (32767u & ((_28978 & 4294901760u) | ((((_29067 > 2139095040u) ? (((_29067 >> 13u) & 1023u) | 32256u) : ((_29067 < 947912704u) ? (_29090 + (((_29089 >> _29091) & 1u) & (uint((_29089 & ((1u << _29091) - 1u)) != 0u) | (_29090 & 1u)))) : ((_29067 == 2139095040u) ? 31744u : ((_29074 >= 31744u) ? 31744u : _29074)))) | ((_24994 >> 16u) & 32768u)) & 65535u)));
-                                h_rwbuf_171_512[min(_29048, 134217727u)] = asfloat(_29158).xxxx;
-                                h_rwbuf_171_512[min((1u + _29048), 134217727u)] = asfloat(((130048u & (_24483 << 10u)) | (_24475 << 17u)) | _29143).xxxx;
-                                h_rwbuf_171_512[min((2u + _29048), 134217727u)] = asfloat(((((((0u != _24481) ? 2147483648u : 0u) | ((0u != _24478) ? 1073741824u : 0u)) | uint((_29052 == 0.0f) ? 0.0f : _29053)) | (268433408u & (_24479 << 11u))) | ((0u != _24477) ? 536870912u : 0u)) | ((0u != _28977) ? 268435456u : 0u)).xxxx;
+                                h_rwbuf_171_512[min(_29048, 134217727u)] = (_29158).xxxx;
+                                h_rwbuf_171_512[min((1u + _29048), 134217727u)] = (((130048u & (_24483 << 10u)) | (_24475 << 17u)) | _29143).xxxx;
+                                h_rwbuf_171_512[min((2u + _29048), 134217727u)] = (((((((0u != _24481) ? 2147483648u : 0u) | ((0u != _24478) ? 1073741824u : 0u)) | uint((_29052 == 0.0f) ? 0.0f : _29053)) | (268433408u & (_24479 << 11u))) | ((0u != _24477) ? 536870912u : 0u)) | ((0u != _28977) ? 268435456u : 0u)).xxxx;
                                 uint tl_171_448 = _50.Load<uint>(((((_171 + 448u) >> 5u) << 2u) >> 2u) * 4 + 0);
                                 uint s_171_448 = min(tl_171_448, NULL_SLOT);
-                                RWBuffer<float4> h_rwbuf_171_448 = heap_rwbuf(s_171_448);
-                                h_rwbuf_171_448[min(uint(_29043), 134217727u)] = asfloat(_24472).xxxx;
+                                RWBuffer<uint4> h_rwbuf_171_448 = heap_rwbuf_u(s_171_448);
+                                h_rwbuf_171_448[min(uint(_29043), 134217727u)] = (_24472).xxxx;
                                 _29182 = _29158;
                                 _29183 = _29158;
                                 _29184 = _29143;
@@ -11961,8 +11963,8 @@ void comp_main()
                                 {
                                     _29389 = 3296329728u;
                                 }
-                                h_rwbuf_171_512[min(_29048, 134217727u)] = asfloat(_29389).xxxx;
-                                h_rwbuf_171_512[min((1u + _29048), 134217727u)] = 0.0f.xxxx;
+                                h_rwbuf_171_512[min(_29048, 134217727u)] = (_29389).xxxx;
+                                h_rwbuf_171_512[min((1u + _29048), 134217727u)] = 0u.xxxx;
                                 _29415 = asuint(cbv_row(cb_204_4128, cbo_204_4128, 47u)).x;
                                 _29416 = 65535u;
                             }
@@ -11971,13 +11973,13 @@ void comp_main()
                             uint _29437;
                             uint tl_171_608 = _50.Load<uint>(((((_171 + 608u) >> 5u) << 2u) >> 2u) * 4 + 0);
                             uint s_171_608 = min(tl_171_608, NULL_SLOT);
-                            RWTexture2D<float4> h_rwtex2d_171_608 = heap_rwtex2d(s_171_608);
+                            RWTexture2D<uint4> h_rwtex2d_171_608 = heap_rwtex2d_u(s_171_608);
                             if (_29422)
                             {
                                 uint _31341;
                                 if (65535u != _29415)
                                 {
-                                    h_rwtex2d_171_608[uint2(_244, _245)] = asfloat(_29415).xxxx;
+                                    h_rwtex2d_171_608[uint2(_244, _245)] = (_29415).xxxx;
                                     _31341 = _29415;
                                 }
                                 else
@@ -12001,7 +12003,7 @@ void comp_main()
                             }
                             else
                             {
-                                h_rwtex2d_171_608[uint2(_244, _245)] = asfloat(32768u | _29437).xxxx;
+                                h_rwtex2d_171_608[uint2(_244, _245)] = (32768u | _29437).xxxx;
                                 _31328 = _29436;
                                 _31335 = _29437;
                             }
