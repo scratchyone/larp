@@ -77,7 +77,13 @@ struct State {
     moves: u64,
     since_line: u32,
     probe: Option<probe::Probe>,
+    /// Presents in a row with no world drawn.
+    no_world: u32,
 }
+
+/// Presents in a row with no world drawn that make a loading screen (about
+/// a second at 30 fps).
+const LOADING_PRESENTS: u32 = 30;
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 static STATUS: Mutex<String> = Mutex::new(String::new());
@@ -168,6 +174,7 @@ pub fn tick(player: impl Fn(&str) -> Option<f64>, menu_open: bool) -> Vec<Give> 
             moves: 0,
             since_line: 0,
             probe: probing().then(probe::Probe::new),
+            no_world: 0,
         }
     });
     let wanted = ask();
@@ -179,8 +186,12 @@ pub fn tick(player: impl Fn(&str) -> Option<f64>, menu_open: bool) -> Vec<Give> 
     for f in samples {
         s.frames += 1;
         s.since_line += 1;
+        // A loading screen is a run of presents with no world drawn, not
+        // one present without it: a single one happens in play (a frame
+        // reset, a skipped dispatch), and a reset there is a seen stall.
+        s.no_world = if upscaling && !f.world { s.no_world + 1 } else { 0 };
         let moment = Moment {
-            masked: menu_open || (upscaling && !f.world),
+            masked: menu_open || s.no_world >= LOADING_PRESENTS,
         };
         if let Some(p) = s.probe.as_mut() {
             for g in p.frame(&f, moment, larp_gpu::dlss::frame_resets()) {

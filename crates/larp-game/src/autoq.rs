@@ -106,13 +106,17 @@ pub const KNOBS: &[Knob] = &[
         change: Change::Pop,
     },
     Knob {
+        // Masked, not live: switched on in play (features smoke 56ba06b2,
+        // 2026-12-11) it preceded a crash in the title by 22 s; until the
+        // probe shows a live switch is safe it moves only at loading
+        // screens and in menus.
         key: "rt_directional_shadows",
         place: Place::Field { at: 0x588, kind: Kind::I32 },
         levels: SWITCH,
         console: 0,
         step_ms: &[2.5],
         visual: &[0.7],
-        change: Change::Pop,
+        change: Change::Masked,
     },
     Knob {
         key: "object_detail_distance",
@@ -887,6 +891,7 @@ mod tests {
         );
         // rt_local_shadows has the best seen-per-ms of the live ones.
         assert_eq!(KNOBS[steps[0].knob].key, "rt_local_shadows");
+        assert!(steps.iter().all(|s| KNOBS[s.knob].key != "rt_directional_shadows"));
         // At a masked moment the reset-only ones go up too.
         let more = run(&mut c, 30 * 120, 4.0, 6.0, true);
         assert!(
