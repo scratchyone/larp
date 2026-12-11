@@ -97,6 +97,17 @@ pub(crate) fn unlocked(id: &str, info: Option<Info>) {
     }
 }
 
+/// Verdana's `gasp` table asks for no grey smoothing from 9 to 16 pixels
+/// per em, and GDI obeys it even when asked for antialiased text: the
+/// letters come out black and white, with jagged stems. 17 is the least
+/// size it smooths.
+const SMOOTH_BODY_PX: u32 = 17;
+
+/// `px`, at least [`SMOOTH_BODY_PX`] (body text is Verdana).
+fn smooth_body_px(px: u32) -> u32 {
+    px.max(SMOOTH_BODY_PX)
+}
+
 /// The card's rounded outline as a signed distance (negative inside).
 fn card_distance(x: f32, y: f32, w: f32, h: f32, r: f32) -> f32 {
     let (qx, qy) = (
@@ -215,7 +226,7 @@ pub(crate) fn paint(words: &Words, width: u32, height: u32) -> Option<(u32, u32,
     let right = w - s(22.0);
     let heading: Font = (TITLE_FACE, px(17.0), 400);
     let name: Font = (TITLE_FACE, px(31.0), 400);
-    let detail: Font = (BODY_FACE, px(15.0), 400);
+    let detail: Font = (BODY_FACE, smooth_body_px(px(17.0)), 400);
     let mut heading_end = right;
     if let Some(g) = &words.gamerscore {
         c.text_right(right, s(28.0), g, heading, GOLD);
@@ -262,6 +273,14 @@ mod tests {
         assert!(w.name.contains("12"), "{}", w.name);
         assert!(!w.detail.is_empty());
         assert_eq!(w.gamerscore, None);
+    }
+
+    #[test]
+    fn body_text_is_never_at_a_size_verdana_draws_unsmoothed() {
+        for px in [8, 9, 12, 15, 16] {
+            assert_eq!(smooth_body_px(px), SMOOTH_BODY_PX);
+        }
+        assert_eq!(smooth_body_px(34), 34);
     }
 
     #[test]
