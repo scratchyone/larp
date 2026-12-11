@@ -187,7 +187,22 @@ pub(crate) fn returned(table: u8, slot: u16, was: u64, got: u64) {
 }
 
 pub(crate) fn frame_presented() {
-    FRAMES.fetch_add(1, Ordering::Relaxed);
+    let played = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+    if played % 200 == 0
+        && let Some(host) = crate::host::host()
+        && let Some([own, shared]) = host.video_memory_groups()
+    {
+        tracing::info!(
+            frame = played,
+            own_budget_mb = own[0] >> 20,
+            own_used_mb = own[1] >> 20,
+            shared_budget_mb = shared[0] >> 20,
+            shared_used_mb = shared[1] >> 20,
+            retired_waiting = crate::host::retired_waiting(),
+            objects = super::play_objects().len(),
+            "replay: memory"
+        );
+    }
     if crate::host::replay_hide_window() {
         note("the window was shown by something; hidden again");
         tracing::warn!("replay: something showed the window; hidden again");

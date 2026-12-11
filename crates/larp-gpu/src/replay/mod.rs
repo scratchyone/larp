@@ -149,6 +149,10 @@ pub(crate) fn play_objects() -> &'static ObjectMap {
 pub(crate) struct ObjectMap(std::sync::RwLock<std::collections::HashMap<u64, usize>>);
 
 impl ObjectMap {
+    pub(crate) fn len(&self) -> usize {
+        self.0.read().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
     pub(crate) fn get(&self, run: u64) -> Option<crate::object::This> {
         if run == 0 {
             return Some(std::ptr::null());
