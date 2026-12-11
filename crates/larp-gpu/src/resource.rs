@@ -1726,6 +1726,13 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             );
         }
         let mut host = HostTexture::new(texture, layout);
+        // `LARP_INCR`: a new host texture does not hold what the card
+        // wrote of its title memory before.
+        if crate::incr::on()
+            && let Some(span) = crate::incr::resource_span(this)
+        {
+            crate::incr::untracked(Some(&[span]));
+        }
         host.filled = fills(&r.desc);
         if !casts.is_empty() {
             use crate::formatviews::{N, add};
@@ -2548,6 +2555,14 @@ pub(crate) fn texture_memory(this: This) -> Option<(*const u8, ResourceDesc)> {
     }
     let r = resource(this);
     (r.desc.dimension != BUFFER && !matches!(r.backing, Backing::Handle(_))).then(|| (r.data().cast_const(), r.desc))
+}
+
+/// The title memory a texture takes: its address and bytes where the title
+/// placed it (`crate::render_graph`); `None` for buffers, for an object at
+/// a loaded handle and for a description without a size.
+pub(crate) fn texture_span(this: This) -> Option<(u64, u64)> {
+    let (at, desc) = texture_memory(this)?;
+    Some((at as u64, footprint(&desc)?.size))
 }
 
 /// A buffer's host memory and size; `None` for textures.

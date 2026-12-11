@@ -62,6 +62,9 @@ pub(crate) struct Shader {
     pub(crate) hash: String,
     container: Vec<u8>,
     builder_spilled: OnceLock<bool>,
+    /// `LARP_OPT_PASS_FUSION`: the table entries its program reads
+    /// ([`Shader::table_reach`]), found at its first dispatch with it on.
+    table_reach: OnceLock<Result<crate::render_graph::reach::Reach, crate::render_graph::reach::Refusal>>,
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
@@ -138,6 +141,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 hash: full.to_hex()[..16].to_owned(),
                 container: bytes.to_vec(),
                 builder_spilled: OnceLock::new(),
+                table_reach: OnceLock::new(),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
                 cuts: Mutex::new(HashMap::new()),
@@ -184,6 +188,17 @@ impl Translated {
 }
 
 impl Shader {
+    /// The descriptor-table entries its program reads
+    /// (`crate::render_graph::reach`), worked out once.
+    pub(crate) fn table_reach(
+        &self,
+    ) -> Result<&crate::render_graph::reach::Reach, crate::render_graph::reach::Refusal> {
+        self.table_reach
+            .get_or_init(|| crate::render_graph::reach::container_reach(&self.container))
+            .as_ref()
+            .map_err(|&e| e)
+    }
+
     /// Raw console DXBC container bytes for this shader.
     pub(crate) fn container(&self) -> &[u8] {
         &self.container
@@ -639,6 +654,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         hash: format!("{}-quad-mask", first.hash),
         container: Vec::new(),
         builder_spilled: OnceLock::new(),
+        table_reach: OnceLock::new(),
         translated,
         quad: OnceLock::new(),
         cuts: Mutex::new(HashMap::new()),
@@ -918,6 +934,7 @@ pub(crate) fn bench_stage(stage: &'static str, hash: &str, param: u32, host: lar
         legacy_quad_translated: OnceLock::new(),
         base_tag: std::sync::atomic::AtomicU64::new(0),
         reloaded: Mutex::new(Vec::new()),
+        table_reach: OnceLock::new(),
     });
     host::Stage {
         shader,

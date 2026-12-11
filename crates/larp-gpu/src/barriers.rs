@@ -730,7 +730,6 @@ pub(crate) fn rr_guide_around(texture: &ID3D12Resource, first_use: bool) -> [Tex
 /// writes the stencil plane alone, which has the depth plane in a read
 /// layout; a depth view that writes no plane and is not sampled, whose
 /// layout, DEPTH_STENCIL_READ, does not hold the copy's read.)
-#[cfg(feature = "diagnostics")]
 pub(crate) fn read_first(texture: &ID3D12Resource, last: u32, depth: bool) -> Option<[Texture; 2]> {
     let layout = match last {
         0x4 => LAYOUT_RENDER_TARGET,
@@ -1612,6 +1611,89 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
     unsafe { list7.Barrier(&groups[..count]) };
 }
 
+/// `D3D12_BARRIER_ACCESS_CONSTANT_BUFFER`.
+const ACCESS_CONSTANT_BUFFER: u32 = 0x2;
+
+/// What the render graph (`crate::render_graph`, `LARP_OPT_PASS_FUSION`)
+/// is told of a title barrier call on a direct list.
+pub(crate) enum Owe<'a> {
+    /// A call of global barriers alone, of known values, none ordering
+    /// execute-indirect: the graph may owe it. It answers what to record
+    /// now.
+    Offer(&'a [Global], crate::render_graph::Order),
+    /// Another call follows: the graph answers what it owes, to record
+    /// ahead of it.
+    Settle,
+    /// That call was recorded, ordering as said; with `true`, work the
+    /// graph does not see came with it (the copies of depth textures'
+    /// twins, cleared textures).
+    Recorded(crate::render_graph::Order, bool),
+}
+
+/// What a call of the global barriers `globals` orders, for the render
+/// graph ([`crate::render_graph::Order`]).
+pub(crate) fn graph_order(globals: &[Global]) -> crate::render_graph::Order {
+    let compute = |sync: u32| sync & (SYNC_ALL | SYNC_ALL_SHADING | SYNC_COMPUTE_SHADING) != 0;
+    let reads = ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE | ACCESS_CONSTANT_BUFFER;
+    crate::render_graph::Order {
+        after_compute: !globals.is_empty() && globals.iter().all(|g| g.sync[0] == SYNC_COMPUTE_SHADING),
+        compute: globals.iter().any(|g| {
+            compute(g.sync[0])
+                && compute(g.sync[1])
+                && (g.access[0] == ACCESS_COMMON || g.access[0] & ACCESS_UNORDERED_ACCESS != 0)
+                && g.access[0] != ACCESS_NO_ACCESS
+                && (g.access[1] == ACCESS_COMMON || g.access[1] & reads == reads)
+                && g.access[1] != ACCESS_NO_ACCESS
+        }),
+        all: globals.contains(&FULL),
+    }
+}
+
+/// Whether the render graph may owe the call `read` holds: global barriers
+/// alone, of known values, none ordering execute-indirect.
+fn owable(read: &Read) -> bool {
+    read.textures.is_empty()
+        && read.twins.is_empty()
+        && read.zeroed.is_empty()
+        && !read.kept.is_empty()
+        && read.kept.iter().all(|g| g.known() && !g.orders_indirect())
+}
+
+/// Global barriers a window of the level scheduler merged (`crate::framec`),
+/// recorded as one `Barrier` call on the list itself (not through its hook).
+pub(crate) fn record_globals_raw(list7: &ID3D12GraphicsCommandList7, globals: &[Global]) {
+    let mut globals = globals.to_vec();
+    if crate::perf_flags::opt_barriers() {
+        collapse_globals(&mut globals);
+    }
+    if !globals.is_empty() {
+        record(list7, &globals, &[]);
+    }
+}
+
+/// Global barriers the render graph owed, recorded now as one `Barrier`
+/// call on `list` (`crate::render_graph`), as a title call's are.
+pub(crate) fn record_owed(list: &HostList, owed: &[Global]) {
+    let mut globals = owed.to_vec();
+    let opt = crate::perf_flags::opt_barriers();
+    if opt {
+        collapse_globals(&mut globals);
+        list.filter_redundant_globals(&mut globals);
+    }
+    if globals.is_empty() {
+        return;
+    }
+    list.noted_barrier();
+    #[cfg(feature = "diagnostics")]
+    crate::passes::by(stats::SITE_TITLE);
+    record(&list.list7, &globals, &[]);
+    #[cfg(feature = "diagnostics")]
+    recorded(list, stats::SITE_TITLE);
+    if opt {
+        list.record_globals(&globals);
+    }
+}
+
 /// A title call `(count, groups)` on `list`: read, and recorded as one
 /// `Barrier` call of its buffer entries as global barriers (those
 /// ordering execute-indirect widened for the clamp's read when
@@ -1620,7 +1702,16 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
 /// of and behind it ([`Read::twins`]). The list is told what the entries
 /// say of each texture (`HostList::stated`). Whether an entry orders
 /// execute-indirect after it.
-pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bool {
+///
+/// With `owe` (`LARP_OPT_PASS_FUSION`), a call on a direct list the render
+/// graph may owe is offered to it and recorded only as it answers; any
+/// other call is recorded after the barriers it owes ([`Owe`]).
+pub(crate) fn title_groups(
+    list: &HostList,
+    count: u32,
+    groups: *const u8,
+    mut owe: Option<&mut dyn FnMut(Owe<'_>) -> Option<Vec<Global>>>,
+) -> bool {
     thread_local! {
         static READ: std::cell::RefCell<Read> = Default::default();
     }
@@ -1655,6 +1746,24 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             list.stated(&read.copies[at], texture.sub, texture.layout[1], says);
         }
         let is_compute = list.is_compute();
+        if let Some(owe) = owe.as_mut() {
+            if !is_compute && owable(read) {
+                if let Some(now) = owe(Owe::Offer(&read.kept, graph_order(&read.kept))) {
+                    record_owed(list, &now);
+                }
+                read.textures.clear();
+                read.copies.clear();
+                read.twins.clear();
+                return read.orders_indirect;
+            }
+            if let Some(owed) = owe(Owe::Settle) {
+                record_owed(list, &owed);
+            }
+        }
+        let graph_after = owe.as_ref().map(|_| {
+            let unseen = is_compute || !read.twins.is_empty() || !read.zeroed.is_empty();
+            (graph_order(&read.kept), unseen)
+        });
         if is_compute {
             for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
                 list.defer_direct_twin_out(read.copies[*at].clone(), twin.clone(), *sub);
@@ -1707,6 +1816,9 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                 twin_out_ran = true;
             }
             if twin_out_ran {
+                // A depth texture and its twin agree again: no byte of title
+                // memory changed (`crate::incr`).
+                crate::incr::wrote(list, Some(Vec::new()));
                 list.note_gpu_work();
             }
             if opt {
@@ -1736,8 +1848,12 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                 twin_in_ran = true;
             }
             if twin_in_ran {
+                crate::incr::wrote(list, Some(Vec::new()));
                 list.note_gpu_work();
             }
+        }
+        if let (Some(owe), Some((order, unseen))) = (owe, graph_after) {
+            owe(Owe::Recorded(order, unseen));
         }
         // (The list holds the textures from here: `HostList::stated`.)
         read.textures.clear();
@@ -1938,7 +2054,7 @@ pub(crate) fn title_transitions(list: &HostList, transitions: &[Transition]) {
                 _pad: 0,
             }));
             let group = Group { kind: GROUP_TEXTURE, count: records.len() as u32, records: records.as_ptr().cast() };
-            title_groups(list, 1, std::ptr::from_ref(&group).cast());
+            title_groups(list, 1, std::ptr::from_ref(&group).cast(), None);
         }
     });
 }

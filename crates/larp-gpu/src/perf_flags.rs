@@ -192,11 +192,12 @@ fn flag_on_default_off(value: Option<&std::ffi::OsStr>) -> bool {
 #[inline]
 pub(crate) fn opt_draw_batch() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
+    // `LARP_INCR` follows each execution by itself.
     env_bool_default_off(
         &ON,
         "LARP_OPT_DRAW_BATCH",
         "coalesce consecutive same-PSO DispatchMesh/Dispatch/DrawInstanced/DrawIndexedInstanced via ExecuteIndirect, opt-in",
-    )
+    ) && !crate::incr::on()
 }
 
 /// With [`opt_draw_batch`] on: whether title `DrawInstanced` /
@@ -283,4 +284,34 @@ mod tests {
             assert!(flag_on_default_off(Some(OsStr::new(v))));
         }
     }
+}
+
+/// `LARP_FRAMEC_SCHED=1`: the title's compute dispatches recorded in
+/// dependence levels (`crate::framec`), opt-in.
+#[inline]
+pub(crate) fn framec_sched() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    !cfg!(feature = "diagnostics")
+        && env_bool_default_off(
+            &ON,
+            "LARP_FRAMEC_SCHED",
+            "framec: record the title's compute dispatches in dependence levels, one barrier per level, opt-in",
+        )
+}
+
+/// Whether the title's global barrier calls are offered to the render graph
+/// or the level scheduler (`crate::barriers::Owe`).
+#[inline]
+pub(crate) fn owes_barriers() -> bool {
+    opt_pass_fusion() || framec_sched()
+}
+
+#[inline]
+pub(crate) fn opt_pass_fusion() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_off(
+        &ON,
+        "LARP_OPT_PASS_FUSION",
+        "render graph: owe the title's compute-to-compute barriers past dispatches with no hazard, opt-in",
+    )
 }

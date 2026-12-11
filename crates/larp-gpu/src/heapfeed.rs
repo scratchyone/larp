@@ -635,6 +635,7 @@ pub fn written(address: usize, len: usize, event: Event) {
     if len == 0 || !on() {
         return;
     }
+    crate::incr::fed(address, len);
     let end = address.saturating_add(len);
     // Outside the heap, once its range is known: no lock.
     let (start, stop) = (RANGE[0].load(Ordering::Acquire) as usize, RANGE[1].load(Ordering::Acquire) as usize);

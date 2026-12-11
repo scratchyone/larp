@@ -3758,10 +3758,12 @@ impl DirectDeferred {
 /// A host command list, recorded from allocators of the threads that open
 /// it (`crate::allocators`).
 pub(crate) struct HostList {
-    pub(crate) list: ID3D12GraphicsCommandList,
+    /// Through `crate::framec::Hooked`: with `LARP_FRAMEC_SCHED`, recording
+    /// anything first records the dispatches the list's window holds.
+    pub(crate) list: crate::framec::Hooked<ID3D12GraphicsCommandList>,
     /// The same list as `ID3D12GraphicsCommandList7`, for its `Barrier`
     /// (`crate::barriers`): cast once when the list is made.
-    pub(crate) list7: ID3D12GraphicsCommandList7,
+    pub(crate) list7: crate::framec::Hooked<ID3D12GraphicsCommandList7>,
     /// The `crate::allocators` kind (`DIRECT` or `COMPUTE`) that created this
     /// list, its prelude, and its list behind.
     allocator_kind: usize,
@@ -3822,6 +3824,9 @@ pub(crate) struct HostList {
     /// signature, pipeline, target, viewport, scissor and topology
     /// ([`HostList::pass_state_left`]).
     pass_state: std::sync::atomic::AtomicBool,
+    /// `LARP_INCR`: the executions the list recorded and their predicates
+    /// (`crate::incr`), decided at its submission.
+    pub(crate) incr: Mutex<crate::incr::Log>,
     /// How often the last use of a texture the list names changed
     /// ([`HostList::uses_key`]), and how often to one that writes it
     /// ([`HostList::texture_writes`]).
@@ -8785,9 +8790,10 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::passes::watch(&list);
             let list7 = list.cast::<ID3D12GraphicsCommandList7>()?;
+            let sched = crate::perf_flags::framec_sched().then(|| crate::framec::Sched::new(&list, &list7));
             Ok(HostList {
-                list,
-                list7,
+                list: crate::framec::Hooked::new(list, sched.clone()),
+                list7: crate::framec::Hooked::new(list7, sched),
                 allocator_kind: kind,
                 direct_deferred: Mutex::default(),
                 joins: std::sync::atomic::AtomicBool::new(false),
@@ -8803,6 +8809,7 @@ impl Host {
                 dirty: std::sync::atomic::AtomicBool::new(lease.is_some()),
                 twins: Mutex::default(),
                 pass_state: std::sync::atomic::AtomicBool::new(false),
+                incr: Mutex::default(),
                 uses_changed: std::sync::atomic::AtomicU64::new(0),
                 texture_writes: std::sync::atomic::AtomicU64::new(0),
                 prelude,
@@ -11448,6 +11455,7 @@ impl Host {
                         crate::cardzones::layers_landed(&mut flight.layers, run, flight.sent_at);
                         read_backs(flight.lists[i].host());
                         crate::cardzones::landed(flight.queue, flight.lists[i].host(), flight.sent_at);
+                        crate::incr::landed(flight.lists[i].host());
                     }
                     crate::cardzones::layers_landed(&mut flight.layers, usize::MAX, flight.sent_at);
                     if let Some(card) = flight.card {
@@ -12893,6 +12901,7 @@ impl Host {
                 // Its title barriers run, in this order: the layouts they
                 // leave are the textures' from here.
                 list.layouts_submitted();
+                crate::incr::submitted(list);
                 lists.push(list.list.cast().ok());
                 // Frame generation's colour without the interface: a copy this list recorded
                 // before the title's interface composite is the frame's (`crate::hudless`).
@@ -13891,6 +13900,7 @@ impl HostList {
         self.dirty.store(false, Ordering::Relaxed);
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pass_state.store(false, Ordering::Relaxed);
+        self.incr.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.repeat.store(0, Ordering::Relaxed);
@@ -13922,8 +13932,10 @@ impl HostList {
     /// recorded into this list, invalidating any cached back-to-back global
     /// barriers. Single relaxed atomic load in the common case (no barrier cached).
     #[inline]
+    #[track_caller]
     pub(crate) fn note_gpu_work(&self) {
         self.bump_inline();
+        crate::incr::work(self);
         if self.had_barriers.load(Ordering::Relaxed) {
             self.had_barriers.store(false, Ordering::Relaxed);
             self.last_globals.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -14070,7 +14082,6 @@ impl HostList {
 
     /// The list's last use of `copy` ([`HostList::uses`]), if it has one:
     /// for the diagnostics that read a texture inside the list.
-    #[cfg(feature = "diagnostics")]
     pub(crate) fn last_use(&self, copy: &std::sync::Arc<crate::resource::HostTexture>) -> Option<u32> {
         let named = self.named.lock().unwrap_or_else(|e| e.into_inner());
         named.get(&(std::sync::Arc::as_ptr(copy) as usize)).map(|n| n.last).filter(|&last| last != 0)
@@ -14769,6 +14780,7 @@ impl HostList {
             }
             self.list.CopyBufferRegion(buffer, at, &shadow.buffer, offset, len);
             self.list.ResourceBarrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)]);
+            crate::incr::wrote(self, Some(Vec::new()));
             self.note_gpu_work();
             *readable = true;
             self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).push((
@@ -22424,11 +22436,22 @@ pub(crate) mod pix_test_support {
     /// whose vtable has `ID3D12GraphicsCommandList7`'s layout) holding two
     /// references, one for each interface the host list keeps.
     pub(crate) fn host_list_over(raw: *mut c_void) -> HostList {
+        host_list_with(raw, false)
+    }
+
+    /// [`host_list_over`] with a window that holds its compute dispatches
+    /// (`crate::framec`, as with `LARP_FRAMEC_SCHED`).
+    pub(crate) fn host_list_over_held(raw: *mut c_void) -> HostList {
+        host_list_with(raw, true)
+    }
+
+    fn host_list_with(raw: *mut c_void, held: bool) -> HostList {
         let list = unsafe { ID3D12GraphicsCommandList::from_raw(raw) };
         let list7 = unsafe { ID3D12GraphicsCommandList7::from_raw(raw) };
+        let sched = held.then(|| crate::framec::Sched::new(&list, &list7));
         HostList {
-            list,
-            list7,
+            list: crate::framec::Hooked::new(list, sched.clone()),
+            list7: crate::framec::Hooked::new(list7, sched),
             allocator_kind: crate::allocators::DIRECT,
             direct_deferred: Mutex::default(),
             joins: std::sync::atomic::AtomicBool::new(false),
@@ -22450,6 +22473,7 @@ pub(crate) mod pix_test_support {
             dirty: std::sync::atomic::AtomicBool::new(false),
             twins: Mutex::default(),
             pass_state: std::sync::atomic::AtomicBool::new(false),
+                incr: Mutex::default(),
             uses_changed: std::sync::atomic::AtomicU64::new(0),
             texture_writes: std::sync::atomic::AtomicU64::new(0),
             prelude: OnceLock::new(),

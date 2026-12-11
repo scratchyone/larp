@@ -99,6 +99,7 @@ mod host;
 /// running title ([`power::acquire`]).
 pub mod power;
 pub mod nvapi;
+mod incr;
 mod indirect;
 pub mod list;
 #[cfg(feature = "diagnostics")]
@@ -114,6 +115,8 @@ mod queues;
 mod record_stats;
 pub mod reflex;
 pub mod regions;
+mod render_graph;
+mod framec;
 mod residency;
 pub mod resource;
 pub mod root;
