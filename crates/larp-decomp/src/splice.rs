@@ -168,8 +168,14 @@ impl SpliceEnv {
             local.insert(i, mine);
             return Ok(mine);
         }
-        if *budget == 0 || self.depth >= MAX_DEPTH || self.copied_insts >= MAX_COPIED {
+        if *budget == 0 {
             return Err(EmitError::Env("reference slice too long".into()));
+        }
+        if self.depth >= MAX_DEPTH {
+            return Err(EmitError::Env("reference slice too deep".into()));
+        }
+        if self.copied_insts >= MAX_COPIED {
+            return Err(EmitError::Env("reference slices too large in all".into()));
         }
         *budget -= 1;
         self.depth += 1;
