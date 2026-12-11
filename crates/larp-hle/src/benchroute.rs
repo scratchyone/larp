@@ -1393,14 +1393,19 @@ struct Flight {
     /// The area round the camera is to be cleared where it next stands
     /// (`LARP_BENCH_POPULATION=off`).
     clear_pending: bool,
-    /// A tour's stop, its ground once found, what it has asked for
-    /// (bit 0 the capture, bits 1.. the profiles), and the tour's end.
+    /// A tour's stop, its ground once found, the GPU profiles it has asked
+    /// for (bits 1..), the frames it has asked to be captured, and the
+    /// tour's end.
     stop: Option<usize>,
     stop_ground: Option<f32>,
     asked: u8,
+    shots: u8,
     toured: bool,
 }
 
+/// The consecutive game frames a tour stop captures, each saved as
+/// `<stop>-g<flight frame>.png`.
+const TOUR_FRAMES: u8 = 4;
 /// Seconds before a tour stop's end its frames are captured, and its GPU
 /// profiles asked for (one each, spaced so each is read back before the next).
 const TOUR_CAPTURE_LEFT: f32 = 9.0;
@@ -1888,6 +1893,7 @@ fn start_flight(scene: &'static Scene, mover: Entity, frame: i64) -> Step<Flight
         stop: None,
         stop_ground: None,
         asked: 0,
+        shots: 0,
         toured: false,
     })
 }
@@ -2072,6 +2078,7 @@ impl Flight {
             self.stop = Some(i);
             self.stop_ground = None;
             self.asked = 0;
+            self.shots = 0;
             set_time_and_weather(stop.clock, &stop.weather)?;
             tracing::info!(
                 game_frame = frame,
@@ -2120,16 +2127,19 @@ impl Flight {
         self.carry(&view, 0.0)?;
         self.aim_camera(view, frame)?;
         let left = stop.hold - into;
-        if left <= TOUR_CAPTURE_LEFT && self.asked & 1 == 0 {
-            self.asked |= 1;
-            larp_gpu::capture::key();
-            tracing::info!(
-                game_frame = frame,
-                presented_frame = larp_gpu::queue::presented(),
-                "bench tour: {}: {}: capture asked",
-                scene.name,
-                stop.name
-            );
+        if left <= TOUR_CAPTURE_LEFT && self.shots < TOUR_FRAMES {
+            let name = flight_frame_name(&format!("{}-", stop.name), frame - self.start_frame);
+            if self.shots == 0 {
+                tracing::info!(
+                    game_frame = frame,
+                    presented_frame = larp_gpu::queue::presented(),
+                    "bench tour: {}: {}: capture asked, {TOUR_FRAMES} frames from {name}",
+                    scene.name,
+                    stop.name
+                );
+            }
+            self.shots += 1;
+            larp_gpu::capture::named(name);
         }
         for (k, at) in TOUR_PROFILES_LEFT.iter().enumerate() {
             let bit = 2 << k;

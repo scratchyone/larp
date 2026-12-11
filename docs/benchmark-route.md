@@ -266,8 +266,9 @@ A path-camera scene may list `stop = name, x, y, z, heading, pitch, hh:mm,
 weather[, hold_s]` lines instead of a path (z above the ground there, `@z`
 absolute, e.g. over water; hold 30 s unless given, 15 s at least). The
 camera cuts to each stop in turn with the stop's own time and weather, holds
-still, and 9 s before the hold ends asks for `LARP_CAPTURE_FRAMES` frames to
-be captured (with `LARP_CAPTURE`; `LARP_CAPTURE_FULL=1` for full size), then
+still, and 9 s before the hold ends asks for 4 consecutive game frames to be
+saved as `<stop>-g<flight frame>.png` (with `LARP_CAPTURE`; `LARP_CAPTURE_FULL=1`
+for full size; the flight frame counted from the route's start), then
 for three one-frame GPU profiles (7, 4.5 and 2 s before the end). The log
 marks each stop, each capture and each profile with the game and presented
 frame (`bench tour: <scene>: stop k of n: <name>`), and the tour's end. The
