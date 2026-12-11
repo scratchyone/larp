@@ -527,6 +527,9 @@ impl Pipeline for LiftEmit {
         let t = Instant::now();
         let (native, p) = larp_shader::emit::decomp_input(container).map_err(|e| format!("input: {e}"))?;
         let st = larp_shader::structure::structure(&p).map_err(|e| format!("structure: {e}"))?;
+        if let Some(why) = wave64_refused(&native, &p, &st) {
+            return Err(format!("wave64: {why}"));
+        }
         let io = larp_shader::io::raise(&p, &native).ok();
         let lifted = crate::lift::lift(&crate::lift::LiftInput {
             program: &p,
@@ -651,4 +654,29 @@ pub fn translate_measured_with(container: &[u8], pipeline: &mut dyn Pipeline, po
     m.verdict = report.verdict;
     m.lifted_dxil = Some(made.shader.dxil);
     m
+}
+
+/// A console wave of 64 on host waves of 32: the lifted body runs each half as its own
+/// host wave, which is the console's behaviour only where T5's plan
+/// ([`crate::wave::plan`]) finds no cross-half dependence. A refused program keeps the
+/// reference (its pairing / exchange lowering). `None` when the program may be lifted.
+pub fn wave64_refused(native: &larp_shader::NativeProgram, p: &larp_shader::ir::Program, st: &larp_shader::structure::Structured) -> Option<String> {
+    use larp_shader::native::StageIo;
+    if !native.wave64 || !larp_shader::emit::host_uses_wave32() {
+        return None;
+    }
+    let (group, lds_bytes, threads) = match &native.io {
+        StageIo::Cs(cs) => (cs.threads.iter().product::<u32>(), cs.lds_bytes(), cs.threads),
+        StageIo::Ms(ms) => (ms.threads, 0, [ms.threads, 1, 1]),
+        _ => (0, 0, [1, 1, 1]),
+    };
+    let info = crate::wave::Info { group, lds_bytes, threads };
+    let prof = crate::wave::profile(p, st, info);
+    match crate::wave::plan(p, st, info, &prof) {
+        crate::wave::Verdict::Refused(why, _) => Some(why.to_string()),
+        crate::wave::Verdict::Wave32(obl) if obl.iter().any(|o| !matches!(o, crate::wave::Obligation::LaneMap)) => {
+            Some(format!("{} wave32 obligations the emitter does not discharge", obl.len()))
+        }
+        _ => None,
+    }
 }
