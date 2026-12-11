@@ -246,6 +246,57 @@ pub trait Source {
     fn keys(&self) -> Vec<Key>;
     /// A piece's bookkeeping and bytes.
     fn get(&self, key: &Key) -> anyhow::Result<(Vec<u8>, Vec<u8>)>;
+    /// A piece's bookkeeping, and the hashes of its bytes and bookkeeping.
+    fn hashed(&self, key: &Key) -> anyhow::Result<(Vec<u8>, [u8; 32], [u8; 32])> {
+        let (meta, bytes) = self.get(key)?;
+        let (data, m) = (
+            *blake3::hash(&bytes).as_bytes(),
+            *blake3::hash(&meta).as_bytes(),
+        );
+        Ok((meta, data, m))
+    }
+}
+
+/// A source that keeps the hashes of what is read from it, so a check of
+/// a seed against it needs no second read of every byte
+/// ([`Source::hashed`] answers from them).
+pub struct Hashing<'a> {
+    pub inner: &'a dyn Source,
+    kept: std::cell::RefCell<std::collections::HashMap<Key, (Vec<u8>, [u8; 32], [u8; 32])>>,
+}
+
+impl<'a> Hashing<'a> {
+    pub fn new(inner: &'a dyn Source) -> Self {
+        Hashing {
+            inner,
+            kept: Default::default(),
+        }
+    }
+}
+
+impl Source for Hashing<'_> {
+    fn keys(&self) -> Vec<Key> {
+        self.inner.keys()
+    }
+
+    fn get(&self, key: &Key) -> anyhow::Result<(Vec<u8>, Vec<u8>)> {
+        let (meta, bytes) = self.inner.get(key)?;
+        super::play::progress(self.kept.borrow().len() as u64 + 1);
+        let hashes = (
+            meta.clone(),
+            *blake3::hash(&bytes).as_bytes(),
+            *blake3::hash(&meta).as_bytes(),
+        );
+        self.kept.borrow_mut().insert(*key, hashes);
+        Ok((meta, bytes))
+    }
+
+    fn hashed(&self, key: &Key) -> anyhow::Result<(Vec<u8>, [u8; 32], [u8; 32])> {
+        if let Some(h) = self.kept.borrow().get(key) {
+            return Ok(h.clone());
+        }
+        self.inner.hashed(key)
+    }
 }
 
 /// What [`snapshot`] and [`seed`] did, by kind: for the log and the tests.

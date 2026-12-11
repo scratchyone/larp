@@ -124,6 +124,7 @@ pub fn check_seed(expected: &dyn Source, got: &HashSink) -> anyhow::Result<SeedC
     let keys = expected.keys();
     let started = std::time::Instant::now();
     for (i, key) in keys.iter().enumerate() {
+        super::play::progress(i as u64 + 1);
         if i % 1000 == 999 {
             tracing::info!(
                 done = i + 1,
@@ -132,13 +133,13 @@ pub fn check_seed(expected: &dyn Source, got: &HashSink) -> anyhow::Result<SeedC
                 "replay verify: the seed check"
             );
         }
-        let (meta, bytes) = expected.get(key)?;
+        let (meta, data_hash, meta_hash) = expected.hashed(key)?;
         let verdict = match got.hashes.get(key) {
             None => missing_verdict(key, &meta),
             Some((_, data, m)) => {
-                if *data != *blake3::hash(&bytes).as_bytes() {
+                if *data != data_hash {
                     Verdict::Differs
-                } else if *m != *blake3::hash(&meta).as_bytes() {
+                } else if *m != meta_hash {
                     Verdict::MetaDiffers
                 } else {
                     Verdict::Same
@@ -364,6 +365,7 @@ pub(crate) fn after_seed(pack: &dyn Source) {
     let Some(out) = active().as_ref().map(|a| a.out.clone()) else {
         return;
     };
+    super::play::stage(super::play::Stage::VerifySeed);
     let mut got = HashSink::default();
     let started = std::time::Instant::now();
     let result = card::snapshot(&mut got).and_then(|()| {

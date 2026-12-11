@@ -286,6 +286,9 @@ pub fn play(dir: &std::path::Path, options: &Options) -> anyhow::Result<Report> 
     commit_on_touch();
     *REPORT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Report::default());
     FRAMES.store(0, Ordering::Relaxed);
+    if options.trim {
+        stage(Stage::TrimPlan);
+    }
     let mut skip = match (&map, options.trim) {
         (_, false) => Skip::default(),
         (Some(m), true) => trim_plan(rec::iter_from(m.bytes(), 8), options.window)?,
@@ -347,7 +350,7 @@ pub fn play(dir: &std::path::Path, options: &Options) -> anyhow::Result<Report> 
             e.0 += 1;
             e.1 += r.payload.len() as u64 + 4 + rec::HEADER as u64;
             count += 1;
-            RECORDS.store(r.seq, Ordering::Relaxed);
+            progress(r.seq);
             let at = r.payload.as_ptr() as usize;
             if at >= dropped_to + (256 << 20) {
                 drop_pages(dropped_to, at);
@@ -477,11 +480,16 @@ pub fn play(dir: &std::path::Path, options: &Options) -> anyhow::Result<Report> 
                         FRAMES.store(frame, Ordering::Relaxed);
                         super::bench::at_frame(frame);
                         let pack = super::card::Pack::open(&dir.join(super::pack_name(index)))?;
+                        // The seed's reads are hashed as they go, for the
+                        // verify check after it (no second read of the pack).
+                        let pack = super::card::Hashing::new(&pack);
+                        stage(Stage::Seed);
                         let tally = super::card::seed_counted(&pack)?;
                         tracing::info!(frame, tally = %tally.line(), s = started.elapsed().as_secs_f32(), "replay: the window opens (trimmed play)");
                         if super::verify::on() {
                             super::verify::after_seed(&pack);
                         }
+                        stage(Stage::Window);
                     }
                     s if s == Ev::End as u16 => break 'play,
                     _ => {}
@@ -853,6 +861,9 @@ fn trim_plan<'a>(
     let mut submitted = std::collections::HashSet::new();
     for r in records {
         let r = r?;
+        if r.seq % 65536 == 0 {
+            progress(r.seq);
+        }
         if r.table == rec::T_EVENT && window.is_none() && r.slot == Ev::Window as u16 {
             let at = if r.payload.len() >= 12 {
                 u32::from_le_bytes(r.payload[8..12].try_into().unwrap_or_default())
@@ -1073,43 +1084,97 @@ static COMMITTED_ON_TOUCH: AtomicU64 = AtomicU64::new(0);
 /// The record being played: (seq, table, slot), for a fault's report.
 static PLAYING: Mutex<(u64, u8, u16)> = Mutex::new((0, 0, 0));
 
-/// The record the player is at (its seq), for [`watch_progress`].
-static RECORDS: AtomicU64 = AtomicU64::new(0);
+/// The stage the player is in ([`Stage`]), and a count that moves while
+/// it works (record seq, keys read or checked), for [`watch_progress`].
+static STAGE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static PROGRESS: AtomicU64 = AtomicU64::new(0);
 
-/// A thread that says every 30 s where the player is, and, when no record
-/// has moved for that long, which call it stands in (a stall names its
-/// stage instead of leaving the log silent).
+/// Where a play is, for its progress lines.
+#[derive(Clone, Copy)]
+pub(crate) enum Stage {
+    Start = 0,
+    TrimPlan = 1,
+    Device = 2,
+    BeforeWindow = 3,
+    Seed = 4,
+    VerifySeed = 5,
+    Window = 6,
+}
+
+const STAGE_NAMES: [&str; 7] = [
+    "start",
+    "trim plan",
+    "device",
+    "before the window",
+    "seed",
+    "verify seed",
+    "window",
+];
+
+pub(crate) fn stage(s: Stage) {
+    STAGE.store(s as u8, Ordering::Relaxed);
+    PROGRESS.store(0, Ordering::Relaxed);
+    tracing::info!(
+        stage = STAGE_NAMES[s as usize],
+        s = since_start(),
+        "replay: stage"
+    );
+}
+
+/// The stage's work moved on (`at` grows while it works).
+pub(crate) fn progress(at: u64) {
+    PROGRESS.store(at, Ordering::Relaxed);
+}
+
+fn since_start() -> f32 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_secs_f32()
+}
+
+/// A thread that says every 30 s which stage the player is in and how far
+/// it is; when nothing moved for that long, a warning naming the stage
+/// and (playing) the call it stands in.
 fn watch_progress() {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
+        let _ = since_start();
         let _ = std::thread::Builder::new()
             .name("replay-progress".into())
             .spawn(|| {
-                let mut last = (u64::MAX, u64::MAX);
+                let mut last = (u8::MAX, u64::MAX, u64::MAX);
                 let mut still = 0u64;
                 loop {
                     std::thread::sleep(std::time::Duration::from_secs(30));
                     let now = (
-                        RECORDS.load(Ordering::Relaxed),
+                        STAGE.load(Ordering::Relaxed),
+                        PROGRESS.load(Ordering::Relaxed),
                         FRAMES.load(Ordering::Relaxed),
                     );
                     let (seq, table, slot) = PLAYING.try_lock().map_or((0, 0, 0), |p| *p);
+                    let stage = STAGE_NAMES[usize::from(now.0).min(STAGE_NAMES.len() - 1)];
                     if now == last {
                         still += 30;
                         tracing::warn!(
-                            record = now.0,
-                            frame = now.1,
+                            stage,
+                            at = now.1,
+                            frame = now.2,
                             call_seq = seq,
                             call = method_name(table, slot),
                             still_s = still,
-                            "replay: progress: the player has not moved"
+                            s = since_start(),
+                            "replay: progress: nothing moved"
                         );
                     } else {
                         still = 0;
                         tracing::info!(
-                            record = now.0,
-                            frame = now.1,
+                            stage,
+                            at = now.1,
+                            frame = now.2,
                             call = method_name(table, slot),
+                            s = since_start(),
                             "replay: progress"
                         );
                     }
