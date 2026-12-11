@@ -81,8 +81,24 @@ fn finish_exact(s: Shader) -> Vec<u8> {
 }
 
 /// The vertex and index programs of the mesh program `s`, or why it does
-/// not split.
+/// not split. A program refused as lowered is tried again as cleaned up
+/// (as [`Shader::finish`] cleans a mesh program up): what the clean-up
+/// proves, such as a waterfall loop over an index every thread has alike
+/// going round once, then holds for the split too.
 fn split_stages(s: &Shader) -> Result<SplitStages, &'static str> {
+    let first = split_of(s);
+    if first.is_ok() {
+        return first;
+    }
+    let mut cleaned = s.clone();
+    cleaned.m.preserve_fp_contraction = true;
+    cleaned.m.is_compute = true;
+    cleaned.m.is_mesh_or_pixel = true;
+    cleaned.m.optimise(super::super::shader_opt() & super::super::bitcode::opt::MODULE);
+    split_of(&cleaned).or(first)
+}
+
+fn split_of(s: &Shader) -> Result<SplitStages, &'static str> {
     let [lanes, y, z] = s.threads.ok_or("a mesh program without a group size")?;
     if y != 1 || z != 1 {
         return Err("a group of more than one row");
