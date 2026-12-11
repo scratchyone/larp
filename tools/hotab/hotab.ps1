@@ -18,9 +18,11 @@
   Arms are switched one of two ways:
     -Switch NAME -AValue a -BValue b   a registered flip-safe switch (`set`)
     -ReplaceDir <folder> -PackDir <folder>
-                                       the shader replacement folder: B copies
-                                       the pack's files in, A takes them out;
-                                       then `reload <arm>` (Ctrl+F9's reload)
+                                       the shader replacement folder: A is the
+                                       folder as it is at the start (empty or a
+                                       live set); B copies the pack's files over
+                                       it, A puts back what they replaced and
+                                       removes the rest; then `reload <arm>`
   The engine refuses a switch that is not flip-safe; the script stops then.
 
   When done it writes <Dir>\report.txt (hotab-report.ps1) and prints it.
@@ -92,8 +94,19 @@ if ($ReplaceDir) {
     $root = (Resolve-Path $PackDir).Path.TrimEnd('\')
     $script:packFiles = @(Get-ChildItem -Path $root -Recurse -File | ForEach-Object { $_.FullName.Substring($root.Length + 1) })
     if ($script:packFiles.Count -eq 0) { throw "no files in $PackDir" }
-    $left = @(Get-ChildItem -Path $ReplaceDir -Recurse -File -ErrorAction SilentlyContinue)
-    if ($left.Count -gt 0) { throw "$ReplaceDir must be empty at the start (A): it holds $($left.Count) files" }
+    # A is the folder as it is at the start (empty, or a live set). A pack file
+    # that would replace one of A's is kept aside and put back for A.
+    $script:backup = Join-Path $Dir 'hotab-a-files'
+    foreach ($f in $script:packFiles) {
+        $dst = Join-Path $ReplaceDir $f
+        if (Test-Path -LiteralPath $dst) {
+            $keep = Join-Path $script:backup $f
+            New-Item -ItemType Directory -Force -Path (Split-Path $keep) | Out-Null
+            Copy-Item -LiteralPath $dst -Destination $keep -Force
+        }
+    }
+    $kept = @(Get-ChildItem -Path $script:backup -Recurse -File -ErrorAction SilentlyContinue).Count
+    Write-Host "hotab: pack of $($script:packFiles.Count) files; $kept of them replace A's own (kept aside for A)"
 }
 
 $script:arm = 'A'
@@ -108,8 +121,10 @@ function Flip([string]$to) {
             if ($to -eq 'B') {
                 New-Item -ItemType Directory -Force -Path (Split-Path $dst) | Out-Null
                 Copy-Item -LiteralPath (Join-Path $PackDir $f) -Destination $dst -Force
-            } elseif (Test-Path -LiteralPath $dst) {
-                Remove-Item -LiteralPath $dst -Force
+            } else {
+                $keep = Join-Path $script:backup $f
+                if (Test-Path -LiteralPath $keep) { Copy-Item -LiteralPath $keep -Destination $dst -Force }
+                elseif (Test-Path -LiteralPath $dst) { Remove-Item -LiteralPath $dst -Force }
             }
         }
         $r = Await (Send "reload $to") 300
