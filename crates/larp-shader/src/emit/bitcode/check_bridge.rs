@@ -538,7 +538,7 @@ pub(crate) fn invariant_slice(m: &Module) -> String {
 /// container's signature when the module has no signature metadata yet;
 /// `u64::MAX`: every output).
 pub(crate) fn invariant_slice_for(m: &Module, given: &[u64]) -> String {
-    use super::{Op, Term, V};
+    use super::{Op, V};
     use std::collections::HashMap;
     use std::fmt::Write as _;
     let mut ids = invariant_outputs(m);
@@ -568,9 +568,14 @@ pub(crate) fn invariant_slice_for(m: &Module, given: &[u64]) -> String {
         return String::new();
     }
     roots.extend(control_slice(m, &roots));
-    let mut names: HashMap<u32, usize> = HashMap::new();
-    let mut out = String::new();
-    let mut stack: Vec<(V, bool)> = roots.iter().rev().map(|&v| (v, false)).collect();
+    // Each root printed as its canonical form: a 128-bit structural hash of
+    // the operation, its type and its operands' forms, so two modules print
+    // the same text exactly when the slice hands the driver the same
+    // instructions on the same operands. Block layout is not part of it: a
+    // phi is the multiset of its incoming forms (which edge selects which
+    // value is pinned by the selecting conditions, themselves roots here,
+    // and by the separate proof that the values are equal); the roots are a
+    // sorted multiset too.
     let operands = |i: u32| -> Vec<V> {
         match &m.insts[i as usize].op {
             Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::Store(a, b) | Op::AtomicRmw(_, a, b) => vec![*a, *b],
@@ -581,81 +586,86 @@ pub(crate) fn invariant_slice_for(m: &Module, given: &[u64]) -> String {
             Op::Gep(_, a, xs) => std::iter::once(*a).chain(xs.iter().copied()).collect(),
         }
     };
-    let mut onstack = std::collections::HashSet::new();
-    while let Some((v, ready)) = stack.pop() {
-        let V::Inst(i) = v else { continue };
-        if names.contains_key(&i) {
-            continue;
-        }
-        if !ready {
-            if !onstack.insert(i) {
-                continue; // a phi cycle: printed by reference below
-            }
-            stack.push((v, true));
-            for o in operands(i) {
-                if let V::Inst(k) = o
-                    && !names.contains_key(&k)
-                {
-                    stack.push((o, false));
-                }
-            }
-            continue;
-        }
-        let n = names.len();
-        names.insert(i, n);
+    let head = |i: u32| -> String {
         let inst = &m.insts[i as usize];
-        let name_of = |o: V, out: &mut String| match o {
-            V::Inst(k) => match names.get(&k) {
-                Some(n) => {
-                    let _ = write!(out, "%{n}");
-                }
-                None => {
-                    let _ = write!(out, "%cycle");
-                }
-            },
-            V::Const(c) => {
-                let _ = write!(out, "{:?}", m.consts[c as usize].1);
-            }
-            V::Func(f) => out.push_str(&m.funcs[f as usize].name),
-            V::Global(g) => out.push_str(&m.globals[g as usize].name),
+        let mut h = match &inst.op {
+            Op::Call(f, _) => format!("call {}", m.funcs.get(*f as usize).map_or("?", |f| f.name.as_str())),
+            Op::Bin(o, ..) => format!("bin {o:?}"),
+            Op::AtomicRmw(o, ..) => format!("atomic {o:?}"),
+            Op::Cmp(p, ..) => format!("cmp {p}"),
+            Op::Cast(c, _) => format!("cast {c:?}"),
+            Op::Extract(_, k) => format!("extract {k}"),
+            Op::Gep(t, ..) => format!("gep {:?}", m.types[t.0 as usize]),
+            Op::Phi(_) => "phi".into(),
+            other => format!("{other:?}").split('(').next().unwrap_or("").to_string(),
         };
-        let _ = write!(out, "%{n} = ");
-        match &inst.op {
-            Op::Call(f, _) => {
-                let _ = write!(out, "call {}", m.funcs.get(*f as usize).map_or("?", |f| f.name.as_str()));
-            }
-            Op::Phi(xs) => {
-                out.push_str("phi");
-                for (_, b) in xs {
-                    let _ = write!(out, " b{b}");
-                }
-            }
-            other => {
-                let s = format!("{other:?}");
-                out.push_str(s.split('(').next().unwrap_or(""));
-                if let Op::Bin(o, ..) = other {
-                    let _ = write!(out, ".{o:?}");
-                }
-                if let Op::AtomicRmw(o, ..) = other {
-                    let _ = write!(out, ".{o:?}");
-                }
-                if let Op::Cmp(p, ..) = other {
-                    let _ = write!(out, ".{p}");
-                }
-                if let Op::Cast(c, _) = other {
-                    let _ = write!(out, ".{c:?}");
-                }
-                if let Op::Extract(_, k) = other {
-                    let _ = write!(out, ".{k}");
-                }
-            }
+        let _ = write!(h, " : {:?}", m.types[inst.ty.0 as usize]);
+        h
+    };
+    fn h128(s: &str) -> u128 {
+        let mut a: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut b: u64 = 0x9e37_79b9_7f4a_7c15;
+        for &x in s.as_bytes() {
+            a = (a ^ u64::from(x)).wrapping_mul(0x100_0000_01b3);
+            b = (b ^ u64::from(x)).wrapping_mul(0xbf58_476d_1ce4_e5b9).rotate_left(17);
         }
-        let _ = write!(out, " : {:?}", m.types[inst.ty.0 as usize]);
-        for o in operands(i) {
-            out.push(' ');
-            name_of(o, &mut out);
+        (u128::from(a) << 64) | u128::from(b)
+    }
+    let mut form: HashMap<u32, u128> = HashMap::new();
+    let mut onstack = std::collections::HashSet::new();
+    // iterative post-order; an operand still on the stack (a loop's phi) is "cycle"
+    let leaf = |v: V, form: &HashMap<u32, u128>, onstack: &std::collections::HashSet<u32>| -> Option<String> {
+        Some(match v {
+            V::Inst(k) => match form.get(&k) {
+                Some(f) => format!("{f:032x}"),
+                None if onstack.contains(&k) => "cycle".into(),
+                None => return None,
+            },
+            V::Const(c) => format!("k{:?}", m.consts[c as usize]),
+            V::Func(f) => format!("fn {}", m.funcs[f as usize].name),
+            V::Global(g) => format!("g {}", m.globals[g as usize].name),
+        })
+    };
+    let mut root_forms: Vec<String> = Vec::new();
+    for &r in &roots {
+        let mut stack: Vec<(V, bool)> = vec![(r, false)];
+        while let Some((v, ready)) = stack.pop() {
+            let V::Inst(i) = v else { continue };
+            if form.contains_key(&i) {
+                continue;
+            }
+            if !ready {
+                if !onstack.insert(i) {
+                    continue;
+                }
+                stack.push((v, true));
+                for o in operands(i) {
+                    if let V::Inst(k) = o
+                        && !form.contains_key(&k)
+                        && !onstack.contains(&k)
+                    {
+                        stack.push((o, false));
+                    }
+                }
+                continue;
+            }
+            let mut parts: Vec<String> = Vec::new();
+            for o in operands(i) {
+                parts.push(leaf(o, &form, &onstack).unwrap_or_else(|| "cycle".into()));
+            }
+            if matches!(m.insts[i as usize].op, Op::Phi(_)) {
+                parts.sort();
+            }
+            let text = format!("{}({})", head(i), parts.join(","));
+            onstack.remove(&i);
+            form.insert(i, h128(&text));
         }
-        out.push('\n');
+        root_forms.push(leaf(r, &form, &onstack).unwrap_or_else(|| "cycle".into()));
+    }
+    root_forms.sort();
+    let mut out = String::new();
+    for f in &root_forms {
+        let _ = writeln!(out, "{f}");
     }
     let _ = writeln!(out, "roots {}", roots.len());
     out
