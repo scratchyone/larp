@@ -93,7 +93,7 @@ impl Module {
             if let [h] = extra[..] { Some(h) } else { None }
         };
         // (load, block) -> components to make again there.
-        let mut plans: Vec<(u32, usize, Vec<(u32, u32)>)> = Vec::new();
+        let mut plans: Vec<(u32, usize, Vec<(u32, u32)>, Vec<u32>)> = Vec::new();
         for &d in &order {
             for &e in &self.blocks[d].body {
                 let Op::Extract(V::Inst(x), k) = self.insts[e as usize].op else { continue };
@@ -121,27 +121,50 @@ impl Module {
                 if !ok || blocks.is_empty() || blocks.len() > MAX_BLOCKS {
                     continue;
                 }
-                // The load's operands are read in each loop anyway.
+                // The load's operands are read in each loop anyway, or are one cheap op over
+                // such values (an address: a base plus an offset) that only this load reads,
+                // made again with it.
                 let Op::Call(_, args) = &self.insts[x as usize].op else { continue };
-                let live_through = |o: u32, h: usize| -> bool {
-                    uses[o as usize].iter().any(|&(b, w)| hdr_loops[h].binary_search(&b).is_ok() && w != Some(x))
+                let live_through = |o: u32, h: usize, but: u32| -> bool {
+                    uses[o as usize].iter().any(|&(b, w)| hdr_loops[h].binary_search(&b).is_ok() && w != Some(but))
                 };
-                if !blocks.iter().all(|&(_, h)| args.iter().all(|a| match a {
-                    V::Inst(o) => live_through(*o, h),
-                    _ => true,
-                })) {
+                let mut chain: Vec<u32> = Vec::new();
+                let mut fits = true;
+                for a in args {
+                    let V::Inst(o) = *a else { continue };
+                    if blocks.iter().all(|&(_, h)| live_through(o, h, x)) {
+                        continue;
+                    }
+                    let cheap = matches!(self.insts[o as usize].op, Op::Bin(..) | Op::Cast(..))
+                        && uses[o as usize].iter().all(|&(_, w)| w == Some(x))
+                        && placed[o as usize] != usize::MAX;
+                    let mut leaves_ok = cheap;
+                    if cheap {
+                        for_each_operand(&self.insts[o as usize].op, |l| {
+                            if let V::Inst(l) = l {
+                                leaves_ok &= blocks.iter().all(|&(_, h)| live_through(l, h, o));
+                            }
+                        });
+                    }
+                    if !leaves_ok {
+                        fits = false;
+                        break;
+                    }
+                    chain.push(o);
+                }
+                if !fits {
                     continue;
                 }
                 for &(ub, _) in &blocks {
                     match plans.iter_mut().find(|p| p.0 == x && p.1 == ub) {
                         Some(p) => p.2.push((e, k)),
-                        None => plans.push((x, ub, vec![(e, k)])),
+                        None => plans.push((x, ub, vec![(e, k)], chain.clone())),
                     }
                 }
             }
         }
         let mut made = 0;
-        for (x, ub, comps) in plans {
+        for (x, ub, comps, chain) in plans {
             let body = &self.blocks[ub].body;
             let Some(at) = body.iter().position(|&id| {
                 let mut reads = false;
@@ -152,10 +175,23 @@ impl Module {
             }) else {
                 continue;
             };
+            let mut new_ids = Vec::new();
+            let mut remap: Vec<(u32, u32)> = Vec::new();
+            for &o in &chain {
+                let id = self.insts.len() as u32;
+                self.insts.push(Inst { ty: self.insts[o as usize].ty, op: self.insts[o as usize].op.clone() });
+                new_ids.push(id);
+                remap.push((o, id));
+            }
             let load = self.insts.len() as u32;
-            self.insts.push(Inst { ty: self.insts[x as usize].ty, op: self.insts[x as usize].op.clone() });
+            let mut op = self.insts[x as usize].op.clone();
+            map_operands(&mut op, |v| match v {
+                V::Inst(u) => remap.iter().find(|r| r.0 == u).map_or(v, |r| V::Inst(r.1)),
+                _ => v,
+            });
+            self.insts.push(Inst { ty: self.insts[x as usize].ty, op });
             let mut swap: Vec<(u32, u32)> = Vec::with_capacity(comps.len());
-            let mut new_ids = vec![load];
+            new_ids.push(load);
             for &(e, k) in &comps {
                 let id = self.insts.len() as u32;
                 self.insts.push(Inst { ty: self.insts[e as usize].ty, op: Op::Extract(V::Inst(load), k) });
