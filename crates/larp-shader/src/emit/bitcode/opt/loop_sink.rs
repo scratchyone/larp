@@ -11,7 +11,7 @@
 //! - the load reads a read-only view (`rawBufferLoad`/`bufferLoad`/`textureLoad` of an
 //!   `annotateHandle` whose properties are not a UAV's, or `cbufferLoadLegacy`), so the
 //!   copy reads what the original read: the same op on the same operands;
-//! - every use outside the component's block is in a loop the block is not in, exactly
+//! - every use outside the component's block is in a loop the block is not in,
 //!   at most [`MAX_DEPTH`] loops deeper (a copy in an inner loop runs on its trips), at
 //!   most [`MAX_BLOCKS`] blocks, and no use is a phi or a branch condition;
 //! - every operand of the load is a constant or a value that loop reads anyway, so the
