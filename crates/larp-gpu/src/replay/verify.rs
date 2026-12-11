@@ -122,7 +122,16 @@ pub fn key_text(k: &Key) -> String {
 pub fn check_seed(expected: &dyn Source, got: &HashSink) -> anyhow::Result<SeedCheck> {
     let mut out = SeedCheck::default();
     let keys = expected.keys();
-    for key in &keys {
+    let started = std::time::Instant::now();
+    for (i, key) in keys.iter().enumerate() {
+        if i % 1000 == 999 {
+            tracing::info!(
+                done = i + 1,
+                of = keys.len(),
+                ms = started.elapsed().as_millis() as u64,
+                "replay verify: the seed check"
+            );
+        }
         let (meta, bytes) = expected.get(key)?;
         let verdict = match got.hashes.get(key) {
             None => missing_verdict(key, &meta),
@@ -356,7 +365,19 @@ pub(crate) fn after_seed(pack: &dyn Source) {
         return;
     };
     let mut got = HashSink::default();
-    let result = card::snapshot(&mut got).and_then(|()| check_seed(pack, &got));
+    let started = std::time::Instant::now();
+    let result = card::snapshot(&mut got).and_then(|()| {
+        tracing::info!(
+            pieces = got.hashes.len(),
+            ms = started.elapsed().as_millis() as u64,
+            "replay verify: the seed's state read; held against card.pack"
+        );
+        check_seed(pack, &got)
+    });
+    tracing::info!(
+        ms = started.elapsed().as_millis() as u64,
+        "replay verify: the seed check took"
+    );
     match result {
         Ok(check) => {
             let line = check.line();

@@ -274,6 +274,7 @@ thread_local! {
 /// Plays the capture in `dir`.
 pub fn play(dir: &std::path::Path, options: &Options) -> anyhow::Result<Report> {
     let started = std::time::Instant::now();
+    watch_progress();
     let path = super::pack::stream_path(dir);
     let packed = super::pack::is_packed(&path);
     let map = if packed {
@@ -354,6 +355,7 @@ pub fn play(dir: &std::path::Path, options: &Options) -> anyhow::Result<Report> 
         drop_pages(dropped_to, dropped_to + data.len());
         for r in &records {
             count += 1;
+            RECORDS.store(r.seq, Ordering::Relaxed);
             let at = r.payload.as_ptr() as usize;
             if at >= dropped_to + (256 << 20) {
                 drop_pages(dropped_to, at);
@@ -1067,6 +1069,52 @@ static COMMITTED_ON_TOUCH: AtomicU64 = AtomicU64::new(0);
 
 /// The record being played: (seq, table, slot), for a fault's report.
 static PLAYING: Mutex<(u64, u8, u16)> = Mutex::new((0, 0, 0));
+
+/// The record the player is at (its seq), for [`watch_progress`].
+static RECORDS: AtomicU64 = AtomicU64::new(0);
+
+/// A thread that says every 30 s where the player is, and, when no record
+/// has moved for that long, which call it stands in (a stall names its
+/// stage instead of leaving the log silent).
+fn watch_progress() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("replay-progress".into())
+            .spawn(|| {
+                let mut last = (u64::MAX, u64::MAX);
+                let mut still = 0u64;
+                loop {
+                    std::thread::sleep(std::time::Duration::from_secs(30));
+                    let now = (
+                        RECORDS.load(Ordering::Relaxed),
+                        FRAMES.load(Ordering::Relaxed),
+                    );
+                    let (seq, table, slot) = PLAYING.try_lock().map_or((0, 0, 0), |p| *p);
+                    if now == last {
+                        still += 30;
+                        tracing::warn!(
+                            record = now.0,
+                            frame = now.1,
+                            call_seq = seq,
+                            call = method_name(table, slot),
+                            still_s = still,
+                            "replay: progress: the player has not moved"
+                        );
+                    } else {
+                        still = 0;
+                        tracing::info!(
+                            record = now.0,
+                            frame = now.1,
+                            call = method_name(table, slot),
+                            "replay: progress"
+                        );
+                    }
+                    last = now;
+                }
+            });
+    });
+}
 
 /// A fault the player cannot handle: which record was playing and the
 /// stack as offsets in this module (symbolised offline with its PDB).
