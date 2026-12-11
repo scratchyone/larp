@@ -3177,6 +3177,7 @@ fn split_root_keys(
 /// per-dispatch one's (`compute`, [`split_root_keys`]): the same, then the
 /// batch constants (`b0`, two words), the draw table (`t0`) and the user
 /// words (`t1`), all in `larp_shader::emit::SPLIT_BATCH_SPACE`.
+#[cfg_attr(not(test), allow(dead_code))]
 fn batched_root_keys(params: &[RootParamKey], samplers: &[StaticSamplerKey]) -> (Vec<RootParamKey>, Vec<StaticSamplerKey>) {
     let mut params = params.to_vec();
     let space = larp_shader::emit::SPLIT_BATCH_SPACE;

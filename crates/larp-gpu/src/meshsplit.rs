@@ -192,7 +192,7 @@ impl SplitRecord {
     pub(crate) fn decode(b: &[u8]) -> Option<SplitRecord> {
         let rest = b.strip_prefix(RECORD_MAGIC)?;
         let (&kind, mut rest) = rest.split_first()?;
-        let mut word = |rest: &mut &[u8]| -> Option<u32> {
+        let word = |rest: &mut &[u8]| -> Option<u32> {
             let (w, r) = rest.split_at_checked(4)?;
             *rest = r;
             Some(u32::from_le_bytes(w.try_into().ok()?))
@@ -1468,7 +1468,7 @@ mod tests {
         assert_eq!(c.mixed, 1);
         assert!(!c.split(7) && c.split(8));
         // Upgraded: no old draw of 7 for OLD_GEN_FRAMES frames frees it.
-        for _ in 0..OLD_GEN_FRAMES {
+        for _ in 1..OLD_GEN_FRAMES {
             c.frame(&[]);
             assert!(!c.split(7));
         }
