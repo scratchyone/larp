@@ -806,7 +806,13 @@ impl Skip {
                 }
                 skipped
             }
-            rec::T_QUEUE | rec::T_NEWER_QUEUE | rec::T_ALLOCATOR => true,
+            // Presents play: the layer retires its own work (the uploads
+            // of streamed levels and the fed heap) frame by frame, and
+            // without frames before the window its upload memory filled the
+            // card's budget (cap14rep7: layer frame 0, 15.4 GB shared).
+            rec::T_QUEUE => r.slot != 30,
+            rec::T_NEWER_QUEUE => r.slot != 32,
+            rec::T_ALLOCATOR => true,
             rec::T_FENCE => r.slot == 10,
             _ => false,
         }
@@ -1442,6 +1448,25 @@ mod skip_tests {
             plays(&mut skip, list(60, 9, 0xb)),
             "a close after the reset it plays from plays"
         );
+        let queue = |skip: &mut Skip, table: u8, slot: u16| {
+            let payload = 0x9u64.to_le_bytes();
+            !skip.skipped(&rec::Record {
+                seq: 20,
+                thread: 0,
+                table,
+                slot,
+                payload: &payload,
+            })
+        };
+        assert!(
+            queue(&mut skip, rec::T_QUEUE, 30),
+            "a present plays before the window"
+        );
+        assert!(
+            queue(&mut skip, rec::T_NEWER_QUEUE, 32),
+            "a present plays before the window"
+        );
+        assert!(!queue(&mut skip, rec::T_QUEUE, 10), "a submission does not");
         // In the window everything plays.
         assert!(plays(&mut skip, list(100, 10, 0xa)));
     }
