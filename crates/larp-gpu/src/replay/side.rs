@@ -87,6 +87,7 @@ fn put_bytes(at: u64, rd: &mut Rd<'_>) {
     if !p.is_null() {
         // SAFETY: committed at the run's address.
         unsafe { std::ptr::copy_nonoverlapping(bytes, p, n) };
+        super::play::translate_records(at, n as u64);
     }
 }
 

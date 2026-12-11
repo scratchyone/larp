@@ -287,8 +287,12 @@ pub fn play(dir: &std::path::Path, options: &Options) -> anyhow::Result<Report> 
                         memory_bytes += u64::from(len);
                     }
                     s if s == Ev::Journal as u16 => {
+                        // Each journaled read is a record wherever it lies
+                        // (tables in the title's transient pages too).
                         for (at, len) in super::side::play_journal(&mut rd) {
-                            translate_records(at, len);
+                            if len >= 12 {
+                                translate_record_at(at);
+                            }
                         }
                     }
                     s if s == Ev::Side as u16 => {
@@ -733,33 +737,28 @@ pub(crate) fn record_heap(start: u64, len: u64, stride: u64) {
     RECORDS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().heaps.insert(start, (len, stride));
 }
 
-/// The run's bytes just written at `[at, at + len)`: records in descriptor
-/// heaps there name the player's entries.
-fn translate_records(at: u64, len: u64) {
+/// The run's bytes just written at `[at, at + len)`: records there name
+/// the player's entries. Records lie in descriptor heaps and wherever the
+/// title copies them (its transient pages' tables), on 16 bytes: every
+/// 16-byte place that starts with the view tag and names an entry the
+/// player numbered otherwise is translated.
+pub(crate) fn translate_records(at: u64, len: u64) {
     let guard = RECORDS.lock().unwrap_or_else(|e| e.into_inner());
     let Some(r) = guard.as_ref() else { return };
     if r.entries.is_empty() {
         return;
     }
-    let end = at + len;
-    let first = r.heaps.range(..=at).next_back().map_or(at, |(&s, _)| s);
-    for (&start, &(hlen, stride)) in r.heaps.range(first..end) {
-        let (from, to) = (at.max(start), end.min(start + hlen));
-        if from >= to {
-            continue;
+    let mut slot = at.div_ceil(16) * 16;
+    while slot + 12 <= at + len {
+        // SAFETY: inside bytes just written.
+        let w = unsafe { (slot as *mut [u32; 3]).read_unaligned() };
+        if w[0] == VIEW_TAG
+            && let Some(&(i, g)) = r.entries.get(&(w[1], w[2]))
+        {
+            // SAFETY: as above.
+            unsafe { (slot as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, g]) };
         }
-        let mut slot = start + (from - start).div_ceil(stride) * stride;
-        while slot + 12 <= to {
-            // SAFETY: a slot of a descriptor heap inside bytes just written.
-            let w = unsafe { (slot as *mut [u32; 3]).read_unaligned() };
-            if w[0] == VIEW_TAG
-                && let Some(&(i, g)) = r.entries.get(&(w[1], w[2]))
-            {
-                // SAFETY: as above.
-                unsafe { (slot as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, g]) };
-            }
-            slot += stride;
-        }
+        slot += 16;
     }
 }
 
@@ -820,5 +819,20 @@ impl RunThreads {
         .expect("replay: a run thread is gone");
         done.recv().expect("replay: a run thread ended in a call");
         out.lock().unwrap_or_else(|e| e.into_inner()).take().expect("replay: a call gave nothing back")
+    }
+}
+
+/// The record at `at` (a descriptor slot read in the run) names the
+/// player's entry.
+fn translate_record_at(at: u64) {
+    let guard = RECORDS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(r) = guard.as_ref() else { return };
+    // SAFETY: a slot the run read, written back just now.
+    let w = unsafe { (at as *mut [u32; 3]).read_unaligned() };
+    if w[0] == VIEW_TAG
+        && let Some(&(i, g)) = r.entries.get(&(w[1], w[2]))
+    {
+        // SAFETY: as above.
+        unsafe { (at as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, g]) };
     }
 }
