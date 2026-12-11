@@ -296,8 +296,14 @@ fn corpus_refusals() {
         if !compute {
             continue;
         }
+        eprintln!("AT {at}");
+        let started = std::time::Instant::now();
         let before = super::container_reach_with(c, false);
         let after = super::container_reach_with(c, true);
+        let took = started.elapsed();
+        if took.as_secs_f64() > 1.0 {
+            eprintln!("SLOW {:.1} s container at byte {at}", took.as_secs_f64());
+        }
         *counts.entry((name(&before), name(&after))).or_default() += 1;
         rows.push_str(&format!("{}\t{}\t{}\n", &blake3::hash(c).to_hex()[..16], name(&before), name(&after)));
     }
