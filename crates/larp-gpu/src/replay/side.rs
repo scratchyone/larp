@@ -186,7 +186,9 @@ static JOURNALS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize
 
 /// Starts this thread's journal if a capture records (else nothing).
 pub(crate) fn journal_begin() -> bool {
-    if !super::capturing() {
+    // A lean capture keeps none of the title's memory before its window
+    // (`mem::LEAN`): the window's memory and card state stand for it.
+    if !super::capturing() || super::mem::lean_closed() {
         return false;
     }
     JOURNAL.with(|j| *j.borrow_mut() = Some(Journal::default()));

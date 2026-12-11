@@ -156,6 +156,46 @@ pub fn written() -> u64 {
         .map_or(0, |o| o.bytes)
 }
 
+/// Bytes written by table (events by their kind, `256 + kind`).
+static TALLY: [std::sync::atomic::AtomicU64; 320] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 320];
+
+/// Counts a record's bytes; every 2^18 records, a line with the tables
+/// (and events) that wrote the most, so a capture that slows its run
+/// shows what fills its stream.
+fn tally(table: u8, slot: u16, len: usize, seq: u64, total: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let at = if table == T_EVENT {
+        256 + usize::from(slot).min(63)
+    } else {
+        usize::from(table)
+    };
+    TALLY[at].fetch_add(len as u64, Relaxed);
+    if seq % (1 << 18) != 0 {
+        return;
+    }
+    let mut top: Vec<(u64, usize)> = TALLY
+        .iter()
+        .enumerate()
+        .map(|(i, t)| (t.load(Relaxed), i))
+        .filter(|t| t.0 != 0)
+        .collect();
+    top.sort_unstable_by(|a, b| b.cmp(a));
+    let line = top
+        .iter()
+        .take(8)
+        .map(|&(b, i)| {
+            if i >= 256 {
+                format!("event{}={}MB", i - 256, b >> 20)
+            } else {
+                format!("table{i}={}MB", b >> 20)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    tracing::info!(records = seq, mb = total >> 20, top = %line, "replay capture: what fills the stream");
+}
+
 /// A record being built.
 pub struct Rec {
     buf: Vec<u8>,
@@ -227,6 +267,13 @@ impl Rec {
         self.buf[4..12].copy_from_slice(&o.seq.to_le_bytes());
         o.seq += 1;
         o.bytes += self.buf.len() as u64;
+        tally(
+            self.buf[4 + 8 + 4],
+            u16::from_le_bytes([self.buf[4 + 8 + 5], self.buf[4 + 8 + 6]]),
+            self.buf.len(),
+            o.seq,
+            o.bytes,
+        );
         let written = match &mut o.sink {
             Sink::File(f) => f.write_all(&self.buf),
             Sink::Pack(p) => p.record(std::mem::take(&mut self.buf)),

@@ -337,6 +337,12 @@ pub(crate) fn unchanged() -> (u64, u64) {
 pub(crate) static LEAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// A lean capture whose window has not opened: no title memory is kept.
+pub(crate) fn lean_closed() -> bool {
+    LEAN.load(std::sync::atomic::Ordering::Relaxed)
+        && !OPEN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The window opens: in a lean capture every committed page of every
 /// tracked range is sent now (and the watch asked, so later sends are what
 /// was written after); else what was written since the last submission.
