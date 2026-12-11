@@ -750,7 +750,7 @@ struct Parts {
     /// (`super::samplers::identity`): the list's, as many of them as were
     /// placed, or unordered.
     samplers: Vec<u8>,
-    /// The loaded D3D12 runtime's modules: path, size and time.
+    /// The loaded D3D12 runtime's modules, by their bytes ([`module`]).
     modules: [Vec<u8>; 2],
     /// The `LARP_` and `VKD3D_` variables that may change a description.
     env: Vec<(Vec<u8>, Vec<u8>)>,
@@ -974,8 +974,9 @@ fn scope_of(dir: &Path) -> Vec<u8> {
     dir.file_name().unwrap_or(dir.as_os_str()).as_encoded_bytes().to_vec()
 }
 
-/// The loaded module `name`: its path and the bytes of its file, or that it
-/// is not loaded.
+/// The loaded module `name`: the bytes of its file, or that it is not
+/// loaded. Not its path: batch runs load the D3D12 runtime from a copy of
+/// their own, the same runtime.
 fn module(name: &str) -> Vec<u8> {
     use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
@@ -997,9 +998,13 @@ fn module(name: &str) -> Vec<u8> {
         return out;
     };
     let path = PathBuf::from(OsString::from_wide(path));
-    out.extend_from_slice(b": ");
-    out.extend_from_slice(path.as_os_str().as_encoded_bytes());
-    match module_bytes(&path) {
+    loaded_module(out, module_bytes(&path))
+}
+
+/// [`module`]'s part for a loaded module whose file hashed to `bytes`.
+fn loaded_module(mut out: Vec<u8>, bytes: io::Result<[u8; 32]>) -> Vec<u8> {
+    out.extend_from_slice(b": loaded");
+    match bytes {
         Ok(identity) => {
             out.push(1);
             out.extend_from_slice(&identity);
@@ -1067,6 +1072,26 @@ mod tests {
         assert_ne!(translation_settings_for(0), translation_settings_for(1));
         assert_ne!(translation_settings_for(1), translation_settings_for(0b111));
         assert_eq!(translation_settings_for(0b101), translation_settings_for(0b101));
+    }
+
+    /// A copy of the runtime elsewhere (a batch run's own `bin\\D3D12`) is
+    /// the same runtime; other bytes are not.
+    #[test]
+    fn a_loaded_module_is_its_bytes_wherever_it_is() {
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap_or_default().as_nanos();
+        let root = std::env::temp_dir().join(format!("larp-module-copy-{}-{nonce}", std::process::id()));
+        let (a, b) = (root.join("run-a").join("D3D12Core.dll"), root.join("run-b").join("D3D12Core.dll"));
+        for path in [&a, &b] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"runtime").unwrap();
+        }
+        let part = |path: &Path| loaded_module(b"D3D12Core.dll".to_vec(), module_bytes(path));
+        assert_eq!(part(&a), part(&b));
+        std::fs::write(&b, b"runtime2").unwrap();
+        assert_ne!(part(&a), part(&b));
+        let missing = loaded_module(b"D3D12Core.dll".to_vec(), module_bytes(&root.join("none.dll")));
+        assert_ne!(part(&a), missing);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
