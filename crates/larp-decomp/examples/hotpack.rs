@@ -17,7 +17,7 @@
 use std::fmt::Write as _;
 use std::io::Write as _;
 
-use larp_decomp::candidate::reference_kept;
+use larp_decomp::candidate::{optimised_kept, reference_kept};
 use larp_decomp::check::{Evidence, Policy, Verdict, validate};
 use larp_shader::emit::bitcode::opt as o;
 
@@ -87,12 +87,16 @@ fn one(boot: &std::path::Path, out: &std::path::Path, name: &str, c: &[u8], pack
     if boot_dxil.as_deref() != Some(&r.shader.dxil[..]) {
         return format!("boot-mismatch\t{}\t\t{}\t{}\t\t\t", r.insts, boot_dxil.map_or(0, |b| b.len()), r.shader.dxil.len());
     }
-    let Some(k) = larp_shader::emit::with_shader_opt(pack, || reference_kept(c)) else {
+    let licm = std::env::var_os("HOTPACK_LICM").is_some();
+    let made = larp_shader::emit::with_shader_opt(pack, || {
+        if licm { optimised_kept(c).map(|(k, o)| (k, format!("{:?}", o.licm))) } else { reference_kept(c).map(|k| (k, String::new())) }
+    });
+    let Some((k, passes)) = made else {
         return format!("cand-untranslated\t{}\t\t\t\t\t\t", r.insts);
     };
     let sizes = format!("{}\t{}\t{}\t{}", r.insts, k.insts, r.shader.dxil.len(), k.shader.dxil.len());
     if k.shader.dxil == r.shader.dxil {
-        return format!("unchanged\t{sizes}\t\t\t");
+        return format!("unchanged\t{sizes}\t\t\t{passes}");
     }
     if name.ends_with(".mesh") && larp_shader::emit::mesh_outputs_over_limit(&k.shader.dxil) {
         return format!("refused\t{sizes}\t\t\tmesh outputs over 32 KiB (the layer cuts only translations)");
@@ -113,5 +117,5 @@ fn one(boot: &std::path::Path, out: &std::path::Path, name: &str, c: &[u8], pack
     if ship {
         std::fs::write(out.join(format!("{name}.dxil")), &k.shader.dxil).unwrap();
     }
-    format!("{}\t{sizes}\t{}\t{diff}\t{}", rep.verdict.label(), clean(&rep.how), clean(&rep.verdict.reason()))
+    format!("{}\t{sizes}\t{}\t{diff}\t{} {passes}", rep.verdict.label(), clean(&rep.how), clean(&rep.verdict.reason()))
 }

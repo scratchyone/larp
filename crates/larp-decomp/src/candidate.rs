@@ -411,6 +411,31 @@ pub fn reference_kept(container: &[u8]) -> Option<Reference> {
     Some(Reference { shader, kept, insts })
 }
 
+/// HOME-3183's passes after today's clean-up, and what each did.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Optimised {
+    pub licm: crate::opt_licm::Licm,
+}
+
+struct OptHook(Rc<RefCell<Option<(larp_shader::emit::bitcode::check_bridge::Kept, usize, Optimised)>>>);
+
+impl Hook for OptHook {
+    fn before_clean_up(&mut self, _: &mut Bridge<'_>) {}
+    fn after_clean_up(&mut self, br: &mut Bridge<'_>) {
+        let licm = crate::opt_licm::run(br);
+        *self.0.borrow_mut() = Some((larp_shader::emit::bitcode::check_bridge::Kept::of(br), br.reached_insts(), Optimised { licm }));
+    }
+}
+
+/// Today's translation of `container` with HOME-3183's passes over its finished body.
+pub fn optimised_kept(container: &[u8]) -> Option<(Reference, Optimised)> {
+    let k = Rc::new(RefCell::new(None));
+    let (r, _) = with_hook(Box::new(OptHook(k.clone())), || larp_shader::emit::translate(container));
+    let shader = r.ok()?;
+    let (kept, insts, o) = k.borrow_mut().take()?;
+    Some((Reference { shader, kept, insts }, o))
+}
+
 /// Today's translation of `container` and `main`'s reached instructions in its finished
 /// module (the same count as [`Candidate::final_insts`]).
 pub fn final_reference_insts(container: &[u8]) -> Result<(HostShader, usize), ShaderError> {

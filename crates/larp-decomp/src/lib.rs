@@ -17,6 +17,7 @@ pub mod idiom;
 pub mod isa_dag;
 pub mod ir;
 pub mod lift;
+pub mod opt_licm;
 pub mod shrink;
 pub mod splice;
 pub mod structurize;
