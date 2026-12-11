@@ -3710,11 +3710,19 @@ impl State {
                     s.end(crate::framec::End::Barrier(why));
                     None
                 }
+                Owe::Transitions(globals, transitions) => {
+                    if !s.transition(globals, transitions) {
+                        return None;
+                    }
+                    list.noted_barrier();
+                    Some(Vec::new())
+                }
                 Owe::Recorded(..) => None,
             };
         }
         match owe {
             Owe::Offer(globals, order) => self.graph.defer(list.id(), globals, order),
+            Owe::Transitions(..) => None,
             Owe::Settle(_) => self.graph.settle(),
             Owe::Recorded(order, unseen) => {
                 self.graph.recorded(order);
@@ -3761,17 +3769,28 @@ impl State {
             } else {
                 None
             };
-            // Heap-indexed views (`SLOT_STRIDES`) have no `used` entry.
-            if t.stores_by_address
-                || plan.memory
-                || t.host.root_srvs.contains(&larp_shader::emit::SLOT_STRIDES)
-                || plan.structures
-                || stage.walks_listed
-                || stage.heap_structures
-            {
-                return crate::framec::unknown_at(line!());
-            }
             let writes = t.stores || t.stores_images;
+            // Title memory it reads by address, through views it picks from
+            // the heap (`SLOT_STRIDES`: they have no `used` entry) or
+            // through structures, which no record names: all of it
+            // (`crate::render_graph::Unnamed`). A program whose tables'
+            // reach is known writes through no view from the heap.
+            let unnamed = crate::render_graph::Unnamed {
+                stores_by_address: t.stores_by_address,
+                by_address: plan.memory,
+                heap: t.host.root_srvs.contains(&larp_shader::emit::SLOT_STRIDES),
+                structures: plan.structures || stage.walks_listed || stage.heap_structures,
+                writes,
+                replaced: t.replaced || stage.shader.hot_reloaded(),
+            };
+            let reaches = match unnamed.reach(|| stage.shader.table_reach().is_err()) {
+                Ok(reaches) => reaches,
+                Err(why) => return crate::framec::unknown_for(line!(), why),
+            };
+            if reaches {
+                crate::framec::memory_read();
+                a.read(0, u64::MAX);
+            }
             let mut unordered = 0;
             for u in &t.used {
                 match (u.root, u.kind) {
@@ -3857,6 +3876,21 @@ impl State {
                 // Ours, written by the CPU alone: the table lists in scratch
                 // memory and the view heap's raw view shifts.
                 if !uav && (slot == larp_shader::emit::SLOT_TABLES || slot == larp_shader::emit::SLOT_SHIFTS) {
+                    continue;
+                }
+                // With all title memory read (`reaches`): the memory
+                // directory and the heap's strides, which the CPU writes;
+                // the host structures, read; the page faults' and the ray
+                // sites' counters, ours, which only the host reads.
+                if reaches
+                    && if uav {
+                        slot == larp_shader::emit::SLOT_FAULTS || slot == larp_shader::emit::sites::SLOT_RT_COUNTS
+                    } else {
+                        slot == larp_shader::emit::SLOT_MEMORY
+                            || slot == larp_shader::emit::SLOT_STRIDES
+                            || larp_shader::emit::sites::is_rtas_slot(slot)
+                    }
+                {
                     continue;
                 }
                 if slot >= larp_shader::emit::sites::SLOT_RTAS {

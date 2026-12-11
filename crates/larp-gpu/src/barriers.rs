@@ -1045,6 +1045,9 @@ pub(crate) struct Read {
     /// title's order ([`Read::texture`]), and the host textures they
     /// borrow.
     textures: Vec<Texture>,
+    /// The title memory each of `textures`' textures lies in, where known
+    /// (`crate::resource::texture_span`).
+    spans: Vec<Option<(u64, u64)>>,
     copies: Vec<std::sync::Arc<crate::resource::HostTexture>>,
     /// What each of `textures` says of its texture to the list
     /// (`crate::host::HostList::stated`): its place in `copies`, and
@@ -1089,6 +1092,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.widened = 0;
     read.any_access = 0;
     read.textures.clear();
+    read.spans.clear();
     read.copies.clear();
     read.says.clear();
     read.twins.clear();
@@ -1361,6 +1365,7 @@ impl Read {
             sub: r.sub,
             flags: r.flags,
         });
+        self.spans.push(crate::resource::texture_span(resource));
         self.says.push((at, written_layout(r.layout[1])));
     }
 
@@ -1630,6 +1635,74 @@ pub(crate) enum Owe<'a> {
     /// graph does not see came with it (the copies of depth textures'
     /// twins, cleared textures).
     Recorded(crate::render_graph::Order, bool),
+    /// A call with texture barriers ([`transitions_owable`]): its global
+    /// barriers with the texture barriers' sync and access as global
+    /// barriers, and each texture barrier with the title memory of its
+    /// texture. `crate::framec`'s window may take it in (`Some`: nothing to
+    /// record now); `None`: it is recorded as any other call is.
+    Transitions(&'a [Global], Vec<((u64, u64), Transition)>),
+}
+
+/// A title texture barrier held in a `crate::framec` window
+/// (`crate::render_graph::sched::Window::transition`), with the host
+/// texture it borrows.
+pub(crate) struct Transition {
+    texture: Texture,
+    _copy: std::sync::Arc<crate::resource::HostTexture>,
+}
+
+/// The global barriers a `crate::framec` window takes in for the call
+/// `read` holds when it has texture barriers: its own, and each texture
+/// barrier's sync and access as a global barrier (any access where D3D12
+/// takes no global barrier of the pair, as [`Read::host_access`]; none
+/// where a side syncs nothing, as [`Read::take`]). `None` where the call
+/// may not be taken in: on a compute list (`is_compute`), with no texture
+/// barrier, with a depth texture's twin or a texture cleared, with a texture
+/// whose memory is not known, with a value not known, ordering
+/// execute-indirect.
+fn transitions_owable(read: &Read, is_compute: bool) -> Option<Vec<Global>> {
+    if is_compute
+        || read.textures.is_empty()
+        || !read.twins.is_empty()
+        || !read.zeroed.is_empty()
+        || read.spans.iter().any(Option::is_none)
+        || !read.kept.iter().all(|g| g.known() && !g.orders_indirect())
+    {
+        return None;
+    }
+    let mut globals = read.kept.clone();
+    for t in &read.textures {
+        let mut g = Global { sync: t.sync, access: t.access };
+        if !g.known() {
+            return None;
+        }
+        if g.sync[0] == SYNC_NONE || g.sync[1] == SYNC_NONE {
+            continue;
+        }
+        if !g.global_takes() {
+            g.access = [ACCESS_COMMON, ACCESS_COMMON];
+        }
+        if g.orders_indirect() {
+            return None;
+        }
+        if !globals.contains(&g) {
+            globals.push(g);
+        }
+    }
+    Some(globals)
+}
+
+/// A `crate::framec` window's barrier call: the global barriers `globals`
+/// (collapsed as a title call's are) and the texture barriers `transitions`.
+pub(crate) fn record_transitions_raw(list7: &ID3D12GraphicsCommandList7, globals: &[Global], transitions: &[Transition]) {
+    let mut globals = globals.to_vec();
+    if crate::perf_flags::opt_barriers() {
+        collapse_globals(&mut globals);
+    }
+    let textures: Vec<Texture> = transitions.iter().map(|t| t.texture).collect();
+    if !(globals.is_empty() && textures.is_empty()) {
+        record(list7, &globals, &textures);
+    }
 }
 
 /// What a call of the global barriers `globals` orders, for the render
@@ -1778,6 +1851,23 @@ pub(crate) fn title_groups(
                 read.copies.clear();
                 read.twins.clear();
                 return read.orders_indirect;
+            }
+            if let Some(globals) = transitions_owable(read, is_compute) {
+                let transitions = read
+                    .textures
+                    .iter()
+                    .zip(&read.says)
+                    .zip(&read.spans)
+                    .filter_map(|((t, &(at, _)), span)| {
+                        Some((span.as_ref().copied()?, Transition { texture: *t, _copy: read.copies[at].clone() }))
+                    })
+                    .collect();
+                if owe(Owe::Transitions(&globals, transitions)).is_some() {
+                    read.textures.clear();
+                    read.copies.clear();
+                    read.twins.clear();
+                    return read.orders_indirect;
+                }
             }
             if let Some(owed) = owe(Owe::Settle(not_owable(read, is_compute))) {
                 record_owed(list, &owed);

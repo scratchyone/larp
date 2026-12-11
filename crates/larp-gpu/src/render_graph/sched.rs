@@ -35,6 +35,18 @@
 //! all of this, and that every interleaving the recorded barriers allow
 //! leaves memory as the title's program run one command at a time does.
 //!
+//! Texture barriers ([`Window::transition`]). A title call with texture
+//! barriers is taken in too: its global barriers (and each texture
+//! barrier's sync and access, as a global barrier) join the merged barrier,
+//! and each texture barrier, which changes its texture's layout, goes once,
+//! in the barrier call before one level: the lowest above every dispatch
+//! held before it with any access to the texture's memory, and above the
+//! texture's last transition; a dispatch after it with any access to that
+//! memory is at that level or above. So every access to the texture keeps
+//! its side of each of its transitions, and two transitions of one texture
+//! never share a call. A transition to a level no dispatch is at gets a
+//! barrier call of its own there (after the last level: after them all).
+//!
 //! A level is a unit of its own ([`Level`]): the dispatches, and whether a
 //! barrier goes before it. A [`LevelSink`] records it; the plain one
 //! records the dispatches one by one; another backend (a work graph) may
@@ -164,9 +176,10 @@ impl Counts {
 }
 
 /// Dispatches and barrier calls of one host list, held to be recorded in
-/// levels. `N`: a dispatch as the sink records it; `T`: a barrier.
+/// levels. `N`: a dispatch as the sink records it; `T`: a barrier; `X`: a
+/// texture barrier.
 #[derive(Debug)]
-pub(crate) struct Window<N, T> {
+pub(crate) struct Window<N, T, X = ()> {
     held: Vec<Held<N>>,
     /// Every barrier taken in, once.
     barriers: Vec<T>,
@@ -182,10 +195,15 @@ pub(crate) struct Window<N, T> {
     /// The dispatches before the last barrier taken in: `held[..fenced]`.
     fenced: usize,
     levels: Levels,
+    /// The level of the last transition of each byte of title memory, as
+    /// [`Levels`]' write level.
+    moves: Levels,
+    /// The texture barriers taken in, each with the level it goes before.
+    transitions: Vec<(i64, X)>,
     unknown: u64,
 }
 
-impl<N, T> Default for Window<N, T> {
+impl<N, T, X> Default for Window<N, T, X> {
     fn default() -> Self {
         Window {
             held: Vec::new(),
@@ -196,47 +214,54 @@ impl<N, T> Default for Window<N, T> {
             top: -1,
             fenced: 0,
             levels: Levels::default(),
+            moves: Levels::default(),
+            transitions: Vec::new(),
             unknown: 0,
         }
     }
 }
 
-/// One level: its dispatches, none with a hazard with another, and whether
-/// the window's barrier is recorded before them.
+/// One level: its dispatches, none with a hazard with another, whether
+/// the window's barrier is recorded before them, and the texture barriers
+/// recorded in that call (a level of texture barriers alone has no
+/// dispatches).
 #[derive(Debug)]
-pub(crate) struct Level<N> {
+pub(crate) struct Level<N, X = ()> {
     pub(crate) barrier: bool,
+    pub(crate) textures: Vec<X>,
     pub(crate) nodes: Vec<N>,
 }
 
 /// A window taken: its levels in order, the merged barrier, and whether it
 /// is recorded after the last level too.
 #[derive(Debug)]
-pub(crate) struct Schedule<N, T> {
-    pub(crate) levels: Vec<Level<N>>,
+pub(crate) struct Schedule<N, T, X = ()> {
+    pub(crate) levels: Vec<Level<N, X>>,
     pub(crate) barriers: Vec<T>,
     pub(crate) trailing: bool,
     pub(crate) counts: Counts,
 }
 
-/// Records a [`Schedule`]: the merged barrier where it goes, then each
-/// level's dispatches.
-pub(crate) trait LevelSink<N, T> {
-    fn barrier(&mut self, barriers: &[T]);
+/// Records a [`Schedule`]: the merged barrier where it goes, with the
+/// texture barriers that go there, then each level's dispatches.
+pub(crate) trait LevelSink<N, T, X = ()> {
+    fn barrier(&mut self, barriers: &[T], textures: &[X]);
     fn level(&mut self, nodes: &[N]);
 }
 
-impl<N, T> Schedule<N, T> {
+impl<N, T, X> Schedule<N, T, X> {
     /// Hands the schedule to `sink`, in order.
-    pub(crate) fn emit(&self, sink: &mut impl LevelSink<N, T>) {
+    pub(crate) fn emit(&self, sink: &mut impl LevelSink<N, T, X>) {
         for level in &self.levels {
             if level.barrier {
-                sink.barrier(&self.barriers);
+                sink.barrier(&self.barriers, &level.textures);
             }
-            sink.level(&level.nodes);
+            if !level.nodes.is_empty() {
+                sink.level(&level.nodes);
+            }
         }
         if self.trailing {
-            sink.barrier(&self.barriers);
+            sink.barrier(&self.barriers, &[]);
         }
     }
 
@@ -247,7 +272,7 @@ impl<N, T> Schedule<N, T> {
     }
 }
 
-impl<N, T: Clone + PartialEq> Window<N, T> {
+impl<N, T: Clone + PartialEq, X> Window<N, T, X> {
     pub(crate) fn is_empty(&self) -> bool {
         self.held.is_empty()
     }
@@ -271,6 +296,30 @@ impl<N, T: Clone + PartialEq> Window<N, T> {
         self.floor = 1;
         self.fenced = self.held.len();
         None
+    }
+
+    /// The title's barrier call of the global barriers `barriers` (with its
+    /// texture barriers' sync and access as global barriers) and the texture
+    /// barriers `textures`, each with the span of title memory its texture
+    /// lies in: taken in (true), or, with no dispatch held, not (false: the
+    /// caller records it as it is).
+    pub(crate) fn transition(&mut self, barriers: &[T], textures: Vec<(Span, X)>) -> bool {
+        if self.barrier(barriers).is_some() {
+            return false;
+        }
+        for (span, x) in textures {
+            let level = 1
+                .max(self.after_unknown)
+                .max(self.levels.most(span, |w, r| w.max(r)) + 1)
+                .max(self.moves.most(span, |w, _| w) + 1);
+            // What follows with any access to the memory is at `level` or
+            // above: as if written just below it.
+            self.levels.raise(span, true, level - 1);
+            self.moves.raise(span, true, level);
+            self.top = self.top.max(level - 1);
+            self.transitions.push((level, x));
+        }
+        true
     }
 
     /// A dispatch with `access`, grouped by `group`, to hold.
@@ -307,7 +356,7 @@ impl<N, T: Clone + PartialEq> Window<N, T> {
     }
 
     /// The dispatches held, in levels, and the window emptied.
-    pub(crate) fn take(&mut self) -> Schedule<N, T> {
+    pub(crate) fn take(&mut self) -> Schedule<N, T, X> {
         let w = std::mem::take(self);
         let mut counts = Counts {
             windows: u64::from(!w.held.is_empty()),
@@ -323,8 +372,12 @@ impl<N, T: Clone + PartialEq> Window<N, T> {
         counts.switches = order.windows(2).filter(|p| w.held[p[0]].group != w.held[p[1]].group).count() as u64;
         let merged = !w.barriers.is_empty();
         let last = order.last().map(|&i| w.held[i].level);
-        let trailing = merged && order.iter().any(|&i| i < w.fenced && Some(w.held[i].level) == last);
-        let mut levels: Vec<Level<N>> = Vec::new();
+        let mut transitions = w.transitions;
+        transitions.sort_by_key(|t| t.0);
+        // A transition above the last level puts a barrier call after them all.
+        let moved_after = transitions.last().is_some_and(|t| Some(t.0) > last);
+        let trailing = merged && !moved_after && order.iter().any(|&i| i < w.fenced && Some(w.held[i].level) == last);
+        let mut levels: Vec<Level<N, X>> = Vec::new();
         let mut at_level = None;
         let mut nodes: Vec<Option<N>> = w.held.iter().map(|_| None).collect();
         let mut levels_of = Vec::with_capacity(w.held.len());
@@ -332,16 +385,41 @@ impl<N, T: Clone + PartialEq> Window<N, T> {
             levels_of.push(h.level);
             nodes[i] = Some(h.node);
         }
+        let mut moves = transitions.into_iter().peekable();
+        // The level `level` begins: its barrier call, with the texture
+        // barriers that go before it.
+        let open = |moves: &mut std::iter::Peekable<std::vec::IntoIter<(i64, X)>>,
+                    levels: &mut Vec<Level<N, X>>,
+                    at_level: &mut Option<i64>,
+                    level: i64| {
+            let mut textures = Vec::new();
+            while let Some(t) = moves.next_if(|t| t.0 == level) {
+                textures.push(t.1);
+            }
+            let barrier = !textures.is_empty() || merged && (at_level.is_some() || level > 0);
+            levels.push(Level { barrier, textures, nodes: Vec::new() });
+            *at_level = Some(level);
+        };
         for i in order {
             let level = levels_of[i];
             if at_level != Some(level) {
-                levels.push(Level { barrier: merged && (at_level.is_some() || level > 0), nodes: Vec::new() });
-                at_level = Some(level);
+                // Transitions to levels no dispatch is at, each its own call.
+                while let Some(t) = moves.peek().map(|t| t.0).filter(|&t| t < level) {
+                    open(&mut moves, &mut levels, &mut at_level, t);
+                }
+                open(&mut moves, &mut levels, &mut at_level, level);
             }
             levels.last_mut().expect("a level").nodes.push(nodes[i].take().expect("each once"));
         }
-        counts.levels = levels.len() as u64;
+        while let Some(t) = moves.peek().map(|t| t.0) {
+            open(&mut moves, &mut levels, &mut at_level, t);
+        }
+        counts.levels = levels.iter().filter(|l| !l.nodes.is_empty()).count() as u64;
         counts.recorded = levels.iter().filter(|l| l.barrier).count() as u64 + u64::from(trailing);
         Schedule { levels, barriers: w.barriers, trailing, counts }
     }
 }
+
+#[cfg(test)]
+#[path = "sched_texture_tests.rs"]
+mod texture_tests;

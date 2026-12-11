@@ -28,7 +28,7 @@
 //! are counted (`rewritten`): that the GPU does not see them is the design's
 //! claim above, and the count says how often it is relied on.
 
-use crate::barriers::Global;
+use crate::barriers::{Global, Transition};
 use crate::render_graph::Access;
 use crate::render_graph::sched::{Counts, LevelSink, Window};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -180,6 +180,15 @@ pub(crate) fn heap_read() {
     HEAP_READS.fetch_add(1, Ordering::Relaxed);
 }
 
+/// Held dispatches whose program reads title memory by address, through
+/// views it picks from the heap or through structures (read as all of
+/// title memory), since the last report.
+static MEMORY_READS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn memory_read() {
+    MEMORY_READS.fetch_add(1, Ordering::Relaxed);
+}
+
 /// The counts of the shadow that also takes unknown accesses as empty.
 static SHADOW_KNOWN: Mutex<Counts> = Mutex::new(Counts {
     windows: 0,
@@ -245,9 +254,9 @@ struct Plain<'a> {
     real: &'a mut Real,
 }
 
-impl LevelSink<Node, Global> for Plain<'_> {
-    fn barrier(&mut self, barriers: &[Global]) {
-        crate::barriers::record_globals_raw(self.list7, barriers);
+impl LevelSink<Node, Global, Transition> for Plain<'_> {
+    fn barrier(&mut self, barriers: &[Global], textures: &[Transition]) {
+        crate::barriers::record_transitions_raw(self.list7, barriers, textures);
     }
 
     fn level(&mut self, nodes: &[Node]) {
@@ -382,7 +391,7 @@ static SHADOW: Mutex<Counts> = Mutex::new(Counts {
 });
 
 struct Inner {
-    window: Window<Node, Global>,
+    window: Window<Node, Global, Transition>,
     /// The same dispatches in a window that also takes in the title barrier
     /// calls the real one may not (texture barriers and the rest of
     /// `crate::barriers::NOT_OWABLE`), as one barrier each: what admitting
@@ -447,6 +456,20 @@ impl Sched {
         let _ = inner.shadow.barrier(&[()]);
         let _ = inner.known.barrier(&[()]);
         inner.window.barrier(globals)
+    }
+
+    /// The title's call of global barriers `globals` and texture barriers
+    /// `textures` (`crate::barriers::Owe::Transitions`): taken in (true), or
+    /// not, with nothing held (false: recorded as any other call, after
+    /// [`Sched::end`]).
+    pub(crate) fn transition(&self, globals: &[Global], textures: Vec<(crate::render_graph::Span, Transition)>) -> bool {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.window.is_empty() {
+            return false;
+        }
+        let _ = inner.shadow.barrier(&[()]);
+        let _ = inner.known.barrier(&[()]);
+        inner.window.transition(globals, textures)
     }
 
     /// The title's next command is one the window does not see (`end`): what
@@ -719,10 +742,12 @@ pub(crate) fn known_report(k: &Counts, lines: &[((u32, &'static str), u64)], sec
         .map(|&((l, why), n)| if why.is_empty() { format!("draw.rs:{l} {:.0}", per(n)) } else { format!("draw.rs:{l} ({why}) {:.0}", per(n)) })
         .collect();
     format!(
-        "framec sched bound, per second over {secs:.1} s: {:.0} dispatch accesses read all title memory through heap views; admitting every title barrier call and taking unknown accesses as \
+        "framec sched bound, per second over {secs:.1} s: {:.0} dispatch accesses read all title memory through heap views, {:.0} \
+         by address, through heap-picked views or structures; admitting every title barrier call and taking unknown accesses as \
          empty (counted only, not exact): {:.0} windows of {:.0} dispatches, {:.0} levels, mean width {width:.2}, barrier \
          calls {:.0} taken in, {:.0} recorded ({:.0} saved); unknown accesses by where dispatch_access found them: {}",
         per(HEAP_READS.swap(0, Ordering::Relaxed)),
+        per(MEMORY_READS.swap(0, Ordering::Relaxed)),
         per(k.windows),
         per(k.dispatches),
         per(k.levels),

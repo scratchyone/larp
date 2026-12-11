@@ -26,7 +26,7 @@ use crate::render_graph::sched::{LevelSink, Window};
 struct Sink<'a>(&'a mut Vec<Out>);
 
 impl LevelSink<usize, u32> for Sink<'_> {
-    fn barrier(&mut self, barriers: &[u32]) {
+    fn barrier(&mut self, barriers: &[u32], _: &[()]) {
         self.0.push(Out::Barrier(barriers.to_vec()));
     }
     fn level(&mut self, nodes: &[usize]) {

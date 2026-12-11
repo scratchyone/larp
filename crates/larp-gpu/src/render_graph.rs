@@ -482,6 +482,52 @@ pub(crate) fn report(t: &Stats, secs: f64) -> String {
     )
 }
 
+/// What a stage's program reaches of title memory that no descriptor
+/// record names (`crate::draw`'s `dispatch_access`): by address
+/// (`t<SLOT_MEMORY>`), through views it picks from the heap by an index it
+/// computes (`t<SLOT_STRIDES>`), or through ray-tracing structures.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Unnamed {
+    /// It may store through raw addresses (a global or scalar store, an
+    /// atomic, a jump the decoder does not follow).
+    pub(crate) stores_by_address: bool,
+    pub(crate) by_address: bool,
+    pub(crate) heap: bool,
+    pub(crate) structures: bool,
+    /// It may store at all (through buffers or images).
+    pub(crate) writes: bool,
+    /// The code that runs is not the console's (a replacement, a reload):
+    /// what the flags say of the console's says nothing of it.
+    pub(crate) replaced: bool,
+}
+
+impl Unnamed {
+    /// How the stage's access stands: `Ok(false)`, nothing unnamed;
+    /// `Ok(true)`, it reads all title memory (every write of the program's
+    /// goes through a view the records name); `Err(why)`, unknown.
+    /// `heap_written`: whether it may write through a view from the heap
+    /// (asked only of a program that picks views from the heap and stores).
+    ///
+    /// Reads by address, through the heap and through structures write
+    /// nothing: a store by address is `stores_by_address`; a store through
+    /// a view from the heap is `heap_written`; a structure is only traced.
+    pub(crate) fn reach(&self, heap_written: impl FnOnce() -> bool) -> Result<bool, &'static str> {
+        if self.stores_by_address {
+            return Err("stores by address");
+        }
+        if !(self.by_address || self.heap || self.structures) {
+            return Ok(false);
+        }
+        if self.replaced {
+            return Err("replaced code reaching memory");
+        }
+        if self.heap && self.writes && heap_written() {
+            return Err("may write through heap views");
+        }
+        Ok(true)
+    }
+}
+
 /// The bytes the two sets of spans have in common, counting each pair.
 fn overlap(a: &[Span], b: &[Span]) -> u64 {
     let mut n = 0;
