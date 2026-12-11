@@ -60,10 +60,17 @@ fn build() -> &'static [u8; 32] {
             );
         }
         let mut hash = blake3::Hasher::new();
+        // key-neutral begin
+        hash_key_sources(&mut hash);
+        if false {
+        // key-neutral end
         for source in larp_shader::sources().iter().copied().chain([include_str!("shader_cache.rs")]) {
             hash.update(&(source.len() as u64).to_le_bytes());
             hash.update(source.as_bytes());
         }
+        // key-neutral begin
+        }
+        // key-neutral end
         hash.update(&limit.to_le_bytes());
         // So are the view heap's null slot (it differs by host GPU) and the
         // null slot that ends the title's slots there (it follows from the
@@ -712,3 +719,90 @@ fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
     assert_eq!(run_pass(&base_rules), 0);
     std::fs::remove_dir_all(dir).expect("remove test scoped cache");
 }
+// key-neutral begin
+
+/// The line that opens a key-neutral region of a translator source: lines
+/// from it to the closing one ([`NEUTRAL_END`]), both included, are left
+/// out of the translation key ([`strip_marked`]). Code that cannot change
+/// what any translation is (an entry point used only by other features,
+/// their module lines, their tests) goes in such regions, so adding it
+/// keeps every kept translation; a corpus byte-identity check of the
+/// translations is what entitles a change to them.
+const NEUTRAL_BEGIN: &str = "// key-neutral begin";
+const NEUTRAL_END: &str = "// key-neutral end";
+
+/// `source` without its key-neutral regions (whole lines from a line that
+/// is [`NEUTRAL_BEGIN`] alone, whitespace aside, to one that is
+/// [`NEUTRAL_END`] alone, both included); itself when it has none. An
+/// unclosed region runs to the end.
+pub(crate) fn strip_marked(source: &str) -> std::borrow::Cow<'_, str> {
+    if !source.contains(NEUTRAL_BEGIN) {
+        return std::borrow::Cow::Borrowed(source);
+    }
+    let mut out = String::with_capacity(source.len());
+    let mut inside = false;
+    for line in source.split_inclusive('\n') {
+        let bare = line.trim();
+        if !inside && bare == NEUTRAL_BEGIN {
+            inside = true;
+        } else if inside {
+            if bare == NEUTRAL_END {
+                inside = false;
+            }
+        } else {
+            out.push_str(line);
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+/// The sources the translation key takes ([`build`]): the translator's
+/// (`larp_shader::sources`) and this file, each without its key-neutral
+/// regions; a source that is nothing else is left out.
+fn key_sources() -> impl Iterator<Item = std::borrow::Cow<'static, str>> {
+    larp_shader::sources()
+        .iter()
+        .copied()
+        .chain([include_str!("shader_cache.rs")])
+        .map(strip_marked)
+        .filter(|s| !s.is_empty())
+}
+
+/// Hashes [`key_sources`] into `hash` as the key always has: each one's
+/// length, then its bytes.
+fn hash_key_sources(hash: &mut blake3::Hasher) {
+    for source in key_sources() {
+        hash.update(&(source.len() as u64).to_le_bytes());
+        hash.update(source.as_bytes());
+    }
+}
+
+#[cfg(test)]
+mod key_neutral_tests {
+    use super::*;
+
+    #[test]
+    fn key_neutral_regions_are_stripped_whole_lines_and_only_they() {
+        let plain = "fn a() {}\n// key-neutral beginning is not a marker\n";
+        assert!(matches!(strip_marked(plain), std::borrow::Cow::Borrowed(_)));
+        let marked = "keep 1\n  // key-neutral begin\nmod split;\n\t// key-neutral end  \nkeep 2\n// key-neutral begin\r\nx\r\n// key-neutral end\r\nkeep 3";
+        assert_eq!(strip_marked(marked), "keep 1\nkeep 2\nkeep 3");
+        assert_eq!(strip_marked("a\n// key-neutral begin\nb\n"), "a\n");
+        assert_eq!(strip_marked("// key-neutral begin\nall\n// key-neutral end\n"), "");
+        // A marker inside a line of code is no marker.
+        let literal = "const M: &str = \"// key-neutral begin\";\n";
+        assert_eq!(strip_marked(literal), literal);
+    }
+
+    /// The source part of the translation key: the BLAKE3 of the stream
+    /// [`build`] hashes from [`key_sources`]. Printed for the record of a
+    /// build (`--nocapture`); equal to b13's (2784159e) when every change
+    /// since is key-neutral.
+    #[test]
+    fn key_sources_stream_digest() {
+        let mut hash = blake3::Hasher::new();
+        hash_key_sources(&mut hash);
+        println!("key source stream blake3: {}", hash.finalize().to_hex());
+    }
+}
+// key-neutral end
