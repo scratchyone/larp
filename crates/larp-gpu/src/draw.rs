@@ -3768,7 +3768,6 @@ impl State {
                 || plan.structures
                 || stage.walks_listed
                 || stage.heap_structures
-                || plan.tables.iter().any(|tp| !tp.indexed.is_empty())
             {
                 return crate::framec::unknown_at(line!());
             }
@@ -3826,6 +3825,27 @@ impl State {
                     None => return crate::framec::unknown_at(line!()),
                 }
             }
+            // The views it picks from a table by a root constant: the entry
+            // the bind takes, (byte offset + constant << shift) / 32, as
+            // the program computes it from the same constant.
+            let writes_views = writes;
+            for tp in &plan.tables {
+                for index in &tp.indexed {
+                    let Some(&Root::Table(table)) = roots.get(usize::from(tp.slot)) else {
+                        return crate::framec::unknown_at(line!());
+                    };
+                    let constant = self.user_value(true, index.constant_slot, RootType::Constants, index.constant_dword);
+                    let k = index.byte_offset.wrapping_add(constant << index.shift) / 32;
+                    let Some(view) = crate::framec::noted_view(table + u64::from(k) * 32) else {
+                        return crate::framec::unknown_at(line!());
+                    };
+                    let uav = matches!(view, crate::descriptor::View::Unordered(..) | crate::descriptor::View::Placed(true, ..));
+                    unordered += usize::from(uav);
+                    if !view_spans(&view, uav && writes_views, &mut a) {
+                        return crate::framec::unknown_at(line!());
+                    }
+                }
+            }
             let views = stage.root_cbvs.iter().chain(&stage.root_srvs).map(|v| (v.0, false));
             for (slot, uav) in views.chain(stage.root_uavs.iter().map(|v| (v.0, true))) {
                 // Ours, written by the CPU alone: the table lists in scratch
@@ -3839,8 +3859,23 @@ impl State {
                 let Some(&Root::View(address, size)) = roots.get(usize::from(slot)) else {
                     return crate::framec::unknown_at(line!());
                 };
-                // No size stored by the setter: all memory from the address.
-                let len = if size == 0 { u64::MAX - address } else { size };
+                // No size stored by the setter: what the bind brings up to
+                // date and binds, the rest of the title buffer's host copy
+                // from the address (a constant view: of it, 64 KiB at most;
+                // `root_view`, `root_srv`, `root_uav`). Past the copy's end
+                // the view reads no title memory. With no copy, all memory
+                // from the address.
+                let len = if size != 0 {
+                    size
+                } else {
+                    // The copy the bind finds: the fed heap's, else the title buffer's.
+                    let copy = crate::heapfeed::copy_holding(address, 1).cloned().or_else(|| crate::shadow::find(address, 1));
+                    match copy {
+                        Some(s) if !uav && stage.root_cbvs.iter().any(|v| v.0 == slot) => s.left(address).min(1 << 16),
+                        Some(s) => s.left(address),
+                        None => u64::MAX - address,
+                    }
+                };
                 a.read(address, len);
                 if uav {
                     unordered += 1;
