@@ -975,10 +975,26 @@ pub fn panel(r: &Results<'_>) -> Panel {
         rows.push(plain(vec![span(2, l, Tone::Dim)]));
     }
     if let Some(saved) = &r.saved {
-        rows.push(plain(vec![span(2, larp_core::i18n::format("bench.results.saved", &[saved]), Tone::Dim)]));
+        for l in wrap(&larp_core::i18n::format("bench.results.saved", &[saved]), (COLUMNS - 4) as usize) {
+            rows.push(plain(vec![span(2, l, Tone::Dim)]));
+        }
     }
     rows.push(plain(vec![span(2, t("bench.results.close"), Tone::Dim)]));
-    Panel { columns: COLUMNS, rows }.fit(COLUMNS)
+    let mut panel = Panel { columns: COLUMNS, rows }.fit(COLUMNS);
+    // A panel widened for its text (a long translated label, a value) gets
+    // a graph as wide: drawn against the right margin, a narrower one left
+    // its left part empty.
+    if panel.columns > COLUMNS {
+        let bars = buckets(r.samples, graph_bars(panel.columns));
+        let slowest = bars.iter().copied().fold(0.0f32, f32::max);
+        let mut wide = graph_rows(&bars, graph_top(s.median_ms, slowest), s.median_ms).into_iter();
+        for row in panel.rows.iter_mut().filter(|row| matches!(row.band, Band::Bars(_))) {
+            if let Some(bars) = wide.next() {
+                row.band = Band::Bars(bars);
+            }
+        }
+    }
+    panel
 }
 
 #[cfg(test)]
@@ -1181,6 +1197,8 @@ mod tests {
     #[test]
     fn the_results_screen_shows_the_figures_and_the_graph() {
         let meta = Meta { route: "downtown".into(), about: "x".into(), settings: vec![("A".into(), "1".into()); 3], ..Meta::default() };
+        // A real run's upscaler line (DLSS RR with its preset and sizes) is long.
+        let real_output = Some(("DLSS RR  preset E".to_owned(), Some("1920x1088 -> 3840x2160".to_owned())));
         let samples = run();
         let s = summarize(&samples).unwrap();
         let prev = Previous { avg_fps: 90.0, ..Previous::default() };
@@ -1188,17 +1206,39 @@ mod tests {
             meta: &meta,
             summary: Some(&s),
             samples: &samples,
-            output: &None,
-            generation: "off",
+            output: &real_output,
+            generation: "DLSS FG 3x",
             previous: Some((&prev, true)),
-            saved: Some("bench-downtown.json".into()),
+            saved: Some("bench-downtown-20261211-054738.json".into()),
         });
         assert_eq!(p.rows.iter().filter(|r| matches!(r.band, Band::Bars(_))).count(), GRAPH_ROWS);
+        // The graph spans the panel's width, however wide its text made it.
+        for row in &p.rows {
+            if let Band::Bars(bars) = &row.band {
+                assert_eq!(bars.len(), graph_bars(p.columns), "{} columns", p.columns);
+            }
+        }
         assert!(p.rows.iter().any(|r| matches!(r.band, Band::Meter { .. })));
         let text: String = p.rows.iter().flat_map(|r| r.spans.iter().map(|s| s.text.clone() + "\n")).collect();
         assert!(text.contains("96\n"), "{text}");
         assert!(text.contains("+6.8% avg"), "{text}");
-        assert!(text.contains("bench-downtown.json"), "{text}");
-        assert!(p.columns >= COLUMNS);
+        assert!(text.contains("bench-downtown-20261211-054738.json"), "{text}");
+        // A real run's file name and settings no longer widen the panel.
+        assert_eq!(p.columns, COLUMNS, "{text}");
+        // Against a run of other settings the comparison row is wider than
+        // the panel: it widens, and the graph with it.
+        let wide = panel(&Results {
+            meta: &meta,
+            summary: Some(&s),
+            samples: &samples,
+            output: &real_output,
+            generation: "DLSS FG 3x",
+            previous: Some((&Previous { avg_fps: 90.0, low1_fps: 30.0, low01_fps: 25.0, ..Previous::default() }, false)),
+            saved: None,
+        });
+        assert!(wide.columns > COLUMNS, "{}", wide.columns);
+        let graphs: Vec<usize> =
+            wide.rows.iter().filter_map(|r| if let Band::Bars(b) = &r.band { Some(b.len()) } else { None }).collect();
+        assert_eq!(graphs, vec![graph_bars(wide.columns); GRAPH_ROWS]);
     }
 }
