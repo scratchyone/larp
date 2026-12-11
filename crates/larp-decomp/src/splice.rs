@@ -29,7 +29,7 @@ use crate::emit_dxil::{EmitError, Emitter, Env, Result};
 use crate::ir::{Function, Inst, Op, Scalar, V};
 
 /// The most reference instructions one DIR instruction may copy.
-pub const MAX_SLICE: usize = 400;
+pub const MAX_SLICE: usize = 20_000;
 
 pub struct SpliceEnv {
     snap: Snapshot,
