@@ -46,7 +46,10 @@ pub(crate) fn words(id: &str, info: Option<&Info>) -> Words {
     let named = info.filter(|i| !i.name.is_empty());
     Words {
         heading: t("achievements.toast.unlocked").to_uppercase(),
-        name: named.map_or_else(|| larp_core::i18n::format("achievements.unnamed", &[&id]), |i| i.name.clone()),
+        name: named.map_or_else(
+            || larp_core::i18n::format("achievements.unnamed", &[&id]),
+            |i| i.name.clone(),
+        ),
         detail: named
             .map(|i| i.description.clone())
             .filter(|d| !d.is_empty())
@@ -66,24 +69,29 @@ pub(crate) fn unlocked(id: &str, info: Option<Info>) {
     }
     q.1 = true;
     drop(q);
-    let spawned = std::thread::Builder::new().name("larp achievement toast".into()).spawn(|| {
-        loop {
-            let next = {
-                let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-                let next = q.0.pop_front();
-                if next.is_none() {
-                    q.1 = false;
-                }
-                next
-            };
-            let Some(words) = next else { return };
-            let words = Arc::new(words);
-            let number = larp_gpu::overlay::show_toast(Arc::new(move |w, h| paint(&words, w, h)), SHOWING);
-            std::thread::sleep(SHOWING);
-            larp_gpu::overlay::hide_toast_if(number);
-            std::thread::sleep(BETWEEN);
-        }
-    });
+    let spawned = std::thread::Builder::new()
+        .name("larp achievement toast".into())
+        .spawn(|| {
+            loop {
+                let next = {
+                    let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                    let next = q.0.pop_front();
+                    if next.is_none() {
+                        q.1 = false;
+                    }
+                    next
+                };
+                let Some(words) = next else { return };
+                let words = Arc::new(words);
+                let number = larp_gpu::overlay::show_toast(
+                    Arc::new(move |w, h| paint(&words, w, h)),
+                    SHOWING,
+                );
+                std::thread::sleep(SHOWING);
+                larp_gpu::overlay::hide_toast_if(number);
+                std::thread::sleep(BETWEEN);
+            }
+        });
     if spawned.is_err() {
         QUEUE.lock().unwrap_or_else(|e| e.into_inner()).1 = false;
     }
@@ -91,7 +99,10 @@ pub(crate) fn unlocked(id: &str, info: Option<Info>) {
 
 /// The card's rounded outline as a signed distance (negative inside).
 fn card_distance(x: f32, y: f32, w: f32, h: f32, r: f32) -> f32 {
-    let (qx, qy) = ((x - w / 2.0).abs() - (w / 2.0 - r), (y - h / 2.0).abs() - (h / 2.0 - r));
+    let (qx, qy) = (
+        (x - w / 2.0).abs() - (w / 2.0 - r),
+        (y - h / 2.0).abs() - (h / 2.0 - r),
+    );
     let outside = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt();
     outside + qx.max(qy).min(0.0) - r
 }
@@ -115,32 +126,89 @@ pub(crate) fn paint(words: &Words, width: u32, height: u32) -> Option<(u32, u32,
     c.rect(0.0, 0.0, w, h, CARD, 1.0, true);
     for y in 0..(h * 0.5) as u32 {
         let t = 1.0 - y as f32 / (h * 0.5);
-        c.rect(0.0, y as f32, w, y as f32 + 1.0, (0x2C, 0x27, 0x36), 0.55 * t * t, true);
+        c.rect(
+            0.0,
+            y as f32,
+            w,
+            y as f32 + 1.0,
+            (0x2C, 0x27, 0x36),
+            0.55 * t * t,
+            true,
+        );
     }
     let edge = s(1.2).max(1.0);
-    c.shape((0.0, 0.0, w, h), EDGE, 1.0, true, |x, y| (card_distance(x, y, w, h, r) + edge / 2.0).abs() - edge / 2.0);
+    c.shape((0.0, 0.0, w, h), EDGE, 1.0, true, |x, y| {
+        (card_distance(x, y, w, h, r) + edge / 2.0).abs() - edge / 2.0
+    });
 
     // The badge: a gold disc with a deeper rim, a trophy on it.
     let (bx, by, br) = (s(20.0) + s(36.0), h / 2.0, s(36.0));
     c.disc(bx, by, br, GOLD_DEEP);
     c.disc(bx, by, br - s(3.0), GOLD);
-    c.shape((bx - br, by - br, bx + br, by), (0xFF, 0xE3, 0x8E), 0.35, true, |x, y| {
-        ((x - bx).powi(2) + (y - by).powi(2)).sqrt() - (br - s(3.0)) + (y - by).max(0.0) * 100.0
-    });
+    c.shape(
+        (bx - br, by - br, bx + br, by),
+        (0xFF, 0xE3, 0x8E),
+        0.35,
+        true,
+        |x, y| {
+            ((x - bx).powi(2) + (y - by).powi(2)).sqrt() - (br - s(3.0)) + (y - by).max(0.0) * 100.0
+        },
+    );
     let cup_top = by - s(15.0);
     let cup_r = s(12.0);
-    c.rect(bx - cup_r, cup_top, bx + cup_r, cup_top + s(8.0), TROPHY, 1.0, true);
-    c.shape((bx - cup_r, cup_top, bx + cup_r, cup_top + s(8.0) + cup_r), TROPHY, 1.0, true, |x, y| {
-        let cy = cup_top + s(8.0);
-        let d = ((x - bx).powi(2) + (y - cy).powi(2)).sqrt() - cup_r;
-        if y < cy { (x - bx).abs() - cup_r } else { d }
-    });
+    c.rect(
+        bx - cup_r,
+        cup_top,
+        bx + cup_r,
+        cup_top + s(8.0),
+        TROPHY,
+        1.0,
+        true,
+    );
+    c.shape(
+        (bx - cup_r, cup_top, bx + cup_r, cup_top + s(8.0) + cup_r),
+        TROPHY,
+        1.0,
+        true,
+        |x, y| {
+            let cy = cup_top + s(8.0);
+            let d = ((x - bx).powi(2) + (y - cy).powi(2)).sqrt() - cup_r;
+            if y < cy { (x - bx).abs() - cup_r } else { d }
+        },
+    );
     for side in [-1.0f32, 1.0] {
-        c.ring(bx + side * (cup_r + s(1.0)), cup_top + s(7.0), s(5.0), s(2.6), TROPHY);
+        c.ring(
+            bx + side * (cup_r + s(1.0)),
+            cup_top + s(7.0),
+            s(5.0),
+            s(2.6),
+            TROPHY,
+        );
     }
-    c.rect(bx - cup_r + s(2.0), cup_top + s(2.0), bx + cup_r - s(2.0), cup_top + s(6.0), GOLD, 1.0, true);
-    c.line((bx, cup_top + s(18.0)), (bx, cup_top + s(25.0)), s(4.0), TROPHY);
-    c.rect(bx - s(9.0), cup_top + s(25.0), bx + s(9.0), cup_top + s(30.0), TROPHY, 1.0, true);
+    c.rect(
+        bx - cup_r + s(2.0),
+        cup_top + s(2.0),
+        bx + cup_r - s(2.0),
+        cup_top + s(6.0),
+        GOLD,
+        1.0,
+        true,
+    );
+    c.line(
+        (bx, cup_top + s(18.0)),
+        (bx, cup_top + s(25.0)),
+        s(4.0),
+        TROPHY,
+    );
+    c.rect(
+        bx - s(9.0),
+        cup_top + s(25.0),
+        bx + s(9.0),
+        cup_top + s(30.0),
+        TROPHY,
+        1.0,
+        true,
+    );
 
     // The words.
     let x0 = bx + br + s(20.0);
@@ -164,7 +232,8 @@ pub(crate) fn paint(words: &Words, width: u32, height: u32) -> Option<(u32, u32,
     let mut rgba = c.finish();
     for y in 0..hi {
         for x in 0..wi {
-            let cover = (0.5 - card_distance(x as f32 + 0.5, y as f32 + 0.5, w, h, r)).clamp(0.0, 1.0);
+            let cover =
+                (0.5 - card_distance(x as f32 + 0.5, y as f32 + 0.5, w, h, r)).clamp(0.0, 1.0);
             rgba[(y * wi + x) as usize][3] = (255.0 * CARD_ALPHA * cover).round() as u8;
         }
     }
@@ -185,7 +254,10 @@ mod tests {
             gamerscore: Some(20),
         };
         let w = words("12", Some(&info));
-        assert_eq!((w.name.as_str(), w.detail.as_str(), w.gamerscore.as_deref()), ("Trust", "Complete a mission.", Some("20 G")));
+        assert_eq!(
+            (w.name.as_str(), w.detail.as_str(), w.gamerscore.as_deref()),
+            ("Trust", "Complete a mission.", Some("20 G"))
+        );
         let w = words("12", None);
         assert!(w.name.contains("12"), "{}", w.name);
         assert!(!w.detail.is_empty());
@@ -203,7 +275,9 @@ mod tests {
     #[test]
     fn paints_a_card_with_clear_corners() {
         let words = words("7", None);
-        let Some((w, h, px)) = paint(&words, 1920, 1080) else { return };
+        let Some((w, h, px)) = paint(&words, 1920, 1080) else {
+            return;
+        };
         assert_eq!((w, h), (W.round() as u32, H.round() as u32));
         assert_eq!(px[0][3], 0, "the corner is clear");
         let mid = px[(h / 2 * w + w / 2) as usize];

@@ -92,18 +92,39 @@ impl Meta {
     /// `rewards`).
     pub(crate) fn parse(text: &str) -> Option<Meta> {
         let root = json::parse(text.trim_start_matches('\u{feff}'))?;
-        let items = root.list().or_else(|| root.get("achievements").and_then(Value::list))?;
+        let items = root
+            .list()
+            .or_else(|| root.get("achievements").and_then(Value::list))?;
         let mut meta = Meta::default();
         for item in items {
-            let Some(id) = item.get("id").and_then(Value::id) else { continue };
-            let text = |k: &str| item.get(k).and_then(Value::text).unwrap_or_default().trim().to_owned();
+            let Some(id) = item.get("id").and_then(Value::id) else {
+                continue;
+            };
+            let text = |k: &str| {
+                item.get(k)
+                    .and_then(Value::text)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_owned()
+            };
             let description = text("description");
-            let locked = [text("lockedDescription"), text("locked_description")].into_iter().find(|t| !t.is_empty());
-            let secret = item.get("isSecret").or_else(|| item.get("secret")).and_then(Value::boolean).unwrap_or(false);
+            let locked = [text("lockedDescription"), text("locked_description")]
+                .into_iter()
+                .find(|t| !t.is_empty());
+            let secret = item
+                .get("isSecret")
+                .or_else(|| item.get("secret"))
+                .and_then(Value::boolean)
+                .unwrap_or(false);
             let gamerscore = item.get("gamerscore").and_then(number_like).or_else(|| {
                 item.get("rewards")?.list()?.iter().find_map(|r| {
-                    let kind = r.get("type").or_else(|| r.get("valueType")).and_then(Value::text)?;
-                    kind.eq_ignore_ascii_case("gamerscore").then(|| r.get("value").and_then(number_like)).flatten()
+                    let kind = r
+                        .get("type")
+                        .or_else(|| r.get("valueType"))
+                        .and_then(Value::text)?;
+                    kind.eq_ignore_ascii_case("gamerscore")
+                        .then(|| r.get("value").and_then(number_like))
+                        .flatten()
                 })
             });
             if !meta.by_id.contains_key(&id) {
@@ -153,7 +174,12 @@ impl Ledger {
     /// The ledger kept in `dir` for title `title`: what both files hold,
     /// merged. Creates nothing until the first change.
     pub(crate) fn open(dir: &Path, title: u32) -> Ledger {
-        let mut ledger = Ledger { dir: dir.to_owned(), title, entries: BTreeMap::new(), meta: Meta::load(dir) };
+        let mut ledger = Ledger {
+            dir: dir.to_owned(),
+            title,
+            entries: BTreeMap::new(),
+            meta: Meta::load(dir),
+        };
         let state = dir.join(STATE_FILE);
         match fs::read_to_string(&state) {
             Ok(text) => match parse_state(&text) {
@@ -169,7 +195,9 @@ impl Ledger {
                 }
             },
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => tracing::warn!(path = %state.display(), error = %e, "achievements: the state file could not be read"),
+            Err(e) => {
+                tracing::warn!(path = %state.display(), error = %e, "achievements: the state file could not be read")
+            }
         }
         if let Ok(text) = fs::read_to_string(dir.join(LOG_FILE)) {
             replay(&text).into_iter().for_each(|e| ledger.merge(e));
@@ -217,7 +245,12 @@ impl Ledger {
     /// The title reported `percent` for achievement `id` at `now` (ms since
     /// 1970): the change it makes, written to both files, or none when it
     /// raises nothing. The log line is on disk before the state changes.
-    pub(crate) fn record(&mut self, id: &str, percent: u32, now: u64) -> io::Result<Option<Change>> {
+    pub(crate) fn record(
+        &mut self,
+        id: &str,
+        percent: u32,
+        now: u64,
+    ) -> io::Result<Option<Change>> {
         let id = id.trim();
         let to = percent.min(100) as u8;
         if id.is_empty() || id.contains(['\t', '\r', '\n']) {
@@ -227,8 +260,15 @@ impl Ledger {
         if to <= from {
             return Ok(None);
         }
-        let change =
-            if to >= 100 { Change::Unlocked { id: id.to_owned() } } else { Change::Progress { id: id.to_owned(), from, to } };
+        let change = if to >= 100 {
+            Change::Unlocked { id: id.to_owned() }
+        } else {
+            Change::Progress {
+                id: id.to_owned(),
+                from,
+                to,
+            }
+        };
         self.append(&change, to, now)?;
         let e = self.entries.entry(id.to_owned()).or_insert_with(|| Entry {
             id: id.to_owned(),
@@ -266,7 +306,10 @@ impl Ledger {
         };
         text.push_str(&format!("{}\t{kind}\tid={id}\tprogress={to}%", utc(now)));
         if let Some(info) = self.meta.get(id).filter(|i| !i.name.is_empty()) {
-            text.push_str(&format!("\tname={}", info.name.replace(['\t', '\r', '\n'], " ")));
+            text.push_str(&format!(
+                "\tname={}",
+                info.name.replace(['\t', '\r', '\n'], " ")
+            ));
         }
         text.push('\n');
         f.write_all(text.as_bytes())?;
@@ -285,7 +328,10 @@ impl Ledger {
     }
 
     fn state_text(&self) -> String {
-        let mut out = format!("{{\n  \"format\": 1,\n  \"title_id\": \"{:08X}\",\n  \"achievements\": [", self.title);
+        let mut out = format!(
+            "{{\n  \"format\": 1,\n  \"title_id\": \"{:08X}\",\n  \"achievements\": [",
+            self.title
+        );
         for (i, e) in self.entries().into_iter().enumerate() {
             out.push_str(if i == 0 { "\n" } else { ",\n" });
             out.push_str(&format!("    {{\"id\": {}", json::quote(&e.id)));
@@ -315,12 +361,21 @@ fn parse_state(text: &str) -> Option<Vec<Entry>> {
     let mut out = Vec::new();
     for item in items {
         let id = item.get("id").and_then(Value::id)?;
-        let progress = item.get("progress").and_then(Value::number)?.clamp(0.0, 100.0) as u8;
+        let progress = item
+            .get("progress")
+            .and_then(Value::number)?
+            .clamp(0.0, 100.0) as u8;
         let time = |k: &str| item.get(k).and_then(Value::text).and_then(parse_utc);
         let updated = time("updated_utc").unwrap_or(0);
         let first_seen = time("first_seen_utc").unwrap_or(updated);
         let unlocked = time("unlocked_utc").or((progress >= 100).then_some(updated));
-        out.push(Entry { id, progress, first_seen, updated, unlocked });
+        out.push(Entry {
+            id,
+            progress,
+            first_seen,
+            updated,
+            unlocked,
+        });
     }
     Some(out)
 }
@@ -334,7 +389,9 @@ fn replay(text: &str) -> Vec<Entry> {
             continue;
         }
         let mut fields = line.split('\t');
-        let (Some(at), Some(kind)) = (fields.next().and_then(parse_utc), fields.next()) else { continue };
+        let (Some(at), Some(kind)) = (fields.next().and_then(parse_utc), fields.next()) else {
+            continue;
+        };
         let mut id = None;
         let mut progress = None;
         for f in fields {
@@ -344,9 +401,21 @@ fn replay(text: &str) -> Vec<Entry> {
                 progress = v.trim_end_matches('%').parse::<u32>().ok();
             }
         }
-        let (Some(id), Some(p)) = (id.filter(|i| !i.is_empty()), progress) else { continue };
-        let p = if kind == "UNLOCKED" { 100 } else { p.min(100) as u8 };
-        out.push(Entry { id, progress: p, first_seen: at, updated: at, unlocked: (p >= 100).then_some(at) });
+        let (Some(id), Some(p)) = (id.filter(|i| !i.is_empty()), progress) else {
+            continue;
+        };
+        let p = if kind == "UNLOCKED" {
+            100
+        } else {
+            p.min(100) as u8
+        };
+        out.push(Entry {
+            id,
+            progress: p,
+            first_seen: at,
+            updated: at,
+            unlocked: (p >= 100).then_some(at),
+        });
     }
     out
 }
@@ -400,12 +469,26 @@ pub(crate) fn parse_utc(text: &str) -> Option<u64> {
     let t = text.trim().strip_suffix('Z')?;
     let (date, time) = t.split_once('T')?;
     let mut d = date.split('-');
-    let (y, mo, da) = (d.next()?.parse::<i64>().ok()?, d.next()?.parse::<u32>().ok()?, d.next()?.parse::<u32>().ok()?);
+    let (y, mo, da) = (
+        d.next()?.parse::<i64>().ok()?,
+        d.next()?.parse::<u32>().ok()?,
+        d.next()?.parse::<u32>().ok()?,
+    );
     let (hms, milli) = time.split_once('.').map_or((time, "0"), |(a, b)| (a, b));
     let mut h = hms.split(':');
-    let (hh, mm, ss) = (h.next()?.parse::<u64>().ok()?, h.next()?.parse::<u64>().ok()?, h.next()?.parse::<u64>().ok()?);
+    let (hh, mm, ss) = (
+        h.next()?.parse::<u64>().ok()?,
+        h.next()?.parse::<u64>().ok()?,
+        h.next()?.parse::<u64>().ok()?,
+    );
     let milli: u64 = milli.parse().ok().filter(|_| milli.len() == 3).unwrap_or(0);
-    if !(1..=12).contains(&mo) || !(1..=31).contains(&da) || hh > 23 || mm > 59 || ss > 60 || y < 1970 {
+    if !(1..=12).contains(&mo)
+        || !(1..=31).contains(&da)
+        || hh > 23
+        || mm > 59
+        || ss > 60
+        || y < 1970
+    {
         return None;
     }
     let days = u64::try_from(days_from_civil(y, mo, da)).ok()?;
@@ -420,7 +503,8 @@ mod tests {
     const T0: u64 = 1_796_974_200_000;
 
     fn dir(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("larp-achievements-{name}-{}", std::process::id()));
+        let d =
+            std::env::temp_dir().join(format!("larp-achievements-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
         d
     }
@@ -442,16 +526,29 @@ mod tests {
     fn progress_only_rises_and_repeats_write_nothing() {
         let d = dir("monotonic");
         let mut l = Ledger::open(&d, 0x7952_987A);
-        assert_eq!(l.record("7", 40, T0).unwrap(), Some(Change::Progress { id: "7".into(), from: 0, to: 40 }));
+        assert_eq!(
+            l.record("7", 40, T0).unwrap(),
+            Some(Change::Progress {
+                id: "7".into(),
+                from: 0,
+                to: 40
+            })
+        );
         assert_eq!(l.record("7", 40, T0 + 1).unwrap(), None);
         assert_eq!(l.record("7", 25, T0 + 2).unwrap(), None);
         assert_eq!(l.get("7").unwrap().progress, 40);
-        assert_eq!(l.record("7", 100, T0 + 3).unwrap(), Some(Change::Unlocked { id: "7".into() }));
+        assert_eq!(
+            l.record("7", 100, T0 + 3).unwrap(),
+            Some(Change::Unlocked { id: "7".into() })
+        );
         assert_eq!(l.record("7", 100, T0 + 4).unwrap(), None);
         assert_eq!(l.record("7", 250, T0 + 5).unwrap(), None);
         assert_eq!(l.record("8", 0, T0 + 6).unwrap(), None);
         let e = l.get("7").unwrap();
-        assert_eq!((e.progress, e.first_seen, e.unlocked), (100, T0, Some(T0 + 3)));
+        assert_eq!(
+            (e.progress, e.first_seen, e.unlocked),
+            (100, T0, Some(T0 + 3))
+        );
         let log = fs::read_to_string(d.join(LOG_FILE)).unwrap();
         let lines: Vec<&str> = log.lines().filter(|l| !l.starts_with('#')).collect();
         assert_eq!(
@@ -477,7 +574,13 @@ mod tests {
         assert_eq!(l.get("3").unwrap().progress, 55);
         assert_eq!(l.record("3", 50, T0 + 20).unwrap(), None);
         assert_eq!(l.record("12", 100, T0 + 30).unwrap(), None);
-        assert_eq!(l.entries().iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["3", "12"]);
+        assert_eq!(
+            l.entries()
+                .iter()
+                .map(|e| e.id.as_str())
+                .collect::<Vec<_>>(),
+            ["3", "12"]
+        );
         let _ = fs::remove_dir_all(&d);
     }
 
@@ -530,7 +633,10 @@ mod tests {
         .unwrap();
         let l = Ledger::open(&d, 0x7952_987A);
         let five = l.get("5").unwrap();
-        assert_eq!((five.progress, five.first_seen, five.unlocked), (80, T0 - 60_000, None));
+        assert_eq!(
+            (five.progress, five.first_seen, five.unlocked),
+            (80, T0 - 60_000, None)
+        );
         assert_eq!(l.get("9").unwrap().unlocked, Some(T0 + 600_000));
         let _ = fs::remove_dir_all(&d);
     }
@@ -539,16 +645,27 @@ mod tests {
     fn the_state_file_reads_back_with_names() {
         let d = dir("names");
         fs::create_dir_all(&d).unwrap();
-        fs::write(d.join(META_FILE), r#"[{"id":"4","name":"Quote \"this\"","isSecret":true}]"#).unwrap();
+        fs::write(
+            d.join(META_FILE),
+            r#"[{"id":"4","name":"Quote \"this\"","isSecret":true}]"#,
+        )
+        .unwrap();
         let mut l = Ledger::open(&d, 0x7952_987A);
         l.record("4", 100, T0).unwrap();
         let text = fs::read_to_string(d.join(STATE_FILE)).unwrap();
         let v = json::parse(&text).unwrap();
         let a = &v.get("achievements").unwrap().list().unwrap()[0];
         assert_eq!(a.get("name").and_then(Value::text), Some("Quote \"this\""));
-        assert_eq!(a.get("unlocked_utc").and_then(Value::text), Some("2026-12-11T07:30:00.000Z"));
+        assert_eq!(
+            a.get("unlocked_utc").and_then(Value::text),
+            Some("2026-12-11T07:30:00.000Z")
+        );
         assert_eq!(parse_state(&text).unwrap()[0].unlocked, Some(T0));
-        assert!(fs::read_to_string(d.join(LOG_FILE)).unwrap().contains("\tname=Quote \"this\"\n"));
+        assert!(
+            fs::read_to_string(d.join(LOG_FILE))
+                .unwrap()
+                .contains("\tname=Quote \"this\"\n")
+        );
         assert!(!d.join(format!("{STATE_FILE}.tmp")).exists());
         let _ = fs::remove_dir_all(&d);
     }
@@ -559,9 +676,13 @@ mod tests {
         let m = Meta::parse(service).unwrap();
         assert_eq!(m.order, ["1", "2"]);
         let one = m.get("1").unwrap();
-        assert_eq!((one.locked_description.as_str(), one.gamerscore, one.secret), ("Do it.", Some(15), false));
+        assert_eq!(
+            (one.locked_description.as_str(), one.gamerscore, one.secret),
+            ("Do it.", Some(15), false)
+        );
         assert!(m.get("2").unwrap().secret);
-        let plain = Meta::parse(r#"[{"id":3,"name":"Three","secret":true,"gamerscore":50}]"#).unwrap();
+        let plain =
+            Meta::parse(r#"[{"id":3,"name":"Three","secret":true,"gamerscore":50}]"#).unwrap();
         assert_eq!(plain.get("3").unwrap().gamerscore, Some(50));
         assert_eq!(Meta::parse("{\"nope\":1}"), None);
     }

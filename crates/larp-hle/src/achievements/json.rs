@@ -63,7 +63,11 @@ impl Value {
 /// `text` parsed, or none if it is not one JSON value (with nothing after it
 /// but whitespace).
 pub(crate) fn parse(text: &str) -> Option<Value> {
-    let mut p = Parser { s: text.as_bytes(), at: 0, depth: 0 };
+    let mut p = Parser {
+        s: text.as_bytes(),
+        at: 0,
+        depth: 0,
+    };
     let v = p.value()?;
     p.space();
     (p.at == p.s.len()).then_some(v)
@@ -162,11 +166,18 @@ impl Parser<'_> {
 
     fn number(&mut self) -> Option<Value> {
         let start = self.at;
-        while self.s.get(self.at).is_some_and(|c| matches!(c, b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9')) {
+        while self
+            .s
+            .get(self.at)
+            .is_some_and(|c| matches!(c, b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9'))
+        {
             self.at += 1;
         }
         let text = std::str::from_utf8(&self.s[start..self.at]).ok()?;
-        text.parse::<f64>().ok().filter(|n| n.is_finite()).map(Value::Number)
+        text.parse::<f64>()
+            .ok()
+            .filter(|n| n.is_finite())
+            .map(Value::Number)
     }
 
     fn hex4(&mut self) -> Option<u32> {
@@ -253,23 +264,45 @@ mod tests {
     fn parses_the_services_update_body() {
         let body = r#"{"action":"progressUpdate","serviceConfigId":"00000000-0000-0000-0000-00007952987a","titleId":2035456122,"userId":"2533274792693551","achievements":[{"id":"12","percentComplete":100}]}"#;
         let v = parse(body).unwrap();
-        assert_eq!(v.get("action").and_then(Value::text), Some("progressUpdate"));
-        assert_eq!(v.get("titleId").and_then(Value::number), Some(f64::from(0x7952_987A_u32)));
+        assert_eq!(
+            v.get("action").and_then(Value::text),
+            Some("progressUpdate")
+        );
+        assert_eq!(
+            v.get("titleId").and_then(Value::number),
+            Some(f64::from(0x7952_987A_u32))
+        );
         let a = &v.get("achievements").and_then(Value::list).unwrap()[0];
         assert_eq!(a.get("id").and_then(Value::id).as_deref(), Some("12"));
-        assert_eq!(a.get("percentComplete").and_then(Value::number), Some(100.0));
+        assert_eq!(
+            a.get("percentComplete").and_then(Value::number),
+            Some(100.0)
+        );
     }
 
     #[test]
     fn strings_round_trip_through_quote() {
         let tricky = "Tab\there \"quoted\" back\\slash é 🎉 \u{1}";
         assert_eq!(parse(&quote(tricky)), Some(Value::Text(tricky.to_owned())));
-        assert_eq!(parse(r#""\ud83c\udf89""#), Some(Value::Text("🎉".to_owned())));
+        assert_eq!(
+            parse(r#""\ud83c\udf89""#),
+            Some(Value::Text("🎉".to_owned()))
+        );
     }
 
     #[test]
     fn rejects_what_is_not_one_value() {
-        for bad in ["", "{", "[1,", r#"{"a" 1}"#, "{} {}", "tru", r#""\ud83c""#, "NaN", "\"a\nb\""] {
+        for bad in [
+            "",
+            "{",
+            "[1,",
+            r#"{"a" 1}"#,
+            "{} {}",
+            "tru",
+            r#""\ud83c""#,
+            "NaN",
+            "\"a\nb\"",
+        ] {
             assert_eq!(parse(bad), None, "{bad:?}");
         }
         let deep = "[".repeat(200) + &"]".repeat(200);

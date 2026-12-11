@@ -27,8 +27,14 @@ use ledger::{Change, Ledger};
 
 /// Variables that make a run something other than a person playing: while
 /// any is set (even empty) nothing is recorded and no toast shows.
-pub(crate) const NOT_PLAY: [&str; 6] =
-    ["LARP_BENCH_ROUTE", "LARP_BENCHMARK", "LARP_INPUT_SCRIPT", "LARP_REPLAY_CAPTURE", "LARP_REPLAY_CARD", "LARP_TEST_APPLY"];
+pub(crate) const NOT_PLAY: [&str; 6] = [
+    "LARP_BENCH_ROUTE",
+    "LARP_BENCHMARK",
+    "LARP_INPUT_SCRIPT",
+    "LARP_REPLAY_CAPTURE",
+    "LARP_REPLAY_CARD",
+    "LARP_TEST_APPLY",
+];
 
 /// Why progress is not recorded now, or none for real play. `set` tells
 /// whether a variable is set; `benchmark` whether one runs from the menu.
@@ -40,7 +46,10 @@ pub(crate) fn not_play_reason(set: impl Fn(&str) -> bool, benchmark: bool) -> Op
 }
 
 fn not_play_now() -> Option<&'static str> {
-    not_play_reason(|n| larp_core::switch::var_os(n).is_some(), crate::benchroute::benchmark::running())
+    not_play_reason(
+        |n| larp_core::switch::var_os(n).is_some(),
+        crate::benchroute::benchmark::running(),
+    )
 }
 
 /// A call to the achievements service, as its address reads.
@@ -55,17 +64,26 @@ pub(crate) enum Call {
 /// The achievements service's call `method` `url` names, or none for
 /// another service.
 pub(crate) fn call(method: &str, url: &str) -> Option<Call> {
-    let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"))?;
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
     let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
     let host = host.split(':').next().unwrap_or(host);
     if !host.eq_ignore_ascii_case("achievements.xboxlive.com") {
         return None;
     }
     let path = path.split(['?', '#']).next().unwrap_or("");
-    if method.eq_ignore_ascii_case("POST") && path.contains("/achievements/") && path.ends_with("/update") {
+    if method.eq_ignore_ascii_case("POST")
+        && path.contains("/achievements/")
+        && path.ends_with("/update")
+    {
         Some(Call::Update)
     } else {
-        Some(Call::Other(format!("{} /{}", method.to_ascii_uppercase(), path)))
+        Some(Call::Other(format!(
+            "{} /{}",
+            method.to_ascii_uppercase(),
+            path
+        )))
     }
 }
 
@@ -126,7 +144,9 @@ fn with_ledger<R>(f: impl FnOnce(&mut Ledger) -> R) -> Option<R> {
 /// The title asked for a token for `method` `url` with `body`: read an
 /// achievements report out of it.
 pub(crate) fn token_request(method: &str, url: &str, body: &[u8]) {
-    let Some(call) = call(method, url) else { return };
+    let Some(call) = call(method, url) else {
+        return;
+    };
     let Call::Update = call else {
         if let Call::Other(what) = call {
             once(what);
@@ -135,7 +155,10 @@ pub(crate) fn token_request(method: &str, url: &str, body: &[u8]) {
     };
     let title = title_dir().map_or(0, |(_, id)| id);
     let Some(reports) = updates(body, title) else {
-        tracing::warn!(bytes = body.len(), "achievements: an update the layer cannot read, not recorded");
+        tracing::warn!(
+            bytes = body.len(),
+            "achievements: an update the layer cannot read, not recorded"
+        );
         return;
     };
     let blocked = not_play_now();
@@ -151,9 +174,15 @@ pub(crate) fn token_request(method: &str, url: &str, body: &[u8]) {
             (change, info)
         });
         match done {
-            None => tracing::warn!(id = %id, percent, "achievements: progress reported, no title data folder to keep it in"),
-            Some((Err(e), _)) => tracing::error!(id = %id, percent, error = %e, "achievements: progress NOT recorded"),
-            Some((Ok(None), _)) => tracing::info!(id = %id, percent, "achievements: progress reported, already kept"),
+            None => {
+                tracing::warn!(id = %id, percent, "achievements: progress reported, no title data folder to keep it in")
+            }
+            Some((Err(e), _)) => {
+                tracing::error!(id = %id, percent, error = %e, "achievements: progress NOT recorded")
+            }
+            Some((Ok(None), _)) => {
+                tracing::info!(id = %id, percent, "achievements: progress reported, already kept")
+            }
             Some((Ok(Some(Change::Progress { from, to, .. })), _)) => {
                 tracing::info!(id = %id, from, to, "achievements: progress recorded");
             }
@@ -216,11 +245,21 @@ pub(crate) fn listed(ledger: &Ledger) -> Vec<Shown> {
             let hide = secret && unlocked.is_none();
             let nonempty = |t: &str| (!t.is_empty()).then(|| t.to_owned());
             Shown {
-                name: if hide { None } else { info.and_then(|i| nonempty(&i.name)) },
+                name: if hide {
+                    None
+                } else {
+                    info.and_then(|i| nonempty(&i.name))
+                },
                 description: if hide {
                     None
                 } else {
-                    info.and_then(|i| nonempty(if unlocked.is_some() { &i.description } else { &i.locked_description }))
+                    info.and_then(|i| {
+                        nonempty(if unlocked.is_some() {
+                            &i.description
+                        } else {
+                            &i.locked_description
+                        })
+                    })
                 },
                 secret,
                 progress: e.map_or(0, |e| e.progress),
@@ -258,26 +297,56 @@ mod tests {
         let url = "https://achievements.xboxlive.com/users/xuid(2533274792693551)/achievements/00000000-0000-0000-0000-00007952987a/update";
         assert_eq!(call("POST", url), Some(Call::Update));
         assert_eq!(call("post", &format!("{url}?x=1")), Some(Call::Update));
-        assert!(matches!(call("GET", "https://achievements.xboxlive.com/users/xuid(1)/achievements?titleId=1"), Some(Call::Other(_))));
-        assert_eq!(call("POST", "https://userpresence.xboxlive.com/users/xuid(1)/devices/current/titles/current"), None);
-        assert_eq!(call("POST", "https://achievements.xboxlive.com.evil.example/a/achievements/b/update"), None);
+        assert!(matches!(
+            call(
+                "GET",
+                "https://achievements.xboxlive.com/users/xuid(1)/achievements?titleId=1"
+            ),
+            Some(Call::Other(_))
+        ));
+        assert_eq!(
+            call(
+                "POST",
+                "https://userpresence.xboxlive.com/users/xuid(1)/devices/current/titles/current"
+            ),
+            None
+        );
+        assert_eq!(
+            call(
+                "POST",
+                "https://achievements.xboxlive.com.evil.example/a/achievements/b/update"
+            ),
+            None
+        );
         assert_eq!(call("POST", "not a url"), None);
     }
 
     #[test]
     fn reads_every_achievement_of_an_update_for_this_title() {
         let body = br#"{"action":"progressUpdate","serviceConfigId":"x","titleId":2035456122,"userId":"1","achievements":[{"id":"12","percentComplete":100},{"id":"3","percentComplete":45},{"id":"","percentComplete":5}]}"#;
-        assert_eq!(updates(body, 0x7952_987A), Some(vec![("12".into(), 100), ("3".into(), 45)]));
-        assert_eq!(updates(body, 0), Some(vec![("12".into(), 100), ("3".into(), 45)]));
+        assert_eq!(
+            updates(body, 0x7952_987A),
+            Some(vec![("12".into(), 100), ("3".into(), 45)])
+        );
+        assert_eq!(
+            updates(body, 0),
+            Some(vec![("12".into(), 100), ("3".into(), 45)])
+        );
         assert_eq!(updates(body, 0x1234_5678), Some(vec![]));
         assert_eq!(updates(b"not json", 0), None);
-        assert_eq!(updates(br#"{"achievements":[{"id":7,"percentComplete":250}]}"#, 0), Some(vec![("7".into(), 100)]));
+        assert_eq!(
+            updates(br#"{"achievements":[{"id":7,"percentComplete":250}]}"#, 0),
+            Some(vec![("7".into(), 100)])
+        );
     }
 
     #[test]
     fn records_only_real_play() {
         assert_eq!(not_play_reason(|_| false, false), None);
-        assert_eq!(not_play_reason(|_| false, true), Some("a benchmark is running"));
+        assert_eq!(
+            not_play_reason(|_| false, true),
+            Some("a benchmark is running")
+        );
         for name in NOT_PLAY {
             assert_eq!(not_play_reason(|n| n == name, false), Some(name));
         }
@@ -286,7 +355,8 @@ mod tests {
 
     #[test]
     fn secret_achievements_stay_hidden_until_unlocked() {
-        let d = std::env::temp_dir().join(format!("larp-achievements-listed-{}", std::process::id()));
+        let d =
+            std::env::temp_dir().join(format!("larp-achievements-listed-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         std::fs::write(
@@ -306,9 +376,15 @@ mod tests {
         let order: Vec<&str> = shown.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(order, ["99", "3", "2", "4", "1"]);
         let by = |id: &str| shown.iter().find(|s| s.id == id).unwrap().clone();
-        assert_eq!((by("3").name.as_deref(), by("3").description.as_deref()), (Some("Other twist"), Some("Another.")));
+        assert_eq!(
+            (by("3").name.as_deref(), by("3").description.as_deref()),
+            (Some("Other twist"), Some("Another."))
+        );
         assert!(by("2").hidden());
-        assert_eq!((by("2").name, by("2").description, by("2").progress), (None, None, 50));
+        assert_eq!(
+            (by("2").name, by("2").description, by("2").progress),
+            (None, None, 50)
+        );
         assert_eq!(by("4").description.as_deref(), Some("Grind 100."));
         assert_eq!(by("1").description.as_deref(), Some("Do it."));
         assert_eq!((by("99").name, by("99").unlocked), (None, Some(4_000)));
