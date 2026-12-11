@@ -159,6 +159,12 @@ impl SpliceEnv {
                 let x = args(self, all)?;
                 OpDef::Gep(t, x[0], x[1..].to_vec())
             }
+            // A load of memory the reference wrote at the same machine instruction (a
+            // cross-lane exchange of a wave of 64 run as two of 32): nothing in the
+            // candidate wrote it.
+            OpDef::Load(_) if self.origins.get(i as usize).is_some_and(|&o| o.0 != u32::MAX && !self.effects_of(o).is_empty()) => {
+                return Err(EmitError::Env("reference slice reads memory its own instruction wrote".into()));
+            }
             OpDef::Load(p) => OpDef::Load(args(self, vec![p])?[0]),
             OpDef::Phi(_) => return Err(EmitError::Env("reference slice through a phi".into())),
             OpDef::Store(..) | OpDef::AtomicRmw(..) | OpDef::CmpXchg(..) => {
