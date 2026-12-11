@@ -5762,7 +5762,18 @@ void main(float4 pos : SV_Position) {
             }
         }
         rows.push(format!("summary,split,\"{split_ok} of {split_tried} ok\",\"\""));
-        std::fs::write(&csv_path, rows.join("\n") + "\n").expect("the csv");
-        println!("split pipelines made: {split_ok} of {split_tried}; {}", csv_path.display());
+        let csv = rows.join("\n") + "\n";
+        let beside_exe = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("replay.csv")));
+        let written = [Some(csv_path), beside_exe, Some(std::env::temp_dir().join("replay.csv"))]
+            .into_iter()
+            .flatten()
+            .find(|path| match std::fs::write(path, &csv) {
+                Ok(()) => true,
+                Err(e) => {
+                    println!("the csv not written at {}: {e}", path.display());
+                    false
+                }
+            });
+        println!("split pipelines made: {split_ok} of {split_tried}; csv: {}", written.map_or_else(|| "nowhere".to_owned(), |p| p.display().to_string()));
     }
 }
