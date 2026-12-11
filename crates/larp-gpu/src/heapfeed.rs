@@ -2019,7 +2019,80 @@ static READERS: OnceLock<Readers> = OnceLock::new();
 /// The submission whose flush runs, 0 between flushes.
 static FLUSHING: AtomicU64 = AtomicU64::new(0);
 /// Blocks held back at a flush: offset in the heap, their bytes then.
-static SPILLS: Mutex<Vec<(u64, Vec<u8>)>> = Mutex::new(Vec::new());
+static SPILLS: Mutex<Vec<(u64, Spilled)>> = Mutex::new(Vec::new());
+
+/// A held-back piece's bytes: in the spill ring's upload memory at an
+/// offset (taken there once, [`spill`]), or, when the ring had no room, in
+/// memory of its own.
+pub(crate) enum Spilled {
+    Ring(u64, u64),
+    Own(Vec<u8>),
+}
+
+/// Upload memory the flush takes held-back bytes into, used again as the
+/// submissions whose copies read it finish: its buffer, mapping, size, the
+/// next free offset, and the pieces in use (offset, bytes, submission; 0
+/// until [`take_spills`] numbers them).
+struct SpillRing {
+    buffer: ID3D12Resource,
+    at: usize,
+    space: RingSpace,
+}
+
+/// [`SpillRing`]'s bookkeeping, apart from its memory.
+pub(crate) struct RingSpace {
+    size: usize,
+    head: usize,
+    used: std::collections::VecDeque<(usize, usize, u64)>,
+}
+// SAFETY: a D3D12 resource (free-threaded) and its mapping, kept for the run.
+unsafe impl Send for SpillRing {}
+
+const SPILL_RING: usize = 64 << 20;
+static RING: Mutex<Option<SpillRing>> = Mutex::new(None);
+
+impl RingSpace {
+    pub(crate) fn new(size: usize) -> RingSpace {
+        RingSpace { size, head: 0, used: std::collections::VecDeque::new() }
+    }
+
+    /// The pieces taken since the last call: in use until submission `k`
+    /// has finished.
+    pub(crate) fn number(&mut self, k: u64) {
+        for e in self.used.iter_mut().filter(|e| e.2 == 0) {
+            e.2 = k;
+        }
+    }
+
+    /// `len` bytes of the ring, past the pieces whose copies may still read
+    /// (their submissions not finished, or not yet numbered); `None` without
+    /// room.
+    pub(crate) fn take(&mut self, len: usize, finished: u64) -> Option<usize> {
+        let len = len.next_multiple_of(16);
+        while let Some(&(_, _, k)) = self.used.front() {
+            if k == 0 || k > finished {
+                break;
+            }
+            self.used.pop_front();
+        }
+        let from = match self.used.front().map(|e| e.0) {
+            None => (len <= self.size).then_some(0),
+            // Free: from the head to the end, and from the start to the oldest piece.
+            Some(t) if self.head >= t => {
+                if self.head + len <= self.size {
+                    Some(self.head)
+                } else {
+                    (len < t).then_some(0)
+                }
+            }
+            // Free: from the head to the oldest piece.
+            Some(t) => (self.head + len < t).then_some(self.head),
+        }?;
+        self.head = from + len;
+        self.used.push_back((from, len, 0));
+        Some(from)
+    }
+}
 /// The guard's counts: asks noted, of them of unknown extent, segments
 /// marked; blocks the feeder held back; spilled pieces and bytes; spill
 /// lists sent and their bytes.
@@ -2093,32 +2166,62 @@ fn writable(at: usize, flushing: bool) -> bool {
 /// A held-back piece `[from, to)` of title memory at the flush: its bytes
 /// now, for a copy ahead of the flushing submission.
 fn spill(from: usize, to: usize) {
-    let mut bytes = vec![0u8; to - from];
-    take(from, bytes.as_mut_ptr(), to - from);
+    let len = to - from;
+    let mut ring = RING.lock().unwrap_or_else(|e| e.into_inner());
+    if ring.is_none()
+        && let Some((buffer, at)) = crate::host::host().and_then(|h| h.upload_buffer(crate::hostmem::Pool::FedHeap, SPILL_RING as u64))
+    {
+        *ring = Some(SpillRing { buffer, at: at as usize, space: RingSpace::new(SPILL_RING) });
+    }
     let hs = RANGE[0].load(Ordering::Acquire) as usize;
+    if let Some(r) = ring.as_mut()
+        && let Some(off) = r.space.take(len, crate::host::finished())
+    {
+        take(from, (r.at + off) as *mut u8, len);
+        drop(ring);
+        count(GUARD + 4, 1);
+        count(GUARD + 5, len as u64);
+        SPILLS.lock().unwrap_or_else(|e| e.into_inner()).push(((from - hs) as u64, Spilled::Ring(off as u64, len as u64)));
+        return;
+    }
+    drop(ring);
+    let mut bytes = vec![0u8; len];
+    take(from, bytes.as_mut_ptr(), len);
     count(GUARD + 4, 1);
     count(GUARD + 5, (to - from) as u64);
-    SPILLS.lock().unwrap_or_else(|e| e.into_inner()).push(((from - hs) as u64, bytes));
+    SPILLS.lock().unwrap_or_else(|e| e.into_inner()).push(((from - hs) as u64, Spilled::Own(bytes)));
 }
 
 /// After the flush for submission `k`: the held-back pieces, with the card
 /// buffer the feeder writes (the fed heap's, or the verifier's), their
 /// segments marked as read by `k` (the copy runs ahead of `k`'s lists).
-pub(crate) fn take_spills(k: u64) -> Option<(Vec<(u64, Vec<u8>)>, ID3D12Resource)> {
+pub(crate) fn take_spills(k: u64) -> Option<(Vec<(u64, Spilled)>, ID3D12Resource, Option<ID3D12Resource>)> {
     FLUSHING.store(0, Ordering::Release);
     let r = READERS.get()?;
     let spills = std::mem::take(&mut *SPILLS.lock().unwrap_or_else(|e| e.into_inner()));
-    for (off, bytes) in &spills {
-        let (a, b) = ((off >> SEGMENT_SHIFT) as usize, ((off + bytes.len() as u64 - 1) >> SEGMENT_SHIFT) as usize);
+    for (off, piece) in &spills {
+        let len = match piece {
+            Spilled::Ring(_, len) => *len,
+            Spilled::Own(bytes) => bytes.len() as u64,
+        };
+        let (a, b) = ((off >> SEGMENT_SHIFT) as usize, ((off + len - 1) >> SEGMENT_SHIFT) as usize);
         for s in a..=b.min(r.len() - 1) {
             r.mark(s, k);
         }
     }
+    // The ring's pieces taken for this flush: in use until `k` has finished.
+    let ring = {
+        let mut ring = RING.lock().unwrap_or_else(|e| e.into_inner());
+        ring.as_mut().map(|ring| {
+            ring.space.number(k);
+            ring.buffer.clone()
+        })
+    };
     let target = match VERIFY.get() {
         Some(v) => v.buffer.clone(),
         None => FED.get()?.buffer.clone(),
     };
-    Some((spills, target))
+    Some((spills, target, ring))
 }
 
 /// Counts a sent spill list: its pieces and bytes.
@@ -2542,6 +2645,28 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
 
 #[cfg(test)]
 mod tests {
+
+    /// The spill ring never hands out bytes a copy of an unfinished
+    /// submission still reads, wraps once the oldest pieces are done, and
+    /// says no when full.
+    #[test]
+    fn the_spill_ring_reuses_only_finished_pieces() {
+        let mut r = RingSpace::new(1024);
+        let a = r.take(400, 0).unwrap();
+        r.number(5);
+        let b = r.take(400, 0).unwrap();
+        r.number(6);
+        assert_eq!((a, b), (0, 400));
+        // 5 and 6 unfinished: no room for 400 more (224 left at the end).
+        assert_eq!(r.take(400, 4), None);
+        // 5 finished: its 400 bytes at the start come back.
+        let c = r.take(300, 5).unwrap();
+        assert_eq!(c, 0);
+        r.number(7);
+        assert!(c + 304 <= b, "handed out bytes of piece 6 still in use");
+        // Everything finished: the ring is free again.
+        assert!(r.take(1000, 7).is_some());
+    }
 
     /// The guard's table: a segment two submissions read is written
     /// straight by the feeder only once both have finished, and by the flush

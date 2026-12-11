@@ -9469,33 +9469,58 @@ impl Host {
     /// graphics queue, ahead of `number`'s lists and behind every live
     /// flight, so none lands under a reader.
     fn feed_spill_send(&self, number: u64) {
-        let Some((spills, target)) = crate::heapfeed::take_spills(number) else { return };
+        use crate::heapfeed::Spilled;
+        let Some((spills, target, ring)) = crate::heapfeed::take_spills(number) else { return };
         if spills.is_empty() {
             return;
         }
-        let total: usize = spills.iter().map(|s| s.1.len()).sum();
-        let Some((upload, at)) = self.upload_buffer(Pool::FedHeap, total as u64) else {
-            fail(format_args!("no upload memory for the fed heap's held-back blocks ({total} bytes)"));
+        // Pieces the ring had no room for: one upload buffer of their own.
+        let own: usize = spills.iter().map(|s| if let Spilled::Own(b) = &s.1 { b.len() } else { 0 }).sum();
+        let upload = if own > 0 {
+            let Some((upload, at)) = self.upload_buffer(Pool::FedHeap, own as u64) else {
+                fail(format_args!("no upload memory for the fed heap's held-back blocks ({own} bytes)"));
+            };
+            let mut offset = 0usize;
+            for (_, piece) in &spills {
+                if let Spilled::Own(bytes) = piece {
+                    // SAFETY: the mapped upload buffer of `own` bytes.
+                    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), at.add(offset), bytes.len()) };
+                    offset += bytes.len();
+                }
+            }
+            Some(upload)
+        } else {
+            None
         };
-        let mut offset = 0usize;
-        for (_, bytes) in &spills {
-            // SAFETY: the mapped upload buffer of `total` bytes.
-            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), at.add(offset), bytes.len()) };
-            offset += bytes.len();
-        }
         self.graphics_send(crate::queues::SEND_READBACK, |_| true);
         let Some((lease, list)) = self.small_list() else {
             fail(format_args!("no host list for the fed heap's held-back blocks"));
         };
         crate::cardzones::layer(&list, true, "layer: the fed heap's held-back blocks");
+        let mut total = 0usize;
         // SAFETY: the list's last submission finished; live buffers (the
-        // upload is retired behind this submission, the target lives for the run).
+        // ring lives for the run and its pieces are kept until this
+        // submission has finished; an own upload is retired behind it; the
+        // target lives for the run).
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
                 let mut offset = 0u64;
-                for (to, bytes) in &spills {
-                    list.CopyBufferRegion(&target, *to, &upload, offset, bytes.len() as u64);
-                    offset += bytes.len() as u64;
+                for (to, piece) in &spills {
+                    match piece {
+                        Spilled::Ring(at, len) => {
+                            if let Some(ring) = &ring {
+                                list.CopyBufferRegion(&target, *to, ring, *at, *len);
+                                total += *len as usize;
+                            }
+                        }
+                        Spilled::Own(bytes) => {
+                            if let Some(upload) = &upload {
+                                list.CopyBufferRegion(&target, *to, upload, offset, bytes.len() as u64);
+                                offset += bytes.len() as u64;
+                                total += bytes.len();
+                            }
+                        }
+                    }
                 }
                 crate::cardzones::layer_close(&list);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
@@ -9509,7 +9534,9 @@ impl Host {
             fail(format_args!("the fed heap's held-back blocks could not be sent ({e})"));
         }
         self.card_sent(crate::queues::GRAPHICS);
-        retire(upload);
+        if let Some(upload) = upload {
+            retire(upload);
+        }
         keep_small(number, (lease, list), Vec::new());
         crate::heapfeed::spills_sent(spills.len(), total);
     }
