@@ -122,7 +122,7 @@ impl EmitHook {
             )
         };
         if f.wave64 && larp_shader::emit::host_uses_wave32() && f.insts().iter().any(cross_lane) {
-            let mut ops: Vec<String> = f.insts().iter().filter(cross_lane).map(|i| crate::splice::op_name(&i.op)).collect();
+            let mut ops: Vec<String> = f.insts().into_iter().filter(|i| cross_lane(&i)).map(|i| crate::splice::op_name(&i.op)).collect();
             ops.sort();
             ops.dedup();
             *self.out.borrow_mut() =
