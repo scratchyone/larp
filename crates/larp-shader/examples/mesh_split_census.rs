@@ -38,6 +38,11 @@ fn main() {
     larp_shader::emit::set_view_heap_limit(999_999);
     larp_shader::emit::set_view_title_limit(606_783);
     larp_shader::emit::set_split_debug(std::env::var_os("LARP_SPLIT_DEBUG").is_some());
+    // `SPLIT_WINDY=1`: windy's host exactly (NVIDIA; its title end, title_end(1,000,000)).
+    if std::env::var_os("SPLIT_WINDY").is_some() {
+        larp_shader::emit::set_host_nvidia(true);
+        larp_shader::emit::set_view_title_limit(606_782);
+    }
     let dir = a.get(3).filter(|d| !d.is_empty()).cloned();
     if let Some(d) = &dir {
         std::fs::create_dir_all(d).unwrap();
