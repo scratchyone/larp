@@ -1,0 +1,3 @@
+# Recorded corpus censuses (larp_shader::epoch). Written by the census_gate
+# example, never by hand: row <epoch> <source digest> <corpus sha256>
+# <profile digest> <baseline digest>. Digests only: no per-program data.

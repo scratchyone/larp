@@ -1441,7 +1441,7 @@ pub(crate) mod library;
 pub(crate) mod hotreload;
 mod make;
 pub(crate) use make::ReadyCache;
-mod manifest;
+pub(crate) mod manifest;
 mod probe;
 mod rolling;
 pub(crate) mod samplers;
