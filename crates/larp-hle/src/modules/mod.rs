@@ -10,6 +10,7 @@
 
 pub mod apu;
 pub mod audio;
+pub mod benchseed;
 pub mod bink;
 pub mod d3d12x;
 pub mod display;
@@ -70,6 +71,10 @@ pub(crate) fn all_with(title_memory: bool) -> Vec<HleModule> {
     ];
     if title_memory {
         all.push(xmem::release_module());
+    }
+    // First, so that its sources win over every other module's.
+    if let Some(seeded) = benchseed::module() {
+        all.insert(0, seeded);
     }
     all
 }
