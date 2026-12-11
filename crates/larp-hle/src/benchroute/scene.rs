@@ -32,6 +32,7 @@
 //! timelapse_hours_per_s = 0.2   ; the sweep's pace instead of its seconds, or alone: from `clock` on
 //! camera = car                  ; follow (the game's, default), free, orbit, car or path: a script camera
 //! smooth_s = 2                  ; path: seconds of the path its place and look are averaged over (0: none)
+//! stop = name, x, y, z, heading, pitch, hh:mm, weather[, hold_s]  ; path: a tour, instead of a path (z above the ground, `@z` absolute)
 //! camera_pos = x, y, z          ; free: where it stands
 //! orbit_radius = 4.5            ; orbit: metres out (orbit_height 1.5, orbit_speed 6 deg/s,
 //! orbit_start = 0               ;   orbit_start degrees off the subject's heading,
@@ -59,7 +60,7 @@
 
 use std::f32::consts::TAU;
 
-use super::cinema::{self, Camera, Cinema, Subject, SweepEnd, Target, Timelapse, Vec3, View};
+use super::cinema::{self, Camera, Cinema, Stop, Subject, SweepEnd, Target, Timelapse, Vec3, View};
 
 /// The weather types a scene may ask for: the ones ViceMenu sets on
 /// 1.0.2.1 (its `kWeathers`), hashed with `joaat` when set.
@@ -82,6 +83,10 @@ pub(super) const WEATHERS: &[&str] = &[
 pub(super) const DEFAULT_REFERENCE: f32 = 5.0;
 /// The camera pitch (radians) without a `pitch` or a point to look at.
 pub(super) const DEFAULT_PITCH: f32 = -0.15;
+/// A tour stop's hold unless it says, and the least (its streaming, then
+/// its captures and profiles, need the time).
+pub(super) const DEFAULT_STOP_HOLD: f32 = 30.0;
+pub(super) const MIN_STOP_HOLD: f32 = 15.0;
 /// The seconds of path a path camera is averaged over unless `smooth_s` says.
 pub(super) const DEFAULT_SMOOTH: f32 = 2.0;
 /// The moments of the path averaged for one view of a path camera.
@@ -366,6 +371,22 @@ impl Scene {
         })
     }
 
+    /// A tour's stop `seconds` in, and the seconds into it; past the last
+    /// stop's hold, the last stop held (its seconds past its hold). None
+    /// without a tour.
+    pub(super) fn tour_at(&self, seconds: f32) -> Option<(usize, f32)> {
+        let stops = &self.cinema.tour;
+        let last = stops.len().checked_sub(1)?;
+        let mut t = seconds.max(0.0);
+        for (i, s) in stops.iter().enumerate() {
+            if t < s.hold || i == last {
+                return Some((i, t));
+            }
+            t -= s.hold;
+        }
+        None
+    }
+
     /// The clock (hour, minute, second) `seconds` into the flight.
     pub(super) fn clock_at(&self, seconds: f32) -> (u8, u8, u8) {
         cinema::clock_at(self.clock, self.cinema.timelapse, seconds)
@@ -391,6 +412,18 @@ impl Scene {
             self.lap()
         );
         let c = &self.cinema;
+        if !c.tour.is_empty() {
+            line = format!(
+                "a tour of {} stops ({}), a stop's own time and weather, {:.0} s",
+                c.tour.len(),
+                c.tour
+                    .iter()
+                    .map(|s| s.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                self.lap()
+            );
+        }
         if c.camera.detached() {
             line += &format!(", {} camera", c.camera.mode());
             if let Some(fov) = c.fov {
@@ -478,6 +511,7 @@ struct Draft {
     heading: Option<f32>,
     car_model: Option<u64>,
     smooth: Option<f32>,
+    stops: Vec<Stop>,
 }
 
 impl Draft {
@@ -517,6 +551,7 @@ impl Draft {
             heading: None,
             car_model: None,
             smooth: None,
+            stops: Vec::new(),
         }
     }
 
@@ -730,7 +765,11 @@ impl Draft {
         if self.car_model.is_some() && subject == Subject::Player {
             return Err("`car_model` needs a car (`subject = car` or `current_vehicle`)".into());
         }
+        if !self.stops.is_empty() && !path {
+            return Err("`stop` is for `camera = path` (a tour)".into());
+        }
         let cinema = Cinema {
+            tour: self.stops.clone(),
             camera,
             fov: self.fov,
             camera_type: self
@@ -744,9 +783,25 @@ impl Draft {
         Ok((cinema, clock, look))
     }
 
-    fn finish(self) -> Result<Scene, String> {
+    fn finish(mut self) -> Result<Scene, String> {
         let at = |what: &str| format!("scene `{}` (line {}): {what}", self.name, self.line);
         valid_name(&self.name).map_err(|e| at(&e))?;
+        if !self.stops.is_empty() {
+            if !self.waypoints.is_empty() {
+                return Err(at("a tour (`stop`) has no `waypoint`, `orbit` or `place`"));
+            }
+            // The path is the first stop, held for the whole tour (the
+            // tour itself places the camera).
+            let first = &self.stops[0];
+            let hold: f32 = self.stops.iter().map(|s| s.hold).sum();
+            self.waypoints.push(Waypoint {
+                x: first.at.0,
+                y: first.at.1,
+                z: first.z,
+                speed: 1.0,
+                hold,
+            });
+        }
         if self.waypoints.is_empty() {
             return Err(at("no `waypoint`, `orbit` or `place`"));
         }
@@ -848,6 +903,55 @@ fn hold_in_range(hold: f32) -> Result<(), String> {
 }
 
 /// `hour:minute`.
+/// `name, x, y, z, heading, pitch, hh:mm, weather[, hold_s]`.
+fn stop(value: &str) -> Result<Stop, String> {
+    const FORM: &str = "stop is `name, x, y, z, heading, pitch, hh:mm, weather[, hold_s]`";
+    let parts: Vec<&str> = value.split(',').map(str::trim).collect();
+    if !(8..=9).contains(&parts.len()) {
+        return Err(FORM.into());
+    }
+    let name = parts[0].to_owned();
+    valid_name(&name)?;
+    let absolute = parts[3].starts_with('@');
+    let mut fields: Vec<&str> = parts[1..6].to_vec();
+    fields[2] = fields[2].trim_start_matches('@');
+    let v = numbers(&fields.join(","), 5, 5).map_err(|e| format!("{FORM}: {e}"))?;
+    place(v[0], v[1])?;
+    height_in_range(v[2])?;
+    if !(-89.0..=89.0).contains(&v[4]) {
+        return Err(format!("pitch {} is not in -89..89 degrees", v[4]));
+    }
+    let clock = time_of_day(parts[6])?;
+    let weather = parts[7].to_ascii_lowercase();
+    if !WEATHERS.contains(&weather.as_str()) {
+        return Err(format!(
+            "{:?} is not a weather ({})",
+            parts[7],
+            WEATHERS.join(", ")
+        ));
+    }
+    let hold = match parts.get(8) {
+        Some(h) => numbers(h, 1, 1)?[0],
+        None => DEFAULT_STOP_HOLD,
+    };
+    if !(MIN_STOP_HOLD..=3600.0).contains(&hold) {
+        return Err(format!(
+            "a stop's hold {hold} is not in {MIN_STOP_HOLD}..3600 s"
+        ));
+    }
+    Ok(Stop {
+        name,
+        at: (v[0], v[1]),
+        z: v[2],
+        absolute,
+        heading: v[3],
+        pitch: v[4].to_radians(),
+        clock,
+        weather,
+        hold,
+    })
+}
+
 fn time_of_day(value: &str) -> Result<(u8, u8), String> {
     let (h, m) = value.split_once(':').ok_or("clock is hour:minute")?;
     let h: u8 = h.trim().parse().map_err(|_| "clock is hour:minute")?;
@@ -985,6 +1089,12 @@ fn apply(d: &mut Draft, key: &str, value: &str) -> Result<(), String> {
         "orbit_start" => d.orbit_start = Some(numbers(value, 1, 1)?[0]),
         "orbit_center" | "orbit_centre" => d.orbit_center = Some(point(value)?),
         "car_offset" => d.car_offset = Some(offset(value)?),
+        "stop" => {
+            if !d.waypoints.is_empty() {
+                return Err("a tour (`stop`) has no `waypoint`, `orbit` or `place`".into());
+            }
+            d.stops.push(stop(value)?);
+        }
         "smooth_s" => {
             let s = numbers(value, 1, 1)?[0];
             if !(0.0..=30.0).contains(&s) {
@@ -1706,5 +1816,67 @@ clock_sweep = 20:00 -> 20:00, loop
         // Other cameras have no path view.
         let follow = &parse_file("waypoint = 1, 2, 3, 4\n", "f").unwrap()[0];
         assert_eq!(follow.path_view(1.0, None), None);
+    }
+
+    #[test]
+    fn a_tour_reads_its_stops_and_says_where_it_is() {
+        let text = "camera = path\nstop = sun, 2013, 450, 1.7, 0, -8, 09:00, sunny\nstop = rain, 1983, 500, 1.2, 80, -6, 21:30, am_heavyrain, 40\n";
+        let s = &parse_file(text, "knobs").unwrap()[0];
+        let tour = &s.cinema.tour;
+        assert_eq!(tour.len(), 2);
+        assert_eq!(tour[0].name, "sun");
+        assert_eq!(tour[0].hold, DEFAULT_STOP_HOLD);
+        assert_eq!(tour[1].clock, (21, 30));
+        assert!(!tour[0].absolute);
+        let water = &parse_file(
+            "camera = path\nstop = w, 1, 2, @3.5, 0, 0, 17:30, sunny\n",
+            "w",
+        )
+        .unwrap()[0];
+        assert!(water.cinema.tour[0].absolute && water.cinema.tour[0].z == 3.5);
+        assert_eq!(tour[1].weather, "am_heavyrain");
+        assert!((tour[1].pitch - (-6f32).to_radians()).abs() < 1e-6);
+        assert_eq!(s.spawn, (2013.0, 450.0));
+        assert_eq!(s.lap(), 70.0);
+        assert!(
+            s.about.starts_with("a tour of 2 stops (sun, rain)"),
+            "{}",
+            s.about
+        );
+        assert_eq!(s.tour_at(0.0), Some((0, 0.0)));
+        assert_eq!(s.tour_at(29.5), Some((0, 29.5)));
+        assert_eq!(s.tour_at(31.0), Some((1, 1.0)));
+        assert_eq!(s.tour_at(500.0), Some((1, 470.0)), "the last stop is held");
+        let plain = &parse_file("camera = path\nwaypoint = 1, 2, 3, 4\n", "p").unwrap()[0];
+        assert_eq!(plain.tour_at(1.0), None);
+        for (text, wanted) in [
+            (
+                "stop = a, 1, 2, 3, 0, 0, 10:00, sunny\n",
+                "is for `camera = path`",
+            ),
+            (
+                "camera = path\nstop = a, 1, 2, 3, 0, 0, 10:00\n",
+                "stop is `name",
+            ),
+            (
+                "camera = path\nstop = a, 1, 2, 3, 0, 0, 10:00, snow\n",
+                "is not a weather",
+            ),
+            (
+                "camera = path\nstop = a, 1, 2, 3, 0, 0, 10:00, sunny, 5\n",
+                "a stop's hold",
+            ),
+            (
+                "camera = path\nstop = a, 1, 2, 3, 0, 95, 10:00, sunny\n",
+                "pitch 95",
+            ),
+            (
+                "camera = path\nwaypoint = 1, 2, 3, 4\nstop = a, 1, 2, 3, 0, 0, 10:00, sunny\n",
+                "has no `waypoint`",
+            ),
+        ] {
+            let e = parse_file(text, "f").unwrap_err();
+            assert!(e.contains(wanted), "{text:?}: {e}");
+        }
     }
 }

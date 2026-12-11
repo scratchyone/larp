@@ -1036,24 +1036,7 @@ fn teleport(e: Entity, x: f32, y: f32, z: f32) -> Step<()> {
 /// level, for the same light and the same streets on every run.
 fn fix_time_and_weather(scene: &Scene) -> Step<()> {
     let (h, m) = scene.clock;
-    call(
-        SET_CLOCK_TIME,
-        &[int(h.into()), int(m.into()), int(0), flag(false)],
-    )?;
-    call(PAUSE_CLOCK, &[flag(true), flag(false)])?;
-    // instant, and held until CLEAR_WEATHER_TYPE_PERSIST
-    call(
-        SET_WEATHER_TYPE,
-        &[
-            u64::from(joaat(scene.weather.as_bytes())),
-            flag(true),
-            flag(true),
-            flag(false),
-            f(0.0),
-            flag(false),
-            flag(false),
-        ],
-    )?;
+    set_time_and_weather(scene.clock, &scene.weather)?;
     call(SET_MAX_WANTED_LEVEL, &[int(0)])?;
     if scene.clock == (12, 0) && scene.weather == "sunny" {
         tracing::info!(
@@ -1065,6 +1048,29 @@ fn fix_time_and_weather(scene: &Scene) -> Step<()> {
             scene.weather
         );
     }
+    Ok(())
+}
+
+/// The clock set and paused, the weather set at once and held.
+fn set_time_and_weather((h, m): (u8, u8), weather: &str) -> Step<()> {
+    call(
+        SET_CLOCK_TIME,
+        &[int(h.into()), int(m.into()), int(0), flag(false)],
+    )?;
+    call(PAUSE_CLOCK, &[flag(true), flag(false)])?;
+    // instant, and held until CLEAR_WEATHER_TYPE_PERSIST
+    call(
+        SET_WEATHER_TYPE,
+        &[
+            u64::from(joaat(weather.as_bytes())),
+            flag(true),
+            flag(true),
+            flag(false),
+            f(0.0),
+            flag(false),
+            flag(false),
+        ],
+    )?;
     Ok(())
 }
 
@@ -1381,7 +1387,18 @@ struct Flight {
     /// The area round the camera is to be cleared where it next stands
     /// (`LARP_BENCH_POPULATION=off`).
     clear_pending: bool,
+    /// A tour's stop, its ground once found, what it has asked for
+    /// (bit 0 the capture, bits 1.. the profiles), and the tour's end.
+    stop: Option<usize>,
+    stop_ground: Option<f32>,
+    asked: u8,
+    toured: bool,
 }
+
+/// Seconds before a tour stop's end its frames are captured, and its GPU
+/// profiles asked for (one each, spaced so each is read back before the next).
+const TOUR_CAPTURE_LEFT: f32 = 9.0;
+const TOUR_PROFILES_LEFT: [f32; 3] = [7.0, 4.5, 2.0];
 
 /// A scene's script camera while the flight runs.
 struct ScriptCamera {
@@ -1822,6 +1839,10 @@ fn start_flight(scene: &'static Scene, mover: Entity, frame: i64) -> Step<Flight
         eye: None,
         rolled: false,
         clear_pending: false,
+        stop: None,
+        stop_ground: None,
+        asked: 0,
+        toured: false,
     })
 }
 
@@ -1908,6 +1929,11 @@ impl Flight {
         }
         self.last = now;
         self.last_frame = frame;
+        // A tour runs on the flight's own clock (a held moment would hold
+        // it at one stop).
+        if let Some((i, into)) = scene.tour_at(elapsed) {
+            return self.tour_step(i, into, frame);
+        }
         let pose = scene.pose(t);
         let (x, y) = pose.at;
         let path = matches!(scene.cinema.camera, Camera::Path { .. });
@@ -1987,6 +2013,96 @@ impl Flight {
             if scene.path.len() > 1 {
                 tracing::info!("bench route: {}: lap {} at {t:.0} s", scene.name, pose.laps);
             }
+        }
+        Ok(())
+    }
+
+    /// One frame of a tour: at stop `i`, `into` seconds in.
+    fn tour_step(&mut self, i: usize, into: f32, frame: i64) -> Step<()> {
+        let scene = self.scene;
+        let stops = &scene.cinema.tour;
+        let stop = &stops[i];
+        if self.stop != Some(i) {
+            self.stop = Some(i);
+            self.stop_ground = None;
+            self.asked = 0;
+            set_time_and_weather(stop.clock, &stop.weather)?;
+            tracing::info!(
+                game_frame = frame,
+                presented_frame = larp_gpu::queue::presented(),
+                "bench tour: {}: stop {} of {}: {} at {:.1}, {:.1}, {:.1} m up, heading {:.0}, pitch {:.0}, {:02}:{:02}, {}, {:.0} s",
+                scene.name,
+                i + 1,
+                stops.len(),
+                stop.name,
+                stop.at.0,
+                stop.at.1,
+                stop.z,
+                stop.heading,
+                stop.pitch.to_degrees(),
+                stop.clock.0,
+                stop.clock.1,
+                stop.weather,
+                stop.hold
+            );
+        }
+        let (x, y) = stop.at;
+        if self.stop_ground.is_none() && !stop.absolute {
+            let v = vector(x, y, HOLD_Z - 200.0);
+            call(REQUEST_COLLISION_AT_COORD, &[v[0], v[1]])?;
+            if let Some(g) = ground_z(x, y)? {
+                self.stop_ground = Some(g);
+                tracing::info!(
+                    "bench tour: {}: {}: the ground is at {g:.1} m ({into:.1} s in)",
+                    scene.name,
+                    stop.name
+                );
+            }
+        }
+        let base = match stop.absolute {
+            true => 0.0,
+            false => self.stop_ground.unwrap_or(scene::DEFAULT_REFERENCE),
+        };
+        let eye = (x, y, base + stop.z);
+        let d = cinema::direction(stop.heading, stop.pitch);
+        let view = View {
+            eye,
+            target: (eye.0 + d.0 * 50.0, eye.1 + d.1 * 50.0, eye.2 + d.2 * 50.0),
+        };
+        // A cut, not a move: no velocity for the streaming focus.
+        self.eye = None;
+        self.carry(&view, 0.0)?;
+        self.aim_camera(view, frame)?;
+        let left = stop.hold - into;
+        if left <= TOUR_CAPTURE_LEFT && self.asked & 1 == 0 {
+            self.asked |= 1;
+            larp_gpu::capture::key();
+            tracing::info!(
+                game_frame = frame,
+                presented_frame = larp_gpu::queue::presented(),
+                "bench tour: {}: {}: capture asked",
+                scene.name,
+                stop.name
+            );
+        }
+        for (k, at) in TOUR_PROFILES_LEFT.iter().enumerate() {
+            let bit = 2 << k;
+            if left <= *at && self.asked & bit == 0 {
+                self.asked |= bit;
+                larp_gpu::gpuprof::arm();
+                tracing::info!(
+                    game_frame = frame,
+                    "bench tour: {}: {}: gpu profile {} of {} asked",
+                    scene.name,
+                    stop.name,
+                    k + 1,
+                    TOUR_PROFILES_LEFT.len()
+                );
+            }
+        }
+        if i + 1 == stops.len() && left <= 0.0 && !self.toured {
+            self.toured = true;
+            tracing::info!(game_frame = frame, "bench tour: {}: done", scene.name);
         }
         Ok(())
     }
@@ -2428,6 +2544,36 @@ mod tests {
         assert!((d(&points[0]) - 15.0).abs() < 1e-3);
         assert!((d(&points[23]) - 60.0).abs() < 1e-3);
         assert!(points.windows(2).all(|w| d(&w[0]) <= d(&w[1]) + 1e-3));
+    }
+
+    #[test]
+    fn the_knob_tour_parses_and_asks_for_the_path_natives() {
+        const TOUR: &str = include_str!("benchroute/knob-tour.ini");
+        let s = scene::parse_file(TOUR, "knob-tour").unwrap().remove(0);
+        assert_eq!(s.name, "knobs");
+        let names: Vec<&str> = s.cinema.tour.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "sun_cascades",
+                "sun_contact",
+                "lod_vista",
+                "water_reflect",
+                "local_night",
+                "wet_street"
+            ]
+        );
+        assert_eq!(
+            s.cinema.tour.last().unwrap().weather,
+            "am_heavyrain",
+            "rain comes last"
+        );
+        assert!(s.cinema.tour.iter().all(|t| t.hold > TOUR_CAPTURE_LEFT));
+        assert_eq!(s.lap(), 190.0);
+        assert_eq!(
+            extra_natives(&Route::Fly(s)).len(),
+            CAMERA_NATIVES.len() + PATH_NATIVES.len()
+        );
     }
 
     #[test]

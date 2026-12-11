@@ -260,6 +260,22 @@ bench route: reflections: frame mark game_frame=48511 presented_frame=48530
 
 `ab-bench.ps1 -Capture` (the A/B harness) does this and pairs the frames.
 
+## Tours: one framing per setting (`stop =`)
+
+A path-camera scene may list `stop = name, x, y, z, heading, pitch, hh:mm,
+weather[, hold_s]` lines instead of a path (z above the ground there, `@z`
+absolute, e.g. over water; hold 30 s unless given, 15 s at least). The
+camera cuts to each stop in turn with the stop's own time and weather, holds
+still, and 9 s before the hold ends asks for `LARP_CAPTURE_FRAMES` frames to
+be captured (with `LARP_CAPTURE`; `LARP_CAPTURE_FULL=1` for full size), then
+for three one-frame GPU profiles (7, 4.5 and 2 s before the end). The log
+marks each stop, each capture and each profile with the game and presented
+frame (`bench tour: <scene>: stop k of n: <name>`), and the tour's end. The
+last stop is then held. A tour runs on the flight's clock
+(`LARP_BENCH_FRAME_LOCK` makes it frame-exact); `LARP_BENCH_HOLD_S` does not
+apply. `crates/larp-hle/src/benchroute/knob-tour.ini` is one stop per quality
+knob for a settings showcase.
+
 ## The same live world on every boot: `LARP_BENCH_SEED`
 
 `LARP_BENCH_SEED=<u64>` (decimal or `0x` hex) makes everything the title

@@ -95,6 +95,28 @@ pub(super) enum Timelapse {
     Rate(f32),
 }
 
+/// One stop of a tour (`stop =` lines, a path camera only): the camera cut
+/// to a place, looking one way, with its own time and weather, held still
+/// for `hold` seconds. Near the end of the hold the route asks for the
+/// frames to be captured and for GPU profiles ([`super::tour`]).
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Stop {
+    pub(super) name: String,
+    pub(super) at: (f32, f32),
+    /// Metres above the ground there (the highest surface under the
+    /// place, looked for from the sky), or absolute (written `@z`: over
+    /// water, whose surface the ground does not include).
+    pub(super) z: f32,
+    pub(super) absolute: bool,
+    /// Degrees (0 north, counter-clockwise).
+    pub(super) heading: f32,
+    /// Radians, up positive.
+    pub(super) pitch: f32,
+    pub(super) clock: (u8, u8),
+    pub(super) weather: String,
+    pub(super) hold: f32,
+}
+
 /// The scene's cinematic settings; the default is the plain bench flight.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Cinema {
@@ -110,6 +132,8 @@ pub(super) struct Cinema {
     pub(super) heading: Option<f32>,
     /// The 64-bit model key of the car made; none: the small car.
     pub(super) car_model: Option<u64>,
+    /// A tour's stops, in order (empty: no tour).
+    pub(super) tour: Vec<Stop>,
 }
 
 impl Default for Cinema {
@@ -122,6 +146,7 @@ impl Default for Cinema {
             subject: Subject::Car,
             heading: None,
             car_model: None,
+            tour: Vec::new(),
         }
     }
 }
