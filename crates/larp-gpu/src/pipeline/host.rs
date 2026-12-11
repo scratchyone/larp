@@ -5537,6 +5537,14 @@ void main(float4 pos : SV_Position) {
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
         let dir = std::path::PathBuf::from(std::env::var("LARP_REPLAY_CASES").expect("LARP_REPLAY_CASES"));
         let csv_path = std::env::var("LARP_REPLAY_CSV").map_or_else(|_| dir.join("replay.csv"), std::path::PathBuf::from);
+        let printed: usize = std::fs::read_dir(&dir)
+            .expect("the cases")
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .flat_map(|case| ["ms", "ps", "ps_quad", "vs", "cs"].map(|stage| case.join(format!("{stage}.host.txt"))))
+            .filter_map(|path| std::fs::read_to_string(path).ok())
+            .map(|text| usize::from(printed_host(&text, Vec::new()).stage != larp_shader::HwStage::Ls))
+            .sum();
+        println!("{printed} programs' bindings read");
         // SAFETY: plain debug layer and device creation on the default adapter.
         let (device, queue) = unsafe {
             let mut debug: Option<ID3D12Debug> = None;
