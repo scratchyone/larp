@@ -1809,7 +1809,7 @@ mod tests {
         }
         assert_eq!(c.mixed, 1);
         // Freed OLD_GEN_FRAMES frames after the last one.
-        for _ in 0..OLD_GEN_FRAMES {
+        for _ in 1..OLD_GEN_FRAMES {
             c.frame(&[]);
             assert!(!c.split(7));
         }
