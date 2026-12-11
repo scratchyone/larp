@@ -351,10 +351,12 @@ fn record(what: Traced, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> Step<()>
 /// Once a frame, from the script tick (PLAYER_PED_ID; the route's step
 /// guard held): the holds now, and the setters that no longer run.
 pub(super) fn tick() {
-    if !ON.load(Relaxed)
-        || IN_HOOK
-            .compare_exchange(false, true, std::sync::atomic::Ordering::Acquire, Relaxed)
-            .is_err()
+    if !ON.load(Relaxed) || !due() {
+        return;
+    }
+    if IN_HOOK
+        .compare_exchange(false, true, std::sync::atomic::Ordering::Acquire, Relaxed)
+        .is_err()
     {
         return;
     }
@@ -362,6 +364,22 @@ pub(super) fn tick() {
     if let Err(e) = frame() {
         stop(&e.to_string());
     }
+}
+
+/// PLAYER_PED_ID runs many times a frame: look at most every few
+/// milliseconds (no native call before that), then once per game frame.
+fn due() -> bool {
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    static NEXT_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_micros() as u64;
+    let next = NEXT_US.load(Relaxed);
+    now >= next
+        && NEXT_US
+            .compare_exchange(next, now + 4_000, Relaxed, Relaxed)
+            .is_ok()
 }
 
 fn frame() -> Step<()> {
