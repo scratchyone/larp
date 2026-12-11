@@ -214,6 +214,42 @@ fn world_on() -> bool {
     *ON.get_or_init(|| larp_core::switch::on("LARP_CAPTURE_WORLD"))
 }
 
+/// Frames asked for by name ([`named`]): the presented frame and the file
+/// name, kept until saved.
+static NAMED: std::sync::Mutex<Vec<(u64, String)>> = std::sync::Mutex::new(Vec::new());
+
+/// Each recent presented frame's draws (frame, draws), for the log line of
+/// a frame saved by name.
+static DRAWS: std::sync::Mutex<std::collections::VecDeque<(u64, u64)>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+
+/// Asks for the frame the caller's work shows to be saved as `<name>.png`
+/// (the frame presented 3 after now, as [`key`]), with a log line of its
+/// presented number and draws. The bench route names frames by its own
+/// game-frame count from its start, so boots whose loading took a
+/// different number of frames save the same view under the same name.
+/// Nothing without `LARP_CAPTURE`.
+pub fn named(name: String) {
+    if folder().is_none() {
+        return;
+    }
+    let frame = crate::queue::presented() + 3;
+    let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
+    // One never presented (a skipped present) is forgotten.
+    named.retain(|(f, _)| f + 64 > frame);
+    named.push((frame, name));
+}
+
+fn name_of(frame: u64) -> Option<String> {
+    let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
+    let i = named.iter().position(|(f, _)| *f == frame)?;
+    Some(named.remove(i).1)
+}
+
+fn is_named(frame: u64) -> bool {
+    NAMED.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(f, _)| *f == frame)
+}
+
 /// The first frame that ran 500 draws or more (`LARP_CAPTURE_WORLD`).
 static WORLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
 
@@ -222,6 +258,13 @@ pub(crate) fn frame_drew(frame: u64, drawn: u64) {
     use std::sync::atomic::Ordering::Relaxed;
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let before = LAST.swap(drawn, Relaxed);
+    {
+        let mut draws = DRAWS.lock().unwrap_or_else(|e| e.into_inner());
+        draws.push_back((frame, drawn.saturating_sub(before)));
+        while draws.len() > 64 {
+            draws.pop_front();
+        }
+    }
     if world_on()
         && drawn.saturating_sub(before) >= 500
         && WORLD.compare_exchange(u64::MAX, frame, Relaxed, Relaxed).is_ok()
@@ -253,12 +296,20 @@ pub(crate) fn wanted(n: u64) -> bool {
     });
     let first = WORLD.load(std::sync::atomic::Ordering::Relaxed);
     let in_world = world_on() && first != u64::MAX && n > first && (n - first).is_multiple_of(every);
-    folder().is_some() && (n.is_power_of_two() || listed(n) || before_world || in_world)
+    folder().is_some() && (n.is_power_of_two() || listed(n) || before_world || in_world || is_named(n))
 }
 
-/// Saves 8-bit RGBA or BGRA rows (`pitch` bytes apart) as frame `n`.
+/// Saves 8-bit RGBA or BGRA rows (`pitch` bytes apart) as frame `n`, or
+/// under the name it was asked for by ([`named`]).
 pub(crate) fn save(n: u64, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
-    save_as(&format!("frame-{n}"), width, height, pitch, bgra, rows);
+    match name_of(n) {
+        Some(name) => {
+            let draws = DRAWS.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(f, _)| *f == n).map(|d| d.1);
+            tracing::info!(presented_frame = n, draws = draws.unwrap_or(0), "capture: {name}.png");
+            save_as(&name, width, height, pitch, bgra, rows);
+        }
+        None => save_as(&format!("frame-{n}"), width, height, pitch, bgra, rows),
+    }
 }
 
 /// Saves 8-bit RGBA or BGRA rows as `<name>.png`, at half size. The rows

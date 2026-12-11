@@ -265,6 +265,25 @@ fn empty() -> bool {
     *ON.get_or_init(|| std::env::var("LARP_BENCH_EMPTY").is_ok_and(|v| v.trim() == "1"))
 }
 
+/// `LARP_CAPTURE_BENCH_EVERY=<n>` (with `LARP_CAPTURE`): every nth game
+/// frame of the flight is saved as `frame-g<flight frame>.png`, the flight
+/// frame counted from the route's start, so boots whose loading took a
+/// different number of frames save the same view under the same name.
+fn capture_every() -> Option<i64> {
+    static EVERY: std::sync::OnceLock<Option<i64>> = std::sync::OnceLock::new();
+    *EVERY.get_or_init(|| {
+        std::env::var("LARP_CAPTURE_BENCH_EVERY")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .filter(|n: &i64| *n > 0)
+    })
+}
+
+/// The name a flight frame is saved under.
+fn flight_frame_name(prefix: &str, flight_frame: i64) -> String {
+    format!("{prefix}g{flight_frame:06}")
+}
+
 /// `LARP_BENCH_HOLD_S=<seconds>`: the flight held at that moment of the lap, a still view.
 fn hold() -> Option<f32> {
     static AT: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
@@ -1654,6 +1673,19 @@ impl Flight {
                 scene.name
             );
         }
+        if let Some(every) = capture_every() {
+            let flight = frame - self.start_frame;
+            if flight % every == 0 {
+                let name = flight_frame_name("frame-", flight);
+                tracing::info!(
+                    game_frame = frame,
+                    presented_frame = larp_gpu::queue::presented(),
+                    "bench route: {}: capture {name}",
+                    scene.name
+                );
+                larp_gpu::capture::named(name);
+            }
+        }
         self.last = now;
         self.last_frame = frame;
         let pose = scene.pose(t);
@@ -2095,6 +2127,13 @@ unsafe fn install_route(blake3_hex: &str, base: usize, size: usize) -> &'static 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flight_frames_are_named_by_their_count_from_the_start() {
+        assert_eq!(flight_frame_name("frame-", 0), "frame-g000000");
+        assert_eq!(flight_frame_name("frame-", 300), "frame-g000300");
+        assert_eq!(flight_frame_name("wet_street-", 5712), "wet_street-g005712");
+    }
 
     #[test]
     fn the_summary_line_is_what_the_gate_reads() {
