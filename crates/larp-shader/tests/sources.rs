@@ -74,6 +74,16 @@ const AUX: &[&str] = &[
     "ir/tests.rs",
 ];
 
+/// The sources of the mesh program split (`larp_shader::split_sources`):
+/// outside every key, reached from core sources only in their key-neutral
+/// regions.
+const SPLIT: &[&str] = &[
+    "emit/bitcode/mesh_split_tests.rs",
+    "emit/bitcode/opt/mesh_split.rs",
+    "emit/mesh_split.rs",
+    "emit/shader/split.rs",
+];
+
 #[test]
 fn sources_holds_every_source_but_the_data_entries_once() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -83,6 +93,7 @@ fn sources_holds_every_source_but_the_data_entries_once() {
     let core = larp_shader::sources();
     let scoped = larp_shader::scoped_sources();
     let aux = larp_shader::aux_sources();
+    let split = larp_shader::split_sources();
     let mut code = 0;
     let mut missing = Vec::new();
     for path in &files {
@@ -92,16 +103,17 @@ fn sources_holds_every_source_but_the_data_entries_once() {
             .unwrap()
             .to_string_lossy()
             .replace('\\', "/");
-        let in_core = core.iter().any(|s| *s == text);
+        let in_core = core.iter().any(|s| *s == larp_shader::strip_key_neutral(&text));
         let in_scoped = scoped.iter().any(|s| *s == text);
         let in_aux = aux.iter().any(|s| *s == text);
+        let in_split = split.iter().any(|s| *s == text);
         if text.starts_with(DATA_ENTRIES) {
             assert!(
                 name.starts_with("emit/by_hash/") || name == "emit/sites/table.rs",
                 "{name}: data entries outside `emit/by_hash/` and `emit/sites/table.rs`"
             );
             assert!(
-                !in_core && !in_scoped && !in_aux,
+                !in_core && !in_scoped && !in_aux && !in_split,
                 "{name}: data entries are not the translator's sources"
             );
         } else {
@@ -116,10 +128,10 @@ fn sources_holds_every_source_but_the_data_entries_once() {
                 );
             }
             code += 1;
-            let count = usize::from(in_core) + usize::from(in_scoped) + usize::from(in_aux);
+            let count = usize::from(in_core) + usize::from(in_scoped) + usize::from(in_aux) + usize::from(in_split);
             assert!(
                 count <= 1,
-                "{name}: listed across multiple source buckets ({in_core}/{in_scoped}/{in_aux})"
+                "{name}: listed across multiple source buckets ({in_core}/{in_scoped}/{in_aux}/{in_split})"
             );
             if count == 0 {
                 missing.push(name.clone());
@@ -128,6 +140,8 @@ fn sources_holds_every_source_but_the_data_entries_once() {
                 assert!(in_scoped, "{name}: expected in `scoped_sources`");
             } else if AUX.contains(&name.as_str()) {
                 assert!(in_aux, "{name}: expected in `aux_sources`");
+            } else if SPLIT.contains(&name.as_str()) {
+                assert!(in_split, "{name}: expected in `split_sources`");
             } else {
                 assert!(in_core, "{name}: expected in core `sources`");
             }
@@ -139,7 +153,7 @@ fn sources_holds_every_source_but_the_data_entries_once() {
     );
     assert_eq!(
         code,
-        core.len() + scoped.len() + aux.len(),
+        core.len() + scoped.len() + aux.len() + split.len(),
         "`larp_shader` source lists hold an entry twice"
     );
 }
@@ -160,6 +174,7 @@ fn core_reaches_scoped_only_at_known_sites() {
             .replace('\\', "/");
         if SCOPED.contains(&name.as_str())
             || AUX.contains(&name.as_str())
+            || SPLIT.contains(&name.as_str())
             || name.starts_with("emit/by_hash/")
             || name == "emit/sites/table.rs"
         {
@@ -313,4 +328,131 @@ fn only_modules_declared_for_tests_are_left_out() {
     let sources = larp_shader::sources();
     let tests = std::fs::read_to_string(src.join("emit/buffer_tests.rs")).unwrap();
     assert!(!sources.iter().any(|s| *s == tests), "buffer tests in the translator's key");
+}
+
+/// The lines a key-neutral region may hold outside `lib.rs`: what the mesh
+/// program split adds to the core sources, each of which does nothing while
+/// no split is wanted (`emit/shader/split.rs`).
+const KEY_NEUTRAL_LINES: &[&str] = &[
+    "#[derive(Clone)]",
+    "#[cfg(test)]",
+    "mod mesh_split_tests;",
+    "mod mesh_split;",
+    "mod split;",
+    "pub(crate) use mesh_split::{INDEX_SLOT as SPLIT_INDEX_SLOT, INDEX_SPACE as SPLIT_INDEX_SPACE};",
+    "pub use mesh_split::{MeshSplit, SPLIT_BATCH_SPACE, SPLIT_INDEX_SLOT, SPLIT_INDEX_SPACE, mesh_position_class, split_mesh_program, translate_mesh_split};",
+    "pub(crate) use split::{SplitStages, splitting};",
+    "split::note_finish(&self);",
+    "self.m.preserve_fp_contraction |= split::exact_fp();",
+];
+
+/// `text`'s key-neutral regions, each as its lines (trimmed) and the line
+/// after it; an error when a marker is unbalanced or nested.
+fn key_neutral_regions(text: &str) -> Result<Vec<(Vec<String>, String)>, String> {
+    let lines: Vec<&str> = text.lines().map(str::trim).collect();
+    let mut regions = Vec::new();
+    let mut open: Option<(usize, Vec<String>)> = None;
+    for (n, line) in lines.iter().enumerate() {
+        match (*line, open.as_mut()) {
+            ("// key-neutral begin", None) => open = Some((n, Vec::new())),
+            ("// key-neutral begin", Some((at, _))) => return Err(format!("line {}: nested in the region of line {}", n + 1, *at + 1)),
+            ("// key-neutral end", None) => return Err(format!("line {}: an end without a begin", n + 1)),
+            ("// key-neutral end", Some(_)) => {
+                let (_, body) = open.take().unwrap();
+                regions.push((body, lines.get(n + 1).copied().unwrap_or("").to_owned()));
+            }
+            (_, Some((_, body))) => body.push(line.to_string()),
+            (_, None) => {}
+        }
+    }
+    if let Some((at, _)) = open {
+        return Err(format!("line {}: a begin without an end", at + 1));
+    }
+    Ok(regions)
+}
+
+/// What a source of a translation without the split is, once its
+/// key-neutral regions are stripped, is checked against the previous
+/// translator by the key (`larp_shader::sources`); this gates what the
+/// regions may hold: markers balanced and never nested, only the split's
+/// declarations and hooks in core sources, and in `lib.rs` only the
+/// disabling of the listed `sources`, its key-neutral replacement and the
+/// split's list.
+#[test]
+fn key_neutral_regions_hold_only_the_split() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    rust_files(&src, &mut files);
+    files.sort();
+    let mut marked = Vec::new();
+    for path in &files {
+        let name = path.strip_prefix(&src).unwrap().to_string_lossy().replace('\\', "/");
+        let text = std::fs::read_to_string(path).unwrap();
+        let regions = key_neutral_regions(&text).unwrap_or_else(|e| panic!("{name}: {e}"));
+        if regions.is_empty() {
+            continue;
+        }
+        marked.push(name.clone());
+        assert!(
+            !SCOPED.contains(&name.as_str()) && !AUX.contains(&name.as_str()) && !SPLIT.contains(&name.as_str()),
+            "{name}: key-neutral regions only in core sources"
+        );
+        for (body, after) in regions {
+            if name == "lib.rs" {
+                if body == ["#[cfg(any())]"] {
+                    assert_eq!(after, "pub fn sources() -> &'static [&'static str] {", "lib.rs: `#[cfg(any())]` disables only the listed `sources`");
+                    continue;
+                }
+                let fns: Vec<&str> = body
+                    .iter()
+                    .filter_map(|l| l.strip_prefix("pub fn ").or_else(|| l.strip_prefix("fn ")))
+                    .map(|l| l.split(['(', '<']).next().unwrap())
+                    .collect();
+                assert_eq!(fns, ["sources", "strip_key_neutral", "split_sources"], "lib.rs: unexpected key-neutral functions");
+                let item = |l: &&String| ["#[", "mod ", "use ", "static ", "const ", "pub mod ", "pub use ", "impl "].iter().any(|p| l.starts_with(p));
+                let items: Vec<&String> = body.iter().filter(item).collect();
+                assert_eq!(items, ["static STRIPPED: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();"], "lib.rs: a key-neutral region adds an item beyond the three functions");
+                continue;
+            }
+            for line in body {
+                assert!(
+                    line.is_empty() || KEY_NEUTRAL_LINES.contains(&line.as_str()),
+                    "{name}: `{line}` in a key-neutral region"
+                );
+            }
+        }
+    }
+    assert_eq!(
+        marked,
+        ["emit/bitcode.rs", "emit/bitcode/opt.rs", "emit/mod.rs", "emit/shader.rs", "lib.rs"],
+        "the files with key-neutral regions"
+    );
+}
+
+/// The key-neutral `sources` lists the same files, in the same order, as
+/// the listed `sources` it replaces.
+#[test]
+fn key_neutral_sources_list_the_disabled_list() {
+    let lib = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs")).unwrap();
+    let list = |from: &str| -> Vec<String> {
+        let at = lib.find(from).unwrap();
+        lib[at..]
+            .lines()
+            .skip(1)
+            .take_while(|l| l.trim() != "]")
+            .filter_map(|l| l.trim().strip_prefix("include_str!(\"")?.strip_suffix("\"),").map(str::to_owned))
+            .collect()
+    };
+    let disabled = list("#[cfg(any())]\n// key-neutral end\npub fn sources()");
+    let enabled = list("static STRIPPED");
+    assert!(disabled.len() > 20, "{disabled:?}");
+    assert_eq!(disabled, enabled);
+    assert_eq!(larp_shader::sources().len(), enabled.len());
+}
+
+#[test]
+fn strip_key_neutral_drops_whole_regions_only() {
+    let text = "a\n// key-neutral begin\nb\n  // key-neutral end\nc\n    // key-neutral begin\nd\n// key-neutral end\n";
+    assert_eq!(larp_shader::strip_key_neutral(text), "a\nc\n");
+    assert_eq!(larp_shader::strip_key_neutral("x // key-neutral begin\ny"), "x // key-neutral begin\ny");
 }

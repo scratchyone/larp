@@ -8,7 +8,7 @@
 //! - an index program (compute, the same group size `L`): the mesh program
 //!   with every vertex output left out and each `emitIndices(p, a, b, c)`
 //!   made a store of `g*L + a, g*L + b, g*L + c` at slot `g*maxP + p` of a raw
-//!   buffer (`u0` in [`SPLIT_INDEX_SPACE`](crate::emit::SPLIT_INDEX_SPACE)).
+//!   buffer (`u<SPLIT_INDEX_SLOT>` in [`SPLIT_INDEX_SPACE`](crate::emit::SPLIT_INDEX_SPACE)).
 //!   Each thread first fills its slots (`l`, `l + L`, ... below `maxP`) with
 //!   the degenerate `g*L` three times, so a slot no primitive is emitted to
 //!   (past the counts, culled) draws nothing;
@@ -28,8 +28,11 @@ use std::collections::{HashMap, HashSet};
 use super::super::{Attr, Bin, Const, Module, Op, Term, V, for_each_operand, map_operands, pred};
 use super::{Effect, effect};
 
-/// The register space of the index program's output buffer (`u0`).
-pub(crate) const INDEX_SPACE: u32 = 7;
+/// The register space of the index program's output buffer: a root UAV
+/// beside the host's own (`ROOT_CBV_SPACE`).
+pub(crate) const INDEX_SPACE: u32 = 1;
+/// The register of the index program's output buffer in [`INDEX_SPACE`].
+pub(crate) const INDEX_SLOT: u8 = 240;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Role {
@@ -208,11 +211,12 @@ impl Module {
         // The entry's head: the buffer, the group and the thread.
         let head = self.at(0, 0, |m, e| {
             let z = m.i32(0);
+            let slot = m.i32(u32::from(INDEX_SLOT));
             let space = m.i32(INDEX_SPACE);
             let uav = m.i8(1);
-            let bind = m.aggregate(bind_t, &[z, z, space, uav]);
+            let bind = m.aggregate(bind_t, &[slot, slot, space, uav]);
             let (k217, no) = (m.i32(217), m.bool(false));
-            let h = m.call(e, f_bind, vec![k217, bind, z, no]);
+            let h = m.call(e, f_bind, vec![k217, bind, slot, no]);
             let raw = m.i32(11 | 0x1000);
             let props = m.aggregate(props_t, &[raw, z]);
             let k216 = m.i32(216);

@@ -7,8 +7,10 @@
 //!   own binding vectors (user data, samplers, root views, tables, ...) and
 //!   declare the same resources at the same registers and spaces, so the
 //!   host binds them with the mesh program's root parameters in its order.
-//! - The index program also declares `u0` in [`SPLIT_INDEX_SPACE`], a raw
-//!   buffer bound as a root UAV: index `k` of slot `p` of group `g` is the
+//! - The index program also declares `u<SPLIT_INDEX_SLOT>` in
+//!   [`SPLIT_INDEX_SPACE`] (the host's root view space), a raw buffer bound as
+//!   a root UAV after the mesh program's own (the last of
+//!   [`MeshSplit::index_cs`]'s `root_uavs`): index `k` of slot `p` of group `g` is the
 //!   `u32` at byte `((g * max_prims + p) * 3 + k) * 4`, value
 //!   `g * lanes + local`. Every slot `0..max_prims` of the group is written;
 //!   an unused or culled slot is `(g * lanes, g * lanes, g * lanes)`.
@@ -24,8 +26,10 @@
 use super::{HostShader, HwStage, translate_mesh_for};
 use crate::ShaderError;
 
-/// The register space of the index program's index buffer (`u0`).
+/// The register space of the index program's index buffer.
 pub const SPLIT_INDEX_SPACE: u32 = super::bitcode::opt::SPLIT_INDEX_SPACE;
+/// The register (`u<SPLIT_INDEX_SLOT>`) of the index program's index buffer.
+pub const SPLIT_INDEX_SLOT: u8 = super::bitcode::opt::SPLIT_INDEX_SLOT;
 
 /// A mesh program split into a vertex program and an index program.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,16 +71,14 @@ fn split_of(translate: impl FnOnce() -> Result<HostShader, ShaderError>) -> Resu
     if ms.stage != HwStage::Ms {
         return Err(refused("not a mesh program"));
     }
-    let (_, _, split) = splits
-        .into_iter()
-        .rev()
-        .find(|(dxil, ..)| *dxil == ms.dxil)
-        .ok_or(refused("the translation was not split"))?;
+    let (_, split) = only(splits)?;
     let split = split.map_err(refused)?;
     let stage = |stage, dxil| HostShader { stage, dxil, ..ms.clone() };
+    let mut index_cs = stage(HwStage::Cs, split.cs);
+    index_cs.root_uavs.push(SPLIT_INDEX_SLOT);
     let split = MeshSplit {
         vs: stage(HwStage::Vs, split.vs),
-        index_cs: stage(HwStage::Cs, split.cs),
+        index_cs,
         lanes: split.lanes,
         max_prims: split.max_prims,
         index_cs_batched: None,
@@ -94,8 +96,19 @@ fn split_of(translate: impl FnOnce() -> Result<HostShader, ShaderError>) -> Resu
 /// one that does not translate, or one that stores no position.
 pub fn mesh_position_class(container: &[u8]) -> Option<[u8; 32]> {
     let (ms, splits) = super::shader::splitting(|| super::translate(container));
-    let ms = ms.ok()?;
-    splits.into_iter().rev().find(|(dxil, ..)| *dxil == ms.dxil).and_then(|(_, class, _)| class)
+    ms.ok()?;
+    only(splits).ok()?.0
+}
+
+/// The one mesh program a translation finished: refused when it finished
+/// none, or more than one (which of them it returned is not known).
+fn only<T>(splits: Vec<T>) -> Result<T, ShaderError> {
+    let mut splits = splits.into_iter();
+    match (splits.next(), splits.next()) {
+        (Some(one), None) => Ok(one),
+        (None, _) => Err(refused("the translation was not split")),
+        (Some(_), Some(_)) => Err(refused("the translation finished more than one mesh program")),
+    }
 }
 
 fn refused(what: &'static str) -> ShaderError {
