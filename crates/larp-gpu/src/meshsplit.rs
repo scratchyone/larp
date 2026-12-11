@@ -82,13 +82,43 @@ pub(crate) fn class_of(hash: &str) -> u64 {
 
 /// Mesh program `class` runs as a mesh program from here on, in every
 /// pipeline (said once a program).
-pub(crate) fn mesh_only(class: u64, why: &str) {
+pub(crate) fn mesh_only(class: u64, ms: &str, why: &str) {
     let mut set = MESH_ONLY.write().unwrap_or_else(|e| e.into_inner());
-    if !set.contains(&class) {
+    let first = !set.contains(&class);
+    if first {
         set.push(class);
         MESH_ONLY_ANY.store(true, Relaxed);
-        tracing::info!(program = format!("{class:016x}"), why, "mesh as vs: program kept on the mesh path in every pipeline");
     }
+    drop(set);
+    let members = member(class, ms);
+    if first {
+        tracing::info!(
+            program = format!("{class:016x}"),
+            ms,
+            why,
+            members = members.join(","),
+            "mesh as vs: program kept on the mesh path in every pipeline"
+        );
+    }
+}
+
+/// The mesh programs (`Shader::hash`) seen in each class, for the log.
+static MEMBERS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<u64, Vec<String>>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Mesh program `ms` is of `class`: the class's members known now. A program
+/// new to a class kept on the mesh path is said (so a log names every mesh
+/// program a refusal keeps there).
+pub(crate) fn member(class: u64, ms: &str) -> Vec<String> {
+    let mut members = MEMBERS.lock().unwrap_or_else(|e| e.into_inner());
+    let list = members.entry(class).or_default();
+    if !list.iter().any(|m| m == ms) {
+        list.push(ms.to_owned());
+        if list.len() > 1 && MESH_ONLY.read().unwrap_or_else(|e| e.into_inner()).contains(&class) {
+            tracing::info!(program = format!("{class:016x}"), ms, "mesh as vs: program joins a class kept on the mesh path");
+        }
+    }
+    list.clone()
 }
 
 /// Whether mesh program `class` runs as a mesh program everywhere.
@@ -625,7 +655,11 @@ pub(crate) fn route(p: &std::sync::Arc<crate::pipeline::host::HostPipeline>) -> 
                     let held = Held(p.clone());
                     queue(Box::new(move || {
                         let held = held;
-                        let class = held.0.stages.first().map(|s| s.shader.mesh_class());
+                        let class = held.0.stages.first().map(|s| {
+                            let class = s.shader.mesh_class();
+                            member(class, &s.shader.hash);
+                            class
+                        });
                         OLD_GEN.lock().unwrap_or_else(|e| e.into_inner()).insert(id, class);
                     }));
                     None
@@ -654,7 +688,7 @@ pub(crate) fn indirect(p: &std::sync::Arc<crate::pipeline::host::HostPipeline>) 
     queue(Box::new(move || {
         let held = held;
         if let Some(stage) = held.0.stages.first() {
-            mesh_only(stage.shader.mesh_class(), "it is drawn indirectly");
+            mesh_only(stage.shader.mesh_class(), &stage.shader.hash, "it is drawn indirectly");
         }
     }));
 }
@@ -1390,8 +1424,8 @@ mod tests {
         assert_eq!(c, 0x0123_4567_89ab_cdef);
         assert_ne!(class_of("not a hash"), class_of("not a hash either"));
         assert!(!is_mesh_only(c));
-        mesh_only(c, "test");
-        mesh_only(c, "test again");
+        mesh_only(c, "a", "test");
+        mesh_only(c, "b", "test again");
         assert!(is_mesh_only(c));
         assert!(!is_mesh_only(c ^ 1));
         let kept = MESH_ONLY.read().unwrap().iter().filter(|&&k| k == c).count();

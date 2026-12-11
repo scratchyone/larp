@@ -3322,6 +3322,7 @@ impl LazySplit {
         }
         match mesh_split(self, pixel) {
             Made::Split(split) => {
+                crate::meshsplit::member(split.class, &self.ms.hash);
                 crate::meshsplit::SEEN[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let _ = self.made.set(Some(split));
             }
@@ -3333,7 +3334,7 @@ impl LazySplit {
     /// This pipeline does not split: its program's class stays on the mesh path.
     fn refuse(&self) {
         crate::meshsplit::SEEN[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        crate::meshsplit::mesh_only(self.ms.mesh_class(), "a pipeline of it does not split");
+        crate::meshsplit::mesh_only(self.ms.mesh_class(), &self.ms.hash, "a pipeline of it does not split");
         let _ = self.made.set(None);
     }
 }

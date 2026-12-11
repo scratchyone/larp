@@ -6945,7 +6945,7 @@ impl State {
             Ok(plan) => plan,
             Err(why) => {
                 crate::meshsplit::fell_back(why);
-                crate::meshsplit::mesh_only(split.class, "a dispatch of it does not split");
+                crate::meshsplit::mesh_only(split.class, &split.gfx.stages[0].shader.hash, "a dispatch of it does not split");
                 return None;
             }
         };
@@ -6983,7 +6983,7 @@ impl State {
         let had = &self.sent.had[0];
         if (0..split.mirrored as usize).any(|i| had.get(i).is_none_or(|h| h.kind == 0)) {
             crate::meshsplit::fell_back(crate::meshsplit::Fallback::Unknown);
-            crate::meshsplit::mesh_only(split.class, "a dispatch of it does not split");
+            crate::meshsplit::mesh_only(split.class, &split.gfx.stages[0].shader.hash, "a dispatch of it does not split");
             return None;
         }
         let args = (0..split.params as usize).map(|i| {
@@ -7044,7 +7044,7 @@ impl State {
                 crate::meshsplit::fell_back(crate::meshsplit::Fallback::NoPlace);
                 let p = &pipelines[e].0;
                 if let Some(split) = p.mesh_split.as_deref().and_then(|l| l.ready()) {
-                    crate::meshsplit::mesh_only(split.class, "a dispatch of it does not split");
+                    crate::meshsplit::mesh_only(split.class, &split.gfx.stages[0].shader.hash, "a dispatch of it does not split");
                 }
                 // SAFETY: as above; the mesh pipeline's root signature has
                 // the split's graphics parameters in the same places.
