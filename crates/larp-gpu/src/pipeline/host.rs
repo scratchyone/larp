@@ -3153,7 +3153,7 @@ impl RootParamKey {
 /// the graphics one (the same parameters in the same order, the mesh
 /// stage's visible to the vertex stage), and the compute one (the mesh
 /// stage's parameters in their places, then the index place's root UAV,
-/// `u0` in `larp_shader::emit::SPLIT_INDEX_SPACE`).
+/// `u<SPLIT_INDEX_SLOT>` in `larp_shader::emit::SPLIT_INDEX_SPACE`).
 fn split_root_keys(
     params: &[RootParamKey],
     samplers: &[StaticSamplerKey],
@@ -3169,7 +3169,7 @@ fn split_root_keys(
     let mut compute_params: Vec<RootParamKey> = ms_params.iter().map(|p| p.seen_by(all)).collect();
     compute_params.push(RootParamKey::Descriptor {
         kind: D3D12_ROOT_PARAMETER_TYPE_UAV.0,
-        shader_register: 0,
+        shader_register: u32::from(larp_shader::emit::SPLIT_INDEX_SLOT),
         register_space: larp_shader::emit::SPLIT_INDEX_SPACE,
         visibility: D3D12_SHADER_VISIBILITY_ALL.0,
     });
@@ -4924,7 +4924,7 @@ mod mesh_split_tests {
                 RootParamKey::Table { uav: true, base_register: 5, register_space: ROOT_CBV_SPACE, visibility: ALL },
                 RootParamKey::Descriptor {
                     kind: D3D12_ROOT_PARAMETER_TYPE_UAV.0,
-                    shader_register: 0,
+                    shader_register: u32::from(larp_shader::emit::SPLIT_INDEX_SLOT),
                     register_space: larp_shader::emit::SPLIT_INDEX_SPACE,
                     visibility: ALL,
                 },
@@ -4957,7 +4957,7 @@ mod mesh_split_tests {
 
         const INDEX: &str = r"
 cbuffer U : register(b0, space0) { uint L; uint P; };
-RWByteAddressBuffer idx : register(u0, space7);
+RWByteAddressBuffer idx : register(u240, space1);
 [numthreads(4, 1, 1)]
 void main(uint3 g : SV_GroupID, uint t : SV_GroupThreadID) {
     if (t >= P) return;
@@ -4968,7 +4968,7 @@ void main(uint3 g : SV_GroupID, uint t : SV_GroupThreadID) {
 cbuffer B : register(b0, space8) { uint draws; uint groups_total; };
 ByteAddressBuffer table : register(t0, space8);
 ByteAddressBuffer user : register(t1, space8);
-RWByteAddressBuffer idx : register(u0, space7);
+RWByteAddressBuffer idx : register(u240, space1);
 [numthreads(4, 1, 1)]
 void main(uint3 gid : SV_GroupID, uint t : SV_GroupThreadID) {
     uint d = 0;
