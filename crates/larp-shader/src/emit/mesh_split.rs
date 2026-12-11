@@ -138,6 +138,18 @@ fn only<T>(splits: Vec<T>) -> Result<T, ShaderError> {
     }
 }
 
+static SPLIT_DEBUG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether splits print why they stop, on stderr (a diagnostic for offline
+/// tools: no translation reads it).
+pub fn set_split_debug(on: bool) {
+    SPLIT_DEBUG.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn split_debug() -> bool {
+    SPLIT_DEBUG.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 fn refused(what: &'static str) -> ShaderError {
     ShaderError::Unsupported { offset: 0, what }
 }

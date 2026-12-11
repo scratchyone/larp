@@ -37,6 +37,7 @@ fn main() {
     larp_shader::emit::set_host_native16(true);
     larp_shader::emit::set_view_heap_limit(999_999);
     larp_shader::emit::set_view_title_limit(606_783);
+    larp_shader::emit::set_split_debug(std::env::var_os("LARP_SPLIT_DEBUG").is_some());
     let dir = a.get(3).filter(|d| !d.is_empty()).cloned();
     if let Some(d) = &dir {
         std::fs::create_dir_all(d).unwrap();

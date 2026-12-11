@@ -69,6 +69,7 @@ fn main() {
     emit::set_host_nvidia(true);
     emit::set_view_heap_limit(999_999);
     emit::set_view_title_limit(606_782);
+    larp_shader::emit::set_split_debug(std::env::var_os("LARP_SPLIT_DEBUG").is_some());
     let by_hash: HashMap<String, usize> = cs.iter().enumerate().map(|(i, c)| (hash(c), i)).collect();
     let out = std::path::Path::new(&a[2]);
     for pair in a[3].split(',') {
