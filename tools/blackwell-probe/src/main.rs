@@ -6,7 +6,7 @@
 //! blackwell-probe estimate [PATH] (--regs N | --regs-tsv FILE) [--threads X[,Y,Z]] [--smem B] [--stage ps|vs|cs|ms]
 //! blackwell-probe devices
 //! blackwell-probe measure  PATH | --before DIR --after DIR  [--device SEL] [--no-robust]
-//!                          [--ir-dir DIR] [--spv-dir DIR] [--filter S] [--limit N] [--keep-driver-cache]
+//!                          [--ir-dir DIR] [--spv-dir DIR] [--cache-dir DIR] [--filter S] [--limit N] [--keep-driver-cache]
 //! blackwell-probe compare  BEFORE.json AFTER.json
 //! blackwell-probe spirv    IN.dxil OUT.spv
 //! ```
@@ -404,6 +404,9 @@ mod measure {
                         r.sass_source = Some(format!("counted in IR \"{name}\""));
                     }
                 }
+                if let (Some(dir), Some(blob)) = (a.get("--cache-dir"), &m.cache_blob) {
+                    let _ = std::fs::write(Path::new(dir).join(format!("{}.vkcache", safe_name(key))), blob);
+                }
                 if let Some(dir) = a.get("--ir-dir") {
                     for (name, text) in &m.target.irs {
                         let f = format!(
@@ -471,16 +474,17 @@ mod measure {
                 std::env::set_var("__GL_SHADER_DISK_CACHE", "0");
             }
         }
-        for d in ["--ir-dir", "--spv-dir"] {
+        for d in ["--ir-dir", "--spv-dir", "--cache-dir"] {
             if let Some(dir) = a.get(d) {
                 std::fs::create_dir_all(dir).map_err(|e| format!("{dir}: {e}"))?;
             }
         }
-        let gpu = vk::Gpu::open(
+        let mut gpu = vk::Gpu::open(
             a.get("--device"),
             !a.has("--no-robust"),
             a.has("--validate"),
         )?;
+        gpu.dump_cache = a.get("--cache-dir").is_some();
         if !gpu.has_stats() {
             eprintln!(
                 "warning: this driver lacks VK_KHR_pipeline_executable_properties: pipelines are built (and validated) but nothing is measured"

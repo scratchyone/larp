@@ -55,6 +55,9 @@ pub struct Gpu {
     subgroup_range: (u32, u32),
     pub has_mesh: bool,
     pub robust: bool,
+    /// Build each pipeline through a fresh `VkPipelineCache` and return its
+    /// data (`Measured::cache_blob`): the driver's own compiled code.
+    pub dump_cache: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -92,6 +95,8 @@ pub struct Measured {
     pub partners: Vec<Executable>,
     pub pipeline_kind: &'static str,
     pub compile_ms: f64,
+    /// `vkGetPipelineCacheData` of a cache that held only this pipeline.
+    pub cache_blob: Option<Vec<u8>>,
 }
 
 fn cstr(s: &[c_char]) -> String {
@@ -436,6 +441,7 @@ impl Gpu {
             subgroup_range,
             has_mesh,
             robust: robust_on,
+            dump_cache: false,
             _entry: entry,
             instance,
             device,
@@ -541,6 +547,13 @@ impl Gpu {
         // SAFETY: valid create info.
         let layout = unsafe { self.device.create_pipeline_layout(&pl_info, None) }
             .map_err(|e| e.to_string());
+        let cache = if self.dump_cache {
+            // SAFETY: valid create info.
+            unsafe { self.device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None) }
+                .unwrap_or(vk::PipelineCache::null())
+        } else {
+            vk::PipelineCache::null()
+        };
         let result = layout.clone().and_then(|layout| {
             let flags = if self.pexec.is_some() {
                 vk::PipelineCreateFlags::CAPTURE_STATISTICS_KHR
@@ -575,7 +588,7 @@ impl Gpu {
                     // SAFETY: valid create info.
                     let p = unsafe {
                         self.device.create_compute_pipelines(
-                            vk::PipelineCache::null(),
+                            cache,
                             &[info],
                             None,
                         )
@@ -604,6 +617,7 @@ impl Gpu {
                         None,
                         layout,
                         flags,
+                        cache,
                     )?;
                     (
                         p,
@@ -629,6 +643,7 @@ impl Gpu {
                         Some(&r.inputs),
                         layout,
                         flags,
+                        cache,
                     )?;
                     (
                         p,
@@ -653,6 +668,7 @@ impl Gpu {
                         None,
                         layout,
                         flags,
+                        cache,
                     )?;
                     (
                         p,
@@ -675,11 +691,16 @@ impl Gpu {
                 (None, None) => Executable::default(),
                 (None, Some(_)) => return Err("driver reported no executable for the stage".into()),
             };
+            let cache_blob = (cache != vk::PipelineCache::null())
+                // SAFETY: the cache is ours.
+                .then(|| unsafe { self.device.get_pipeline_cache_data(cache) }.ok())
+                .flatten();
             Ok(Measured {
                 target,
                 partners,
                 pipeline_kind: kind,
                 compile_ms,
+                cache_blob,
             })
         });
         // SAFETY: nothing uses these any more.
@@ -689,6 +710,9 @@ impl Gpu {
             }
             if let Ok(l) = layout {
                 self.device.destroy_pipeline_layout(l, None);
+            }
+            if cache != vk::PipelineCache::null() {
+                self.device.destroy_pipeline_cache(cache, None);
             }
             for l in layouts {
                 self.device.destroy_descriptor_set_layout(l, None);
@@ -704,6 +728,7 @@ impl Gpu {
         vertex_inputs: Option<&[Io]>,
         layout: vk::PipelineLayout,
         flags: vk::PipelineCreateFlags,
+        cache: vk::PipelineCache,
     ) -> Result<vk::Pipeline, String> {
         let infos: Vec<_> = stages
             .iter()
@@ -834,7 +859,7 @@ impl Gpu {
         // SAFETY: valid create info; everything referenced lives to the end of the call.
         let p = unsafe {
             self.device
-                .create_graphics_pipelines(vk::PipelineCache::null(), &[info], None)
+                .create_graphics_pipelines(cache, &[info], None)
         }
         .map_err(|(_, e)| format!("vkCreateGraphicsPipelines: {e}"))?;
         Ok(p[0])
