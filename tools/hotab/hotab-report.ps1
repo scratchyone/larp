@@ -72,18 +72,19 @@ foreach ($d in $Dir) {
 
     # The A/A check: aligned frames of AA1 and AA2.
     if ($laps.Contains('AA1') -and $laps.Contains('AA2')) {
-        $a1 = @{}; foreach ($r in $laps['AA1']) { $a1[$r.k] = $r }
-        $dt = @(); $dd = @(); $same = 0; $n = 0; $dfm = @(); $dgpu = @()
+        # Aligned by the route's time (its game frame), not the session's frame k:
+        # the route steps on the script thread and presents count on another, so
+        # k can be a frame off.
+        $a1 = @{}; foreach ($r in $laps['AA1']) { $a1[$r.route_t] = $r }
+        $dd = @(); $same = 0; $n = 0; $dfm = @(); $dgpu = @()
         foreach ($r in $laps['AA2']) {
-            if (-not $a1.ContainsKey($r.k)) { continue }
-            $o = $a1[$r.k]; $n++
-            $dt += [math]::Abs((N $r.route_t) - (N $o.route_t))
+            if (-not $a1.ContainsKey($r.route_t)) { continue }
+            $o = $a1[$r.route_t]; $n++
             $ddraw = (N $r.draws) - (N $o.draws); $dd += [math]::Abs($ddraw); if ($ddraw -eq 0) { $same++ }
             $dfm += (N $r.frame_ms) - (N $o.frame_ms)
             $dgpu += ((N $r.card_gfx_ms) + (N $r.card_compute_ms)) - ((N $o.card_gfx_ms) + (N $o.card_compute_ms))
         }
-        "A/A (AA2 vs AA1, $n aligned frames):"
-        "  route time: largest difference {0} s (0: the same path at the same frame)" -f (F (($dt | Measure-Object -Maximum).Maximum) 4)
+        "A/A (AA2 vs AA1, $n frames at the same route time):"
         "  draws: the same on {0} of {1} frames, mean |difference| {2}" -f $same, $n, (F (Mean $dd) 1)
         "  frame_ms: mean difference {0}, sd per frame {1}; card ms (both queues): mean {2}, sd per frame {3}" -f (F (Mean $dfm)), (F (Sd $dfm)), (F (Mean $dgpu)), (F (Sd $dgpu))
     }
