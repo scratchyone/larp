@@ -2060,6 +2060,50 @@ mod tests {
         assert!(px.iter().any(|p| p[3] == 204));
     }
 
+    /// Achievements as the tab lists them: unlocked, part done, hidden.
+    fn achievements_sample() -> Vec<crate::achievements::Shown> {
+        let a = |id: &str, name: Option<&str>, secret, progress, unlocked| crate::achievements::Shown {
+            id: id.into(),
+            name: name.map(Into::into),
+            description: name.map(|_| "What it was for.".into()),
+            secret,
+            progress,
+            unlocked,
+            gamerscore: Some(20),
+        };
+        vec![
+            a("3", Some("First steps"), false, 100, Some(1_796_974_200_000)),
+            a("9", None, false, 100, Some(1_796_974_260_000)),
+            a("4", Some("Long haul"), false, 45, None),
+            a("7", None, true, 0, None),
+            a("8", Some("Not yet"), false, 0, None),
+        ]
+    }
+
+    /// The Achievements tab: its rows (a hidden one named as hidden, a part
+    /// done one with its bar) and the help of each paint.
+    #[test]
+    fn paints_the_achievements_tab() {
+        let shown = achievements_sample();
+        let tab = achievements_tab(&shown);
+        assert_eq!(tab.sections.iter().map(|s| s.items.len()).collect::<Vec<_>>(), [2, 1, 2]);
+        assert!(achievements_tab(&[]).sections.iter().any(|s| s.items == [Item::NoAchievements]));
+        let mut v = sample(false);
+        v.lines = vec![Line::Heading("UNLOCKED".into())];
+        v.lines.extend(shown.iter().map(achievement_line));
+        let Line::Row { label, control, .. } = &v.lines[4] else { panic!("a row") };
+        assert_eq!((label.as_str(), *control), (t("achievements.hidden"), Control::Choice));
+        let Line::Row { value, control, .. } = &v.lines[3] else { panic!("a row") };
+        assert_eq!((value.as_str(), *control), ("45%", Control::Progress(45)));
+        let (title, about, _) = achievement_help(&shown[3]);
+        assert_eq!((title.as_str(), about.as_str()), (t("achievements.hidden"), t("achievements.hidden_about")));
+        for picked in 1..v.lines.len() {
+            v.picked = picked;
+            let (w, h, px) = paint(&v, 1280, 720).expect("painted");
+            assert_eq!(px.len(), (w * h) as usize);
+        }
+    }
+
     /// Whether GDI paints is found out once, from a view with nothing in it.
     #[test]
     fn gdi_is_probed_once_with_an_empty_view() {
