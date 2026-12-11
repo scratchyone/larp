@@ -12,7 +12,7 @@
 //!   `annotateHandle` whose properties are not a UAV's, or `cbufferLoadLegacy`), so the
 //!   copy reads what the original read: the same op on the same operands;
 //! - every use outside the component's block is in a loop the block is not in, exactly
-//!   one loop deeper (a copy runs once per trip of that loop, never per inner trip), at
+//!   at most [`MAX_DEPTH`] loops deeper (a copy in an inner loop runs on its trips), at
 //!   most [`MAX_BLOCKS`] blocks, and no use is a phi or a branch condition;
 //! - every operand of the load is a constant or a value that loop reads anyway, so the
 //!   copy makes nothing live through the loop that was not already.
@@ -27,6 +27,8 @@ use super::map_operands;
 
 /// Most blocks one component is loaded again in.
 const MAX_BLOCKS: usize = 4;
+/// Most loops deeper than its block a component is loaded again in.
+const MAX_DEPTH: usize = 2;
 
 impl Module {
     /// Whether `id` is a load of a view the program cannot change.
@@ -87,10 +89,14 @@ impl Module {
                 uses[c as usize].push((b, None));
             }
         }
-        // The one loop `ub` is in and `d` is not, if exactly one.
+        // The outermost loop `ub` is in and `d` is not (the copy runs on every trip of
+        // the innermost one, so at most [`MAX_DEPTH`] loops deeper).
         let deeper = |d: usize, ub: usize| -> Option<usize> {
             let extra: Vec<usize> = enclosing[ub].iter().copied().filter(|h| !enclosing[d].contains(h)).collect();
-            if let [h] = extra[..] { Some(h) } else { None }
+            if extra.is_empty() || extra.len() > MAX_DEPTH {
+                return None;
+            }
+            extra.into_iter().max_by_key(|&h| hdr_loops[h].len())
         };
         // (load, block) -> components to make again there.
         let mut plans: Vec<(u32, usize, Vec<(u32, u32)>, Vec<u32>)> = Vec::new();
