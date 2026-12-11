@@ -1485,6 +1485,12 @@ pub fn holding_input() -> bool {
     make::holding_input()
 }
 
+/// Whether the keys that end the shader warm-up early (Enter, Space, the
+/// pad's A or Menu) are held, at each input poll (`make::warmup_skip_input`).
+pub fn warmup_skip_input(held: bool) {
+    make::warmup_skip_input(held);
+}
+
 /// Holds the calling title thread until every queued pipeline is made
 /// (`make::wait_until_all_made`).
 pub fn wait_until_all_made() {
