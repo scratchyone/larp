@@ -826,12 +826,14 @@ fn identity_now(dir: &Path) -> Option<([u8; IDENTITY], [u8; ENGINE])> {
 /// translator (`larp_shader::sources`): the title's pipelines and their
 /// shaders (`pipeline.rs`), the description and its blob's name
 /// (`pipeline/host.rs`, `blobs.rs`, `rolling.rs`), the static samplers'
-/// places, the listed creations read back, this manifest, the root
-/// signatures, the shader cache, the shader replacements, the halves and
+/// places, the listed creations read back, the root signatures, the shader cache, the shader replacements, the halves and
 /// the view heap's limits. A source a description comes to depend on is to
 /// be added here; one left out is caught by the [`Canary`] (a run without
-/// the manifest), never by a stale pass over.
-const DESCRIPTION_SOURCES: [&str; 15] = [
+/// the manifest), never by a stale pass over. Not this file: its lists of
+/// switches only sort the environment, whose values are in the identity
+/// themselves ([`blob_env`]), and a change to what a name follows from
+/// changes [`VERSION`].
+const DESCRIPTION_SOURCES: [&str; 14] = [
     include_str!("../pipeline.rs"),
     include_str!("host.rs"),
     include_str!("blobs.rs"),
@@ -839,7 +841,6 @@ const DESCRIPTION_SOURCES: [&str; 15] = [
     include_str!("samplers.rs"),
     include_str!("samplers/wine.rs"),
     include_str!("created.rs"),
-    include_str!("manifest.rs"),
     include_str!("../root.rs"),
     include_str!("../shader_cache.rs"),
     include_str!("../shader_cache/legacy.rs"),
