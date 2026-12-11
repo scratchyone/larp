@@ -302,7 +302,7 @@ fn split_digest() -> &'static [u8; 32] {
         for name in larp_shader::SWITCHES {
             h.update(name.as_bytes());
             h.update(b"=");
-            if let Some(v) = larp_core::switch::var_os(name) {
+            if let Some(v) = std::env::var_os(name) {
                 h.update(v.as_encoded_bytes());
             }
             h.update(&[0]);
@@ -745,7 +745,7 @@ const EI_DUMP_BYTES: u64 = 8 << 20;
 const EI_DUMP_LAG: u64 = 300;
 
 static EI_DUMP: std::sync::LazyLock<Option<std::sync::Mutex<EiDump>>> = std::sync::LazyLock::new(|| {
-    let dir = std::path::PathBuf::from(larp_core::switch::var_os("LARP_MESH_EI_DUMP")?);
+    let dir = std::path::PathBuf::from(std::env::var_os("LARP_MESH_EI_DUMP")?);
     let device = &crate::host::host()?.device;
     let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
     let desc = D3D12_RESOURCE_DESC {
