@@ -58,8 +58,28 @@ pub(crate) const ANCHOR_TICKS: u64 = 3_600_000;
 /// Seconds from 1601-01-01 (FILETIME's epoch) to 1970-01-01.
 const FILETIME_TO_UNIX: i64 = 11_644_473_600;
 
+/// The module's name in the registry.
+pub(crate) const NAME: &str = "benchseed";
+
+/// The title's imports bound to this module, by name.
+static BOUND: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+
+/// Notes an import (or a GetProcAddress) the registry gave this module.
+pub(crate) fn note_bound(name: &'static str) {
+    let mut bound = BOUND.lock().unwrap_or_else(|e| e.into_inner());
+    if !bound.contains(&name) {
+        bound.push(name);
+        tracing::debug!("bench seed: {name} bound");
+    }
+}
+
+/// How many of this module's functions the title has been bound to.
+pub fn bound() -> usize {
+    BOUND.lock().unwrap_or_else(|e| e.into_inner()).len()
+}
+
 /// The seed, when `LARP_BENCH_SEED` gives one.
-pub(crate) fn seed() -> Option<u64> {
+pub fn seed() -> Option<u64> {
     static SEED: OnceLock<Option<u64>> = OnceLock::new();
     *SEED.get_or_init(|| {
         let value = std::env::var("LARP_BENCH_SEED").ok()?;
@@ -388,7 +408,7 @@ pub(crate) fn module() -> Option<HleModule> {
         "bench seed: the title's srand, std::random_device, BCryptGenRandom and CoCreateGuid come from the seed, its wall clock starts at 2026-06-01 12:00:00 UTC and its tick count at 1 h (QueryPerformanceCounter is not changed); do not save or go online"
     );
     Some(HleModule {
-        name: "benchseed",
+        name: NAME,
         dlls: &[
             "bcrypt.dll",
             "msvcp140.dll",
