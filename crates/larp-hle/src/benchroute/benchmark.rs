@@ -428,7 +428,8 @@ mod tests {
         assert!(matches!(at_start_from("off"), Ok(None)));
         assert!(matches!(at_start_from("Shadows"), Ok(Some((Route::Fly(s), Start::Benchmark))) if s.name == "shadows"));
         assert!(at_start_from("scout").is_err());
-        assert!(at_start_from("drive").unwrap_err().contains("downtown"));
+        assert!(matches!(at_start_from("drive"), Ok(Some((Route::Fly(s), Start::Benchmark))) if s.name == "drive"));
+        assert!(at_start_from("racetrack").unwrap_err().contains("downtown"));
     }
 
     #[test]

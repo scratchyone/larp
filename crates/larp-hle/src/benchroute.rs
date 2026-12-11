@@ -2353,7 +2353,8 @@ mod tests {
             }
         }
         assert!(matches!(asked(Some("scout")), Ok(Some(Route::Scout))));
-        let e = asked(Some("drive")).unwrap_err();
+        assert!(matches!(asked(Some("Drive")), Ok(Some(Route::Fly(s))) if s.name == "drive"));
+        let e = asked(Some("racetrack")).unwrap_err();
         assert!(
             e.contains(
                 "downtown, reflections, reflections_water, shadows, lod_foliage, volumetrics, drive, scout"
