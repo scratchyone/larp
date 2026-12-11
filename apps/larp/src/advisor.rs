@@ -23,7 +23,10 @@ pub fn check(heap: Option<Option<u32>>) {
 
     // 2. SMBIOS Type 17 RAM speed vs rated speed check (XMP/EXPO off detection)
     if let Some((configured, rated)) = check_ram_below_rated() {
-        eprintln!("{}", larp_core::i18n::format("advisor.ram_below_rated", &[&configured, &rated]));
+        eprintln!(
+            "{}",
+            larp_core::i18n::format("advisor.ram_below_rated", &[&configured, &rated])
+        );
     }
 }
 
@@ -68,12 +71,7 @@ pub fn check(_heap: Option<Option<u32>>) {}
 fn check_ram_below_rated() -> Option<(u16, u16)> {
     const RSMB: u32 = u32::from_be_bytes(*b"RSMB");
     unsafe extern "system" {
-        fn GetSystemFirmwareTable(
-            provider: u32,
-            id: u32,
-            buf: *mut u8,
-            size: u32,
-        ) -> u32;
+        fn GetSystemFirmwareTable(provider: u32, id: u32, buf: *mut u8, size: u32) -> u32;
     }
     let size = unsafe { GetSystemFirmwareTable(RSMB, 0, std::ptr::null_mut(), 0) };
     if !(16..=4 * 1024 * 1024).contains(&size) {
@@ -234,6 +232,9 @@ mod tests {
         // Valid Type 17 header without double-NUL terminator terminates cleanly.
         let mut unterminated = type17(16384, 3200, 2133, &[]);
         unterminated.pop();
-        assert_eq!(parse_smbios_ram_below_rated(&unterminated), Some((2133, 3200)));
+        assert_eq!(
+            parse_smbios_ram_below_rated(&unterminated),
+            Some((2133, 3200))
+        );
     }
 }

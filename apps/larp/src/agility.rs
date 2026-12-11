@@ -55,13 +55,19 @@ fn store_host_version(version: u32) {
 ///   (asking for 620 of a 1.618 or 1.614 file makes Windows refuse
 ///   Direct3D 12 altogether, 0x887E0003).
 pub fn choose() {
-    let off = std::env::var("LARP_AGILITY").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "system"));
-    let core = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("D3D12").join("D3D12Core.dll")));
+    let off =
+        std::env::var("LARP_AGILITY").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "system"));
+    let core = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("D3D12").join("D3D12Core.dll")));
     let bytes = core.as_ref().and_then(|c| std::fs::read(c).ok());
     let (version, why) = match (off, bytes.as_deref().map(agility_version)) {
         (true, _) => (os_runtime(), "LARP_AGILITY=0"),
         (false, None) => (os_runtime(), "no D3D12\\D3D12Core.dll beside larp.exe"),
-        (false, Some(None)) => (os_runtime(), "D3D12\\D3D12Core.dll is no Agility SDK runtime"),
+        (false, Some(None)) => (
+            os_runtime(),
+            "D3D12\\D3D12Core.dll is no Agility SDK runtime",
+        ),
         (false, Some(Some(620))) => return,
         (false, Some(Some(v))) => (v, "the version of D3D12\\D3D12Core.dll"),
     };
@@ -83,7 +89,9 @@ fn agility_version(dll: &[u8]) -> Option<u32> {
 /// asking for it, or less, keeps that runtime. 4 (the first Agility SDK's)
 /// where the file is missing or unreadable.
 fn os_runtime() -> u32 {
-    let system = std::env::var_os("SystemRoot").map(std::path::PathBuf::from).unwrap_or_else(|| r"C:\Windows".into());
+    let system = std::env::var_os("SystemRoot")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| r"C:\Windows".into());
     std::fs::read(system.join("System32").join("D3D12Core.dll"))
         .ok()
         .and_then(|dll| exported_sdk_version(&dll))
@@ -106,7 +114,12 @@ fn exported_sdk_version(dll: &[u8]) -> Option<u32> {
     let offset = |rva: u32| -> Option<usize> {
         (0..sections).find_map(|i| {
             let s = table + i * 40;
-            let (size, va, raw_size, raw) = (u32_at(s + 8)?, u32_at(s + 12)?, u32_at(s + 16)?, u32_at(s + 20)?);
+            let (size, va, raw_size, raw) = (
+                u32_at(s + 8)?,
+                u32_at(s + 12)?,
+                u32_at(s + 16)?,
+                u32_at(s + 20)?,
+            );
             // A corrupt or hostile header can hold an `va` near `u32::MAX`
             // whose end wraps; checked arithmetic treats that as no match.
             // The offset `rva - va + raw` can overflow the same way.
@@ -190,11 +203,26 @@ mod tests {
         // One name, "D3D12SDKVersion", whose function points at the value.
         // (Wrapping: a section whose end wraps u32 holds no export data.)
         put(va.wrapping_add(24), (1u32).to_le_bytes().to_vec()); // NumberOfNames
-        put(va.wrapping_add(28), va.wrapping_add(0x28).to_le_bytes().to_vec()); // AddressOfFunctions
-        put(va.wrapping_add(32), va.wrapping_add(0x2c).to_le_bytes().to_vec()); // AddressOfNames
-        put(va.wrapping_add(36), va.wrapping_add(0x30).to_le_bytes().to_vec()); // AddressOfNameOrdinals
-        put(va.wrapping_add(0x28), va.wrapping_add(0x42).to_le_bytes().to_vec());
-        put(va.wrapping_add(0x2c), va.wrapping_add(0x32).to_le_bytes().to_vec());
+        put(
+            va.wrapping_add(28),
+            va.wrapping_add(0x28).to_le_bytes().to_vec(),
+        ); // AddressOfFunctions
+        put(
+            va.wrapping_add(32),
+            va.wrapping_add(0x2c).to_le_bytes().to_vec(),
+        ); // AddressOfNames
+        put(
+            va.wrapping_add(36),
+            va.wrapping_add(0x30).to_le_bytes().to_vec(),
+        ); // AddressOfNameOrdinals
+        put(
+            va.wrapping_add(0x28),
+            va.wrapping_add(0x42).to_le_bytes().to_vec(),
+        );
+        put(
+            va.wrapping_add(0x2c),
+            va.wrapping_add(0x32).to_le_bytes().to_vec(),
+        );
         put(va.wrapping_add(0x30), (0u16).to_le_bytes().to_vec()); // ordinal 0
         put(va.wrapping_add(0x32), b"D3D12SDKVersion\0".to_vec());
         put(va.wrapping_add(0x42), (620u32).to_le_bytes().to_vec());

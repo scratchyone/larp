@@ -133,7 +133,10 @@ struct Marks {
     pool: OnceLock<Pool>,
 }
 
-static MARKS: Marks = Marks { heaps: Mutex::new([(0, 0); 3]), pool: OnceLock::new() };
+static MARKS: Marks = Marks {
+    heaps: Mutex::new([(0, 0); 3]),
+    pool: OnceLock::new(),
+};
 
 impl Marks {
     /// The write-back job wrote heap `i` back from its base to `end`.
@@ -144,7 +147,8 @@ impl Marks {
     /// Where the job's range of heap `i` ended, if it was of the buffer at
     /// `base`; forgotten either way (the flip moves the heap on).
     fn job_end(&self, i: usize, base: usize) -> Option<usize> {
-        let (of, end) = std::mem::take(&mut self.heaps.lock().unwrap_or_else(PoisonError::into_inner)[i]);
+        let (of, end) =
+            std::mem::take(&mut self.heaps.lock().unwrap_or_else(PoisonError::into_inner)[i]);
         (of == base && base != 0).then_some(end)
     }
 
@@ -226,12 +230,36 @@ extern "system" fn flipping() -> u64 {
 /// The names of the frame heaps' buffers, by heap and buffer slot, for the
 /// check's report.
 const FRAME_HEAP_BUFFERS: [[&str; 3]; 6] = [
-    ["frame heap 0, buffer 0", "frame heap 0, buffer 1", "frame heap 0, buffer 2"],
-    ["frame heap 1, buffer 0", "frame heap 1, buffer 1", "frame heap 1, buffer 2"],
-    ["frame heap 2, buffer 0", "frame heap 2, buffer 1", "frame heap 2, buffer 2"],
-    ["frame heap 3, buffer 0", "frame heap 3, buffer 1", "frame heap 3, buffer 2"],
-    ["frame heap 4, buffer 0", "frame heap 4, buffer 1", "frame heap 4, buffer 2"],
-    ["frame heap 5, buffer 0", "frame heap 5, buffer 1", "frame heap 5, buffer 2"],
+    [
+        "frame heap 0, buffer 0",
+        "frame heap 0, buffer 1",
+        "frame heap 0, buffer 2",
+    ],
+    [
+        "frame heap 1, buffer 0",
+        "frame heap 1, buffer 1",
+        "frame heap 1, buffer 2",
+    ],
+    [
+        "frame heap 2, buffer 0",
+        "frame heap 2, buffer 1",
+        "frame heap 2, buffer 2",
+    ],
+    [
+        "frame heap 3, buffer 0",
+        "frame heap 3, buffer 1",
+        "frame heap 3, buffer 2",
+    ],
+    [
+        "frame heap 4, buffer 0",
+        "frame heap 4, buffer 1",
+        "frame heap 4, buffer 2",
+    ],
+    [
+        "frame heap 5, buffer 0",
+        "frame heap 5, buffer 1",
+        "frame heap 5, buffer 2",
+    ],
 ];
 
 /// # Safety
@@ -259,10 +287,12 @@ unsafe fn flip_ranges(t: &HeapEvents, image: usize) {
         // SAFETY: by the contract, a u32 per heap each and the heap's
         // buffer slots.
         unsafe {
-            let count = (global::<u32>(image + f.counts + size_of::<u32>() * heap) as usize).min(f.buffer_slots);
+            let count = (global::<u32>(image + f.counts + size_of::<u32>() * heap) as usize)
+                .min(f.buffer_slots);
             let size = global::<u32>(image + f.sizes + size_of::<u32>() * heap) as usize;
             for slot in 0..count {
-                let buffer: usize = global(image + f.buffers + f.buffer_stride * heap + size_of::<u64>() * slot);
+                let buffer: usize =
+                    global(image + f.buffers + f.buffer_stride * heap + size_of::<u64>() * slot);
                 if buffer != 0 && size != 0 {
                     cards.push((buffer, buffer + size));
                 }
@@ -276,25 +306,45 @@ unsafe fn flip_ranges(t: &HeapEvents, image: usize) {
     for (heap, names) in FRAME_HEAP_BUFFERS.iter().enumerate().skip(1) {
         // SAFETY: by the contract, as above.
         unsafe {
-            let count = (global::<u32>(image + f.counts + size_of::<u32>() * heap) as usize).min(f.buffer_slots);
+            let count = (global::<u32>(image + f.counts + size_of::<u32>() * heap) as usize)
+                .min(f.buffer_slots);
             let size = global::<u32>(image + f.sizes + size_of::<u32>() * heap) as usize;
             for (slot, &name) in names.iter().enumerate().take(count) {
-                let buffer: usize = global(image + f.buffers + f.buffer_stride * heap + size_of::<u64>() * slot);
+                let buffer: usize =
+                    global(image + f.buffers + f.buffer_stride * heap + size_of::<u64>() * slot);
                 if buffer != 0 && size != 0 {
-                    parts.push(heapfeed::Region { name, from: buffer, to: buffer + size });
+                    parts.push(heapfeed::Region {
+                        name,
+                        from: buffer,
+                        to: buffer + size,
+                    });
                 }
             }
         }
     }
     // SAFETY: by the contract: the gpupool region's address and size.
-    let (pool, bytes) = unsafe { (global::<usize>(image + f.gpupool), global::<u64>(image + f.gpupool_size) as usize) };
+    let (pool, bytes) = unsafe {
+        (
+            global::<usize>(image + f.gpupool),
+            global::<u64>(image + f.gpupool_size) as usize,
+        )
+    };
     if pool != 0 && bytes != 0 {
-        parts.push(heapfeed::Region { name: "the gpupool region", from: pool, to: pool + bytes });
+        parts.push(heapfeed::Region {
+            name: "the gpupool region",
+            from: pool,
+            to: pool + bytes,
+        });
     }
     heapfeed::regions(&parts);
     let tp = &t.transient;
     // SAFETY: by the contract.
-    let (pool, bytes) = unsafe { (global::<usize>(image + tp.pool_base), global::<u64>(image + tp.pool_size) as usize) };
+    let (pool, bytes) = unsafe {
+        (
+            global::<usize>(image + tp.pool_base),
+            global::<u64>(image + tp.pool_size) as usize,
+        )
+    };
     heapfeed::transient_pool((pool, pool + bytes));
     heapfeed::flipped();
 }
@@ -325,7 +375,12 @@ fn print_seen() {
 /// `batch` is a submit batch the title passed to an enqueue or a discard,
 /// alive for the call, laid out as the table says; `t` is the table of the
 /// image at `image`.
-unsafe fn walk_freed(t: &HeapEvents, image: usize, batch: usize, each: impl FnMut(Option<&Pool>, usize, usize)) {
+unsafe fn walk_freed(
+    t: &HeapEvents,
+    image: usize,
+    batch: usize,
+    each: impl FnMut(Option<&Pool>, usize, usize),
+) {
     let tp = &t.transient;
     // SAFETY: by the contract.
     unsafe { walk_pages(t, image, batch, tp.entry_freed_at, tp.page_next_at, each) };
@@ -348,7 +403,10 @@ unsafe fn walk_pages(
     let tp = &t.transient;
     let pool = MARKS.pool(t, image);
     // SAFETY: by the contract, the title's global.
-    let page = pool.map_or_else(|| unsafe { global::<u32>(image + tp.page_size) } as usize, |p| p.page);
+    let page = pool.map_or_else(
+        || unsafe { global::<u32>(image + tp.page_size) } as usize,
+        |p| p.page,
+    );
     if batch == 0 || page == 0 {
         return;
     }
@@ -438,11 +496,18 @@ unsafe fn enqueue_pages(t: &HeapEvents, image: usize, batch: usize, held: Held) 
             freed.push(memory);
             release_page(pool, memory, page);
         });
-        walk_pages(t, image, batch, tp.entry_taken_at, tp.page_next_taken_at, |_, memory, page| {
-            if memory != 0 && memory != held.kept && !freed.contains(&memory) {
-                heapfeed::written(memory, page, Event::TransientRetired);
-            }
-        });
+        walk_pages(
+            t,
+            image,
+            batch,
+            tp.entry_taken_at,
+            tp.page_next_taken_at,
+            |_, memory, page| {
+                if memory != 0 && memory != held.kept && !freed.contains(&memory) {
+                    heapfeed::written(memory, page, Event::TransientRetired);
+                }
+            },
+        );
     }
     // The page kept at the keep-enqueue before, left since and not released
     // with this batch (its mark is still that cursor).
@@ -503,7 +568,11 @@ unsafe fn page_state(t: &HeapEvents, cmdbuf: usize) -> PageState {
         let record: usize = load(cmdbuf + tp.page_at);
         PageState {
             record,
-            memory: if record == 0 { 0 } else { load(record + tp.page_memory_at) },
+            memory: if record == 0 {
+                0
+            } else {
+                load(record + tp.page_memory_at)
+            },
             cursor: load(cmdbuf + tp.cursor_at),
             left: load::<u32>(cmdbuf + tp.left_at) as usize,
         }
@@ -593,7 +662,11 @@ impl Drop for KeepNote {
 /// As [`page_state`].
 unsafe fn keep_note(t: &HeapEvents, cmdbuf: usize, below_trim: usize) -> KeepNote {
     // SAFETY: by the contract.
-    KeepNote::new(Keeping { cmdbuf, entry: unsafe { page_state(t, cmdbuf) }, below_trim })
+    KeepNote::new(Keeping {
+        cmdbuf,
+        entry: unsafe { page_state(t, cmdbuf) },
+        below_trim,
+    })
 }
 
 /// At the nested enqueue of a keep-enqueue on this thread (after the list
@@ -621,7 +694,10 @@ unsafe fn kept_at_enqueue(t: &HeapEvents, image: usize, keeping: Keeping) -> Hel
             seen(keeping.below_trim, (expected - now.cursor) as u64);
         }
     }
-    Held { kept: now.memory, left: before.filter(|b| b.0 != now.memory) }
+    Held {
+        kept: now.memory,
+        left: before.filter(|b| b.0 != now.memory),
+    }
 }
 
 /// In place of `frame_gpuqueue_enqueue_lists(batch, ...)`: a keep-enqueue
@@ -630,14 +706,17 @@ unsafe fn kept_at_enqueue(t: &HeapEvents, image: usize, keeping: Keeping) -> Hel
 /// ([`enqueue_pages`]); then the function.
 extern "system" fn enqueueing_lists(batch: usize, b: usize, c: usize) -> u64 {
     // SAFETY: the function as it was.
-    let original: extern "system" fn(usize, usize, usize) -> u64 = unsafe { original(ENQUEUE_LISTS) };
+    let original: extern "system" fn(usize, usize, usize) -> u64 =
+        unsafe { original(ENQUEUE_LISTS) };
     if !heapfeed::on() {
         return original(batch, b, c);
     }
     if let Some((t, image)) = TABLE.get() {
         // SAFETY: the context of the keep-enqueue this call is nested in,
         // on this thread.
-        let held = KEEPING.take().map_or_else(Held::default, |keeping| unsafe { kept_at_enqueue(t, *image, keeping) });
+        let held = KEEPING.take().map_or_else(Held::default, |keeping| unsafe {
+            kept_at_enqueue(t, *image, keeping)
+        });
         // SAFETY: the batch the title passed, alive for this call.
         unsafe { enqueue_pages(t, *image, batch, held) };
     }
@@ -648,7 +727,8 @@ extern "system" fn enqueueing_lists(batch: usize, b: usize, c: usize) -> u64 {
 /// batch's freed pages are final; then the function.
 extern "system" fn enqueueing_batch(queue: usize, batch: usize, c: usize) -> u64 {
     // SAFETY: the function as it was.
-    let original: extern "system" fn(usize, usize, usize) -> u64 = unsafe { original(ENQUEUE_BATCH) };
+    let original: extern "system" fn(usize, usize, usize) -> u64 =
+        unsafe { original(ENQUEUE_BATCH) };
     if !heapfeed::on() {
         return original(queue, batch, c);
     }
@@ -693,7 +773,9 @@ extern "system" fn kicking(cmdbuf: usize, token: usize, ctx: usize) -> u64 {
     }
     // SAFETY: the context's page state the title passed, alive for this
     // call.
-    let _note = TABLE.get().map(|(t, _)| unsafe { keep_note(t, cmdbuf, KICK_BELOW_TRIM) });
+    let _note = TABLE
+        .get()
+        .map(|(t, _)| unsafe { keep_note(t, cmdbuf, KICK_BELOW_TRIM) });
     original(cmdbuf, token, ctx)
 }
 
@@ -872,7 +954,10 @@ struct Setters {
     done: Condvar,
 }
 
-static SETTERS: Setters = Setters { materials: Mutex::new(Vec::new()), done: Condvar::new() };
+static SETTERS: Setters = Setters {
+    materials: Mutex::new(Vec::new()),
+    done: Condvar::new(),
+};
 
 /// How many entries [`SETTERS`] holds: read by every bind with no lock, so
 /// that binds take the lock only while some setter is in flight.
@@ -887,7 +972,10 @@ impl Setting {
     /// locked instruction, so it is visible before any store or load of
     /// the function (the handle's store, the stamp's test).
     fn new(material: usize) -> Self {
-        let mut materials = SETTERS.materials.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut materials = SETTERS
+            .materials
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         materials.push(material);
         SETTING.fetch_add(1, Ordering::SeqCst);
         Setting(material)
@@ -897,7 +985,10 @@ impl Setting {
 impl Drop for Setting {
     /// Left after the setter's announcement is queued.
     fn drop(&mut self) {
-        let mut materials = SETTERS.materials.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut materials = SETTERS
+            .materials
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if let Some(i) = materials.iter().position(|&m| m == self.0) {
             materials.swap_remove(i);
         }
@@ -911,13 +1002,19 @@ impl Drop for Setting {
 /// waits until no setter of `material` is (its announcement is queued).
 fn setters_done(material: usize) {
     seen(BIND_WHILE_SETTING, 1);
-    let mut materials = SETTERS.materials.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut materials = SETTERS
+        .materials
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
     if !materials.contains(&material) {
         return;
     }
     seen(BIND_WAITED, 1);
     while materials.contains(&material) {
-        materials = SETTERS.done.wait(materials).unwrap_or_else(PoisonError::into_inner);
+        materials = SETTERS
+            .done
+            .wait(materials)
+            .unwrap_or_else(PoisonError::into_inner);
     }
 }
 
@@ -961,9 +1058,15 @@ extern "system" fn material_created(material: usize) -> u64 {
 /// the function, which may have replaced it); parameter 0 writes nothing.
 /// A setter in flight ([`Setting`]) from before the function to after the
 /// block.
-extern "system" fn material_param_set(material: usize, param: usize, source: usize, size: usize) -> u64 {
+extern "system" fn material_param_set(
+    material: usize,
+    param: usize,
+    source: usize,
+    size: usize,
+) -> u64 {
     // SAFETY: the function as it was.
-    let original: extern "system" fn(usize, usize, usize, usize) -> u64 = unsafe { original(MATERIAL_SET_PARAM) };
+    let original: extern "system" fn(usize, usize, usize, usize) -> u64 =
+        unsafe { original(MATERIAL_SET_PARAM) };
     if !heapfeed::on() {
         return original(material, param, source, size);
     }
@@ -994,9 +1097,15 @@ extern "system" fn material_param_set(material: usize, param: usize, source: usi
 /// In place of `gbuf_material_copy_param_q(material, param, source, source
 /// param)`: the function, then, for a constant parameter, its block, which
 /// the function wrote whole in place whatever the instance's stamp.
-extern "system" fn material_param_copied(material: usize, param: usize, source: usize, source_param: usize) -> u64 {
+extern "system" fn material_param_copied(
+    material: usize,
+    param: usize,
+    source: usize,
+    source_param: usize,
+) -> u64 {
     // SAFETY: the function as it was.
-    let original: extern "system" fn(usize, usize, usize, usize) -> u64 = unsafe { original(MATERIAL_COPY_PARAM) };
+    let original: extern "system" fn(usize, usize, usize, usize) -> u64 =
+        unsafe { original(MATERIAL_COPY_PARAM) };
     if !heapfeed::on() {
         return original(material, param, source, source_param);
     }
@@ -1030,7 +1139,8 @@ extern "system" fn material_param_copied(material: usize, param: usize, source: 
 /// ([`Setting`]) from before the function to after the table.
 extern "system" fn material_texture_set(material: usize, slot: usize) -> u64 {
     // SAFETY: the function as it was.
-    let original: extern "system" fn(usize, usize) -> u64 = unsafe { original(MATERIAL_SET_TEXTURE) };
+    let original: extern "system" fn(usize, usize) -> u64 =
+        unsafe { original(MATERIAL_SET_TEXTURE) };
     if !heapfeed::on() {
         return original(material, slot);
     }
@@ -1072,7 +1182,8 @@ extern "system" fn material_textures_rebuilt(material: usize) -> u64 {
 /// there is nothing to copy, the fence, and a load of the count.
 extern "system" fn material_binding(material: usize, ctx: usize, descriptor: usize) -> u64 {
     // SAFETY: the function as it was.
-    let original: extern "system" fn(usize, usize, usize) -> u64 = unsafe { original(MATERIAL_BIND) };
+    let original: extern "system" fn(usize, usize, usize) -> u64 =
+        unsafe { original(MATERIAL_BIND) };
     if !heapfeed::on() || descriptor == 0 {
         return original(material, ctx, descriptor);
     }
@@ -1145,9 +1256,17 @@ unsafe fn table_looked(place: usize, material: usize, of: &Instances) {
 /// Diagnostics, in place of the hit records' builder `sub_144EE0570`: the
 /// function, then the material's table when the record names it.
 #[cfg(feature = "diagnostics")]
-extern "system" fn hit_record_built(geometry: usize, record: usize, a3: usize, a4: usize, a5: usize, a6: usize) -> u64 {
+extern "system" fn hit_record_built(
+    geometry: usize,
+    record: usize,
+    a3: usize,
+    a4: usize,
+    a5: usize,
+    a6: usize,
+) -> u64 {
     // SAFETY: the function as it was.
-    let original: extern "system" fn(usize, usize, usize, usize, usize, usize) -> u64 = unsafe { original(HIT_RECORD) };
+    let original: extern "system" fn(usize, usize, usize, usize, usize, usize) -> u64 =
+        unsafe { original(HIT_RECORD) };
     let result = original(geometry, record, a3, a4, a5, a6);
     if let Some((t, _)) = TABLE.get()
         && geometry != 0
@@ -1207,7 +1326,8 @@ extern "system" fn record_rebuilt(set: usize) -> u64 {
 /// record, which it writes on every path after its write-backs.
 extern "system" fn drawpacket_built(item: usize, model: usize, a: u64, b: u64, e: u64) -> u64 {
     // SAFETY: the function as it was.
-    let original: extern "system" fn(usize, usize, u64, u64, u64) -> u64 = unsafe { original(DRAWPACKET_BUILD) };
+    let original: extern "system" fn(usize, usize, u64, u64, u64) -> u64 =
+        unsafe { original(DRAWPACKET_BUILD) };
     if !heapfeed::on() {
         return original(item, model, a, b, e);
     }
@@ -1367,7 +1487,11 @@ unsafe fn without_unheld(vis: usize, original: extern "system" fn(usize) -> u64)
                 return None;
             }
             let object: usize = load(entry + v.entry_object_at);
-            let pool = if object == 0 { 0 } else { load::<u8>(object + v.pool_at) as usize };
+            let pool = if object == 0 {
+                0
+            } else {
+                load::<u8>(object + v.pool_at) as usize
+            };
             let key = instance_key(v, image, object, pool)?;
             (!map_holds(v, image, key)).then_some((object, key, pool))
         };
@@ -1390,7 +1514,8 @@ unsafe fn without_unheld(vis: usize, original: extern "system" fn(usize) -> u64)
                     // The test of the bulk inserter, which takes the pool's
                     // index from a 4-bit field: does the map hold the object
                     // under the index's low four bits?
-                    let low = instance_key(v, image, object, pool & 0xF).is_some_and(|k| map_holds(v, image, k));
+                    let low = instance_key(v, image, object, pool & 0xF)
+                        .is_some_and(|k| map_holds(v, image, k));
                     tracing::warn!(
                         "view finish: the frame's instance map does not hold the object of entry {i} of view \
                          {view}'s {count} (object {object:#x}, pool {pool}, key {key:#010x}, entity \
@@ -1502,8 +1627,18 @@ pub fn heap_events(blake3_hex: &str, base: usize) {
     // the feed is told the hooks are in, each placed hook only calls the
     // function.
     let detours: [(&str, &Function, usize, usize); 17] = [
-        ("frame_gpuqueue_enqueue_lists", &e.enqueue_lists, enqueueing_lists as *const () as usize, ENQUEUE_LISTS),
-        ("frame_gpuqueue_enqueue_batch", &e.enqueue_batch, enqueueing_batch as *const () as usize, ENQUEUE_BATCH),
+        (
+            "frame_gpuqueue_enqueue_lists",
+            &e.enqueue_lists,
+            enqueueing_lists as *const () as usize,
+            ENQUEUE_LISTS,
+        ),
+        (
+            "frame_gpuqueue_enqueue_batch",
+            &e.enqueue_batch,
+            enqueueing_batch as *const () as usize,
+            ENQUEUE_BATCH,
+        ),
         (
             "frame_gpuqueue_discard_batch_items_q",
             &e.discard_batch,
@@ -1511,12 +1646,42 @@ pub fn heap_events(blake3_hex: &str, base: usize) {
             DISCARD_BATCH,
         ),
         ("gctx_kick_q", &e.kick, kicking as *const () as usize, KICK),
-        ("gctx_end_phase_submit", &e.end_phase_submit, phase_submitting as *const () as usize, END_PHASE_SUBMIT),
-        ("cctx_kick_async_q", &e.kick_async, kicking_async as *const () as usize, KICK_ASYNC),
-        ("frameheap_flip", &e.flip, flipping as *const () as usize, FLIP),
-        ("xmem_cache_writeback_range", &e.writeback, written_back as *const () as usize, WRITEBACK),
-        ("gbuf_material_cb_instances_create_q", &e.material_create, material_created as *const () as usize, MATERIAL_CREATE),
-        ("gbuf_material_set_cb_param_q", &e.material_set_param, material_param_set as *const () as usize, MATERIAL_SET_PARAM),
+        (
+            "gctx_end_phase_submit",
+            &e.end_phase_submit,
+            phase_submitting as *const () as usize,
+            END_PHASE_SUBMIT,
+        ),
+        (
+            "cctx_kick_async_q",
+            &e.kick_async,
+            kicking_async as *const () as usize,
+            KICK_ASYNC,
+        ),
+        (
+            "frameheap_flip",
+            &e.flip,
+            flipping as *const () as usize,
+            FLIP,
+        ),
+        (
+            "xmem_cache_writeback_range",
+            &e.writeback,
+            written_back as *const () as usize,
+            WRITEBACK,
+        ),
+        (
+            "gbuf_material_cb_instances_create_q",
+            &e.material_create,
+            material_created as *const () as usize,
+            MATERIAL_CREATE,
+        ),
+        (
+            "gbuf_material_set_cb_param_q",
+            &e.material_set_param,
+            material_param_set as *const () as usize,
+            MATERIAL_SET_PARAM,
+        ),
         (
             "gbuf_material_copy_param_q",
             &e.material_copy_param,
@@ -1535,15 +1700,37 @@ pub fn heap_events(blake3_hex: &str, base: usize) {
             material_textures_rebuilt as *const () as usize,
             MATERIAL_REBUILD_TEXTURES,
         ),
-        ("gbuf_material_bind_instances_q", &e.material_bind, material_binding as *const () as usize, MATERIAL_BIND),
-        ("gpupool_record48_rebuild_q", &e.record_rebuild, record_rebuilt as *const () as usize, RECORD_REBUILD),
-        ("drawpacket_build", &e.drawpacket_build, drawpacket_built as *const () as usize, DRAWPACKET_BUILD),
-        ("frameheap_view_finish_fill_items", &e.view_finish, view_finished as *const () as usize, VIEW_FINISH),
+        (
+            "gbuf_material_bind_instances_q",
+            &e.material_bind,
+            material_binding as *const () as usize,
+            MATERIAL_BIND,
+        ),
+        (
+            "gpupool_record48_rebuild_q",
+            &e.record_rebuild,
+            record_rebuilt as *const () as usize,
+            RECORD_REBUILD,
+        ),
+        (
+            "drawpacket_build",
+            &e.drawpacket_build,
+            drawpacket_built as *const () as usize,
+            DRAWPACKET_BUILD,
+        ),
+        (
+            "frameheap_view_finish_fill_items",
+            &e.view_finish,
+            view_finished as *const () as usize,
+            VIEW_FINISH,
+        ),
     ];
     for (name, f, hook, row) in detours {
         // SAFETY: the table is for this exact image (its hash), mapped at
         // `base`, and no title code runs yet.
-        match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, &ORIGINALS[row]) } {
+        match unsafe {
+            larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, &ORIGINALS[row])
+        } {
             Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (heap events)", f.rva),
             Err(e) => {
                 tracing::warn!(
@@ -1562,12 +1749,26 @@ pub fn heap_events(blake3_hex: &str, base: usize) {
         let f = &e.hit_record;
         // SAFETY: as above.
         match unsafe {
-            larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hit_record_built as *const () as usize, &ORIGINALS[HIT_RECORD])
+            larp_loader::detour(
+                base + f.rva,
+                f.entry,
+                f.rip_relative,
+                hit_record_built as *const () as usize,
+                &ORIGINALS[HIT_RECORD],
+            )
         } {
-            Ok(()) => tracing::debug!("hook: the hit records' builder at title+{:#x} (material tables' slots)", f.rva),
-            Err(e) => tracing::debug!("hook: the hit records' builder at title+{:#x} not placed: {e}", f.rva),
+            Ok(()) => tracing::debug!(
+                "hook: the hit records' builder at title+{:#x} (material tables' slots)",
+                f.rva
+            ),
+            Err(e) => tracing::debug!(
+                "hook: the hit records' builder at title+{:#x} not placed: {e}",
+                f.rva
+            ),
         }
     }
     heapfeed::hooked();
-    tracing::debug!("hook: heap events: all 17 hooks in; the title's statements that a range of the graphics heap is written are heard");
+    tracing::debug!(
+        "hook: heap events: all 17 hooks in; the title's statements that a range of the graphics heap is written are heard"
+    );
 }

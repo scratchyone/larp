@@ -163,7 +163,10 @@ fn lookup_name(exe: &str) -> Result<String> {
 
 pub fn own_path() -> Result<String> {
     let path = std::env::current_exe()?;
-    lookup_name(path.to_str().context("executable path is not valid Unicode")?)
+    lookup_name(
+        path.to_str()
+            .context("executable path is not valid Unicode")?,
+    )
 }
 
 fn status_names(own: &str, extra: &[String]) -> Result<Vec<String>> {
@@ -192,7 +195,8 @@ fn effective_application(
 ) -> Result<(Option<MatchedApp>, bool)> {
     let effective = find(exe)?;
     let same_profile = exe.rsplit_once('\\').is_none_or(|(_, bare)| {
-        find(bare).is_ok_and(|other| other.map(|a| a.profile) == effective.as_ref().map(|a| a.profile))
+        find(bare)
+            .is_ok_and(|other| other.map(|a| a.profile) == effective.as_ref().map(|a| a.profile))
     });
     Ok((effective, same_profile))
 }
@@ -206,7 +210,8 @@ struct Api {
     create_profile: unsafe extern "C" fn(Session, *mut Profile, *mut Handle) -> i32,
     delete_profile: unsafe extern "C" fn(Session, Handle) -> i32,
     create_application: unsafe extern "C" fn(Session, Handle, *mut Application) -> i32,
-    find_application: unsafe extern "C" fn(Session, *const u16, *mut Handle, *mut Application) -> i32,
+    find_application:
+        unsafe extern "C" fn(Session, *const u16, *mut Handle, *mut Application) -> i32,
     set_setting: unsafe extern "C" fn(Session, Handle, *mut Setting) -> i32,
     get_setting: unsafe extern "C" fn(Session, Handle, u32, *mut Setting) -> i32,
     get_profile_info: unsafe extern "C" fn(Session, Handle, *mut Profile) -> i32,
@@ -240,25 +245,68 @@ impl Api {
             }
         };
         let initialize = get(0x0150_E828, "NvAPI_Initialize")?;
-        let status =
-            unsafe { std::mem::transmute::<*mut c_void, unsafe extern "C" fn() -> i32>(initialize)() };
+        let status = unsafe {
+            std::mem::transmute::<*mut c_void, unsafe extern "C" fn() -> i32>(initialize)()
+        };
         if status != OK {
             bail!("NvAPI_Initialize failed ({status}): no NVIDIA card in use?");
         }
         unsafe {
             Ok(Self {
-                create_session: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut Session) -> i32>(get(0x0694_D52E, "NvAPI_DRS_CreateSession")?),
-                destroy_session: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session) -> i32>(get(0xDAD9_CFF8, "NvAPI_DRS_DestroySession")?),
-                load_settings: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session) -> i32>(get(0x375D_BD6B, "NvAPI_DRS_LoadSettings")?),
-                save_settings: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session) -> i32>(get(0xFCBC_7E14, "NvAPI_DRS_SaveSettings")?),
-                find_profile: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session, *const u16, *mut Handle) -> i32>(get(0x7E4A_9A0B, "NvAPI_DRS_FindProfileByName")?),
-                create_profile: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session, *mut Profile, *mut Handle) -> i32>(get(0xCC17_6068, "NvAPI_DRS_CreateProfile")?),
-                delete_profile: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session, Handle) -> i32>(get(0x1709_3206, "NvAPI_DRS_DeleteProfile")?),
-                create_application: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session, Handle, *mut Application) -> i32>(get(0x4347_A9DE, "NvAPI_DRS_CreateApplication")?),
-                find_application: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session, *const u16, *mut Handle, *mut Application) -> i32>(get(0xEEE5_66B2, "NvAPI_DRS_FindApplicationByName")?),
-                set_setting: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session, Handle, *mut Setting) -> i32>(get(0x577D_D202, "NvAPI_DRS_SetSetting")?),
-                get_setting: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session, Handle, u32, *mut Setting) -> i32>(get(0x73BF_8338, "NvAPI_DRS_GetSetting")?),
-                get_profile_info: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session, Handle, *mut Profile) -> i32>(get(0x61CD_6FD6, "NvAPI_DRS_GetProfileInfo")?),
+                create_session: std::mem::transmute::<
+                    *mut c_void,
+                    unsafe extern "C" fn(*mut Session) -> i32,
+                >(get(0x0694_D52E, "NvAPI_DRS_CreateSession")?),
+                destroy_session: std::mem::transmute::<
+                    *mut c_void,
+                    unsafe extern "C" fn(Session) -> i32,
+                >(get(0xDAD9_CFF8, "NvAPI_DRS_DestroySession")?),
+                load_settings: std::mem::transmute::<
+                    *mut c_void,
+                    unsafe extern "C" fn(Session) -> i32,
+                >(get(0x375D_BD6B, "NvAPI_DRS_LoadSettings")?),
+                save_settings: std::mem::transmute::<
+                    *mut c_void,
+                    unsafe extern "C" fn(Session) -> i32,
+                >(get(0xFCBC_7E14, "NvAPI_DRS_SaveSettings")?),
+                find_profile: std::mem::transmute::<
+                    *mut c_void,
+                    unsafe extern "C" fn(Session, *const u16, *mut Handle) -> i32,
+                >(get(0x7E4A_9A0B, "NvAPI_DRS_FindProfileByName")?),
+                create_profile: std::mem::transmute::<
+                    *mut c_void,
+                    unsafe extern "C" fn(Session, *mut Profile, *mut Handle) -> i32,
+                >(get(0xCC17_6068, "NvAPI_DRS_CreateProfile")?),
+                delete_profile: std::mem::transmute::<
+                    *mut c_void,
+                    unsafe extern "C" fn(Session, Handle) -> i32,
+                >(get(0x1709_3206, "NvAPI_DRS_DeleteProfile")?),
+                create_application: std::mem::transmute::<
+                    *mut c_void,
+                    unsafe extern "C" fn(Session, Handle, *mut Application) -> i32,
+                >(get(
+                    0x4347_A9DE,
+                    "NvAPI_DRS_CreateApplication",
+                )?),
+                find_application: std::mem::transmute::<
+                    *mut c_void,
+                    unsafe extern "C" fn(Session, *const u16, *mut Handle, *mut Application) -> i32,
+                >(get(
+                    0xEEE5_66B2,
+                    "NvAPI_DRS_FindApplicationByName",
+                )?),
+                set_setting: std::mem::transmute::<
+                    *mut c_void,
+                    unsafe extern "C" fn(Session, Handle, *mut Setting) -> i32,
+                >(get(0x577D_D202, "NvAPI_DRS_SetSetting")?),
+                get_setting: std::mem::transmute::<
+                    *mut c_void,
+                    unsafe extern "C" fn(Session, Handle, u32, *mut Setting) -> i32,
+                >(get(0x73BF_8338, "NvAPI_DRS_GetSetting")?),
+                get_profile_info: std::mem::transmute::<
+                    *mut c_void,
+                    unsafe extern "C" fn(Session, Handle, *mut Profile) -> i32,
+                >(get(0x61CD_6FD6, "NvAPI_DRS_GetProfileInfo")?),
             })
         }
     }
@@ -300,35 +348,53 @@ impl Drs {
         let mut handle: Handle = std::ptr::null_mut();
         let mut app = zeroed::<Application>();
         app.version = version::<Application>(1);
-        match unsafe { (self.api.find_application)(self.session, name.as_ptr(), &mut handle, &mut *app) } {
-            OK => Ok(Some(MatchedApp { profile: handle, name: from_unicode(&app.app_name) })),
+        match unsafe {
+            (self.api.find_application)(self.session, name.as_ptr(), &mut handle, &mut *app)
+        } {
+            OK => Ok(Some(MatchedApp {
+                profile: handle,
+                name: from_unicode(&app.app_name),
+            })),
             EXECUTABLE_NOT_FOUND => Ok(None),
             status => bail!("NvAPI_DRS_FindApplicationByName({exe}) failed ({status})"),
         }
     }
 
     fn profile_of(&self, exe: &str) -> Result<Option<(Handle, String)>> {
-        self.application(exe)?.map(|a| Ok((a.profile, self.profile_name(a.profile)?))).transpose()
+        self.application(exe)?
+            .map(|a| Ok((a.profile, self.profile_name(a.profile)?)))
+            .transpose()
     }
 
     fn report_heap(&self, exe: &str, label: Option<&str>) -> Result<(Option<u32>, bool)> {
         let (app, same_profile) = effective_application(exe, |key| self.application(key))?;
         // A basename status row may be used to verify --mb, but never for a different profile.
-        let label = label.unwrap_or_else(|| if same_profile { exe.rsplit('\\').next().unwrap_or(exe) } else { exe });
+        let label = label.unwrap_or_else(|| {
+            if same_profile {
+                exe.rsplit('\\').next().unwrap_or(exe)
+            } else {
+                exe
+            }
+        });
         let bytes = if let Some(app) = app {
             let name = self.profile_name(app.profile)?;
             let bytes = self.heap(app.profile)?;
             println!(
                 "{label}: profile \"{name}\", matched application \"{}\" (lookup \"{exe}\"), shader heap {}",
-                app.name, describe(bytes)
+                app.name,
+                describe(bytes)
             );
             bytes
         } else {
-            println!("{label}: in no profile, shader heap not set (the driver's 512 MiB); lookup \"{exe}\"");
+            println!(
+                "{label}: in no profile, shader heap not set (the driver's 512 MiB); lookup \"{exe}\""
+            );
             None
         };
         if !same_profile {
-            eprintln!("{label}: the basename lookup did not identify the same profile. `nv-profile --mb` uses basenames; check the application's path in NVIDIA Profile Inspector instead.");
+            eprintln!(
+                "{label}: the basename lookup did not identify the same profile. `nv-profile --mb` uses basenames; check the application's path in NVIDIA Profile Inspector instead."
+            );
         }
         Ok((bytes.map(|b| b >> 20), same_profile))
     }
@@ -485,9 +551,7 @@ pub fn remove() -> Result<()> {
         Some(handle) => {
             drs.delete_profile(handle)?;
             drs.save()?;
-            println!(
-                "removed the profile \"{PROFILE}\"; the driver's own settings apply again"
-            );
+            println!("removed the profile \"{PROFILE}\"; the driver's own settings apply again");
         }
         None => println!("there is no profile \"{PROFILE}\": nothing to remove"),
     }
@@ -502,7 +566,10 @@ mod tests {
     fn status_distinguishes_two_installations_from_the_bare_name() {
         let own = r"C:\Games\larp.exe";
         let extra = [r"D:\Games\larp.exe".to_owned(), "larp.exe".to_owned()];
-        assert_eq!(status_names(own, &extra).unwrap(), [own, r"D:\Games\larp.exe", "larp.exe"]);
+        assert_eq!(
+            status_names(own, &extra).unwrap(),
+            [own, r"D:\Games\larp.exe", "larp.exe"]
+        );
         assert_eq!(exe_names(Some(own), &extra), ["larp.exe"]); // --mb still registers basenames
     }
 
@@ -517,7 +584,14 @@ mod tests {
         ] {
             assert_eq!(lookup_name(input).unwrap(), expected);
         }
-        for invalid in [r"C:larp.exe", r"\Games\larp.exe", r"\\.\pipe\larp", r"\\?\GLOBALROOT\Device\larp", r"\\?\C:\Games.\larp.exe", "foo\0bar.exe"] {
+        for invalid in [
+            r"C:larp.exe",
+            r"\Games\larp.exe",
+            r"\\.\pipe\larp",
+            r"\\?\GLOBALROOT\Device\larp",
+            r"\\?\C:\Games.\larp.exe",
+            "foo\0bar.exe",
+        ] {
             assert!(lookup_name(invalid).is_err(), "{invalid:?}");
         }
     }
@@ -532,18 +606,42 @@ mod tests {
     #[test]
     fn the_effective_match_is_not_replaced_by_the_install_targets_match() {
         let path = r"C:\Games\larp.exe";
-        let app = |id, name: &str| MatchedApp { profile: std::ptr::without_provenance_mut(id), name: name.to_owned() };
-        for (actual, bare, same) in [(1, 2, false), (2, 1, false), (1, 1, true), (0, 1, false), (1, 0, false), (0, 0, true)] {
+        let app = |id, name: &str| MatchedApp {
+            profile: std::ptr::without_provenance_mut(id),
+            name: name.to_owned(),
+        };
+        for (actual, bare, same) in [
+            (1, 2, false),
+            (2, 1, false),
+            (1, 1, true),
+            (0, 1, false),
+            (1, 0, false),
+            (0, 0, true),
+        ] {
             let (found, can_install) = effective_application(path, |key| {
-                let id = if key == path { actual } else { assert_eq!(key, "larp.exe"); bare };
+                let id = if key == path {
+                    actual
+                } else {
+                    assert_eq!(key, "larp.exe");
+                    bare
+                };
                 Ok((id != 0).then(|| app(id, key)))
-            }).unwrap();
-            assert_eq!(found.as_ref().map(|a| a.name.as_str()), (actual != 0).then_some(path));
+            })
+            .unwrap();
+            assert_eq!(
+                found.as_ref().map(|a| a.name.as_str()),
+                (actual != 0).then_some(path)
+            );
             assert_eq!(can_install, same);
         }
         let (found, can_install) = effective_application(path, |key| {
-            if key == path { Ok(Some(app(1, path))) } else { bail!("ambiguous basename") }
-        }).unwrap();
+            if key == path {
+                Ok(Some(app(1, path)))
+            } else {
+                bail!("ambiguous basename")
+            }
+        })
+        .unwrap();
         assert_eq!(found.unwrap().name, path);
         assert!(!can_install);
         assert!(effective_application(path, |_| bail!("effective lookup failed")).is_err());

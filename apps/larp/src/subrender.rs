@@ -97,7 +97,10 @@ impl Live {
         for &row in t.rows {
             let first = self.homes[i] + row;
             for (k, &index) in self.added.iter().enumerate() {
-                each(first + element(t.by, k, index) * t.stride, first + (built - 1) * t.stride);
+                each(
+                    first + element(t.by, k, index) * t.stride,
+                    first + (built - 1) * t.stride,
+                );
             }
         }
     }
@@ -107,23 +110,46 @@ impl Live {
 /// behind the build's five (two for each: `first_use_rec`, `worker_xrec`),
 /// by the record's address. A record's cells are never taken away: the
 /// title clears a record it allocates, and so are they then.
-static TRACK: std::sync::RwLock<Option<std::collections::HashMap<usize, &'static [std::sync::atomic::AtomicU64; 6]>>> = std::sync::RwLock::new(None);
+static TRACK: std::sync::RwLock<
+    Option<std::collections::HashMap<usize, &'static [std::sync::atomic::AtomicU64; 6]>>,
+> = std::sync::RwLock::new(None);
 
 /// Where record `entry` keeps pointer `kind` (0, 1) of queue slot `slot`
 /// (5 to 7).
-extern "C" fn track_cell(entry: usize, slot: usize, kind: usize) -> *const std::sync::atomic::AtomicU64 {
+extern "C" fn track_cell(
+    entry: usize,
+    slot: usize,
+    kind: usize,
+) -> *const std::sync::atomic::AtomicU64 {
     let at = ((slot - BUILT) * 2 + kind).min(5);
-    if let Some(cells) = TRACK.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&entry)) {
+    if let Some(cells) = TRACK
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|map| map.get(&entry))
+    {
         return &cells[at];
     }
     let mut map = TRACK.write().unwrap_or_else(|e| e.into_inner());
-    let cells = *map.get_or_insert_with(Default::default).entry(entry).or_insert_with(|| Box::leak(Box::new([const { std::sync::atomic::AtomicU64::new(0) }; 6])));
+    let cells = *map
+        .get_or_insert_with(Default::default)
+        .entry(entry)
+        .or_insert_with(|| {
+            Box::leak(Box::new(
+                [const { std::sync::atomic::AtomicU64::new(0) }; 6],
+            ))
+        });
     &cells[at]
 }
 
 /// After the title cleared a record it just allocated (`entry`).
 fn track_made(entry: usize, _: usize) {
-    if let Some(cells) = TRACK.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&entry)) {
+    if let Some(cells) = TRACK
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|map| map.get(&entry))
+    {
         for cell in cells.iter() {
             cell.store(0, Ordering::Relaxed);
         }
@@ -137,7 +163,9 @@ struct View([u8; 32]);
 
 /// An added thread's views of the shadow maps' depth targets, by the row,
 /// the thread and the target.
-static SHADOW_VIEWS: std::sync::RwLock<Option<std::collections::HashMap<(usize, usize, usize), usize>>> = std::sync::RwLock::new(None);
+static SHADOW_VIEWS: std::sync::RwLock<
+    Option<std::collections::HashMap<(usize, usize, usize), usize>>,
+> = std::sync::RwLock::new(None);
 
 /// The view of target `index` of the row at `row` for the thread whose
 /// index byte is `scaled / 16`. The title's five views of a target differ
@@ -147,10 +175,16 @@ static SHADOW_VIEWS: std::sync::RwLock<Option<std::collections::HashMap<(usize, 
 /// again at every use so that it follows the title's making the views anew.
 extern "C" fn shadow_view(row: usize, scaled: usize, index: usize) -> usize {
     let key = (row, scaled >> 4, index);
-    let known = SHADOW_VIEWS.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&key).copied());
+    let known = SHADOW_VIEWS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|map| map.get(&key).copied());
     let view = known.unwrap_or_else(|| {
         let mut map = SHADOW_VIEWS.write().unwrap_or_else(|e| e.into_inner());
-        *map.get_or_insert_with(Default::default).entry(key).or_insert_with(|| Box::leak(Box::new(View([0; 32]))) as *mut View as usize)
+        *map.get_or_insert_with(Default::default)
+            .entry(key)
+            .or_insert_with(|| Box::leak(Box::new(View([0; 32]))) as *mut View as usize)
     });
     unsafe {
         let first = *((*(row as *const usize) + index * 8) as *const usize);
@@ -421,7 +455,11 @@ extern "system" fn run_phases(list: usize, b: usize, c: usize, d: usize) -> u64 
                     std::ptr::copy_nonoverlapping(last as *const u8, element as *mut u8, t.stride);
                     for &at in t.fix {
                         let pointer = (element + at) as *mut usize;
-                        if let Some(inside) = pointer.read().checked_sub(last).filter(|&inside| inside < t.stride) {
+                        if let Some(inside) = pointer
+                            .read()
+                            .checked_sub(last)
+                            .filter(|&inside| inside < t.stride)
+                        {
                             pointer.write(element + inside);
                         }
                     }
@@ -430,12 +468,16 @@ extern "system" fn run_phases(list: usize, b: usize, c: usize, d: usize) -> u64 
         }
         // SAFETY: the title's own maker of these semaphores, on its render
         // thread; the table of handles is ours, 16 long.
-        let create: extern "system" fn(u32) -> usize = unsafe { std::mem::transmute(live.base + s.semaphore_create) };
-        live.added_elements(s.wait_semaphores, |element, _| unsafe { (element as *mut usize).write(create(0)) });
+        let create: extern "system" fn(u32) -> usize =
+            unsafe { std::mem::transmute(live.base + s.semaphore_create) };
+        live.added_elements(s.wait_semaphores, |element, _| unsafe {
+            (element as *mut usize).write(create(0))
+        });
         larp_loader::replay_for(live.added);
     });
     // SAFETY: the address the detour stored, of the function's moved start.
-    let original: extern "system" fn(usize, usize, usize, usize) -> u64 = unsafe { std::mem::transmute(RUN_PHASES.load(Ordering::Acquire)) };
+    let original: extern "system" fn(usize, usize, usize, usize) -> u64 =
+        unsafe { std::mem::transmute(RUN_PHASES.load(Ordering::Acquire)) };
     original(list, b, c, d)
 }
 
@@ -446,13 +488,16 @@ static RESET: AtomicUsize = AtomicUsize::new(0);
 /// function, then the same for the added threads' elements.
 extern "system" fn reset(a: usize, b: usize, c: usize, d: usize) -> u64 {
     // SAFETY: the address the detour stored, of the function's moved start.
-    let original: extern "system" fn(usize, usize, usize, usize) -> u64 = unsafe { std::mem::transmute(RESET.load(Ordering::Acquire)) };
+    let original: extern "system" fn(usize, usize, usize, usize) -> u64 =
+        unsafe { std::mem::transmute(RESET.load(Ordering::Acquire)) };
     let result = original(a, b, c, d);
     if let Some(live) = LIVE.get() {
         let i = live.table.reset.1;
         let stride = live.table.tables[i].stride;
         // SAFETY: elements of an array of ours.
-        live.added_elements(i, |element, _| unsafe { std::ptr::write_bytes(element as *mut u8, 0xFF, stride) });
+        live.added_elements(i, |element, _| unsafe {
+            std::ptr::write_bytes(element as *mut u8, 0xFF, stride)
+        });
     }
     result
 }
@@ -464,7 +509,12 @@ fn built(first: usize, k: usize) {
     let Some(live) = LIVE.get() else { return };
     let built = &live.table.built[k];
     let (count, _) = elements(built.by, 0);
-    let rel = i32::from_le_bytes([built.call.bytes[1], built.call.bytes[2], built.call.bytes[3], built.call.bytes[4]]);
+    let rel = i32::from_le_bytes([
+        built.call.bytes[1],
+        built.call.bytes[2],
+        built.call.bytes[3],
+        built.call.bytes[4],
+    ]);
     let callee = (live.base + built.call.rva + 5).wrapping_add_signed(rel as isize);
     for &row in built.rows {
         let last = first.wrapping_add_signed(row);
@@ -482,7 +532,11 @@ fn built(first: usize, k: usize) {
                         let call: extern "system" fn(usize) -> usize = std::mem::transmute(callee);
                         call(added);
                     }
-                    Act::Copy => std::ptr::copy_nonoverlapping(last as *const u8, added as *mut u8, built.stride),
+                    Act::Copy => std::ptr::copy_nonoverlapping(
+                        last as *const u8,
+                        added as *mut u8,
+                        built.stride,
+                    ),
                 }
             }
         }
@@ -507,7 +561,8 @@ fn slot_viewports() {
         if last == 0 {
             return;
         }
-        let allocate: extern "system" fn(usize) -> usize = std::mem::transmute(live.base + v.allocate);
+        let allocate: extern "system" fn(usize) -> usize =
+            std::mem::transmute(live.base + v.allocate);
         for &index in live.added {
             // A thread's slot, and the one after it.
             for entry in [index as usize + 1, index as usize + 2] {
@@ -527,7 +582,8 @@ fn slot_viewports() {
 
 extern "system" fn viewports_create(a: usize, b: usize, c: usize, d: usize) -> u64 {
     // SAFETY: the address the detour stored, of the function's moved start.
-    let original: extern "system" fn(usize, usize, usize, usize) -> u64 = unsafe { std::mem::transmute(VIEWPORTS_CREATE.load(Ordering::Acquire)) };
+    let original: extern "system" fn(usize, usize, usize, usize) -> u64 =
+        unsafe { std::mem::transmute(VIEWPORTS_CREATE.load(Ordering::Acquire)) };
     let result = original(a, b, c, d);
     slot_viewports();
     result
@@ -535,7 +591,8 @@ extern "system" fn viewports_create(a: usize, b: usize, c: usize, d: usize) -> u
 
 extern "system" fn viewports_refresh(a: usize, b: usize, c: usize, d: usize) -> u64 {
     // SAFETY: the address the detour stored, of the function's moved start.
-    let original: extern "system" fn(usize, usize, usize, usize) -> u64 = unsafe { std::mem::transmute(VIEWPORTS_REFRESH.load(Ordering::Acquire)) };
+    let original: extern "system" fn(usize, usize, usize, usize) -> u64 =
+        unsafe { std::mem::transmute(VIEWPORTS_REFRESH.load(Ordering::Acquire)) };
     let result = original(a, b, c, d);
     slot_viewports();
     result
@@ -560,7 +617,8 @@ static PARTICLES: AtomicUsize = AtomicUsize::new(0);
 /// the arrays at the object's end filled as it fills the build's.
 extern "system" fn particles(this: usize, b: usize, c: usize, d: usize) -> usize {
     // SAFETY: the address the detour stored, of the function's moved start.
-    let original: extern "system" fn(usize, usize, usize, usize) -> usize = unsafe { std::mem::transmute(PARTICLES.load(Ordering::Acquire)) };
+    let original: extern "system" fn(usize, usize, usize, usize) -> usize =
+        unsafe { std::mem::transmute(PARTICLES.load(Ordering::Acquire)) };
     let result = original(this, b, c, d);
     if let Some(live) = LIVE.get() {
         for (at, bytes, fill) in particle_arrays(live.table).0 {
@@ -573,7 +631,8 @@ extern "system" fn particles(this: usize, b: usize, c: usize, d: usize) -> usize
 
 /// The async queue's length with an event for every slot.
 fn async_queue_size(s: &Subrender) -> usize {
-    (s.async_queue.events_at + (*s.added.iter().max().unwrap_or(&0) as usize + 2) * 8).next_multiple_of(16)
+    (s.async_queue.events_at + (*s.added.iter().max().unwrap_or(&0) as usize + 2) * 8)
+        .next_multiple_of(16)
 }
 
 /// In place of the call of the async queue's constructor: the call, then
@@ -581,12 +640,18 @@ fn async_queue_size(s: &Subrender) -> usize {
 extern "system" fn async_queue(this: usize, b: usize, c: usize, d: usize) -> usize {
     let Some(live) = LIVE.get() else { return 0 };
     let q = &live.table.async_queue;
-    let rel = i32::from_le_bytes([q.construct.bytes[1], q.construct.bytes[2], q.construct.bytes[3], q.construct.bytes[4]]);
+    let rel = i32::from_le_bytes([
+        q.construct.bytes[1],
+        q.construct.bytes[2],
+        q.construct.bytes[3],
+        q.construct.bytes[4],
+    ]);
     let target = (live.base + q.construct.rva + 5).wrapping_add_signed(rel as isize);
     // SAFETY: the constructor the title's call names, and its own maker of
     // these events; the object is allocated as long as the events need.
     unsafe {
-        let constructor: extern "system" fn(usize, usize, usize, usize) -> usize = std::mem::transmute(target);
+        let constructor: extern "system" fn(usize, usize, usize, usize) -> usize =
+            std::mem::transmute(target);
         let result = constructor(this, b, c, d);
         let create: extern "system" fn() -> usize = std::mem::transmute(live.base + q.event_create);
         for slot in BUILT + 1..(async_queue_size(live.table) - q.events_at) / 8 {
@@ -629,7 +694,9 @@ fn asked(most: usize) -> Option<usize> {
         Ok(n) if n == BUILT => None,
         Ok(n) if (BUILT + 1..=most).contains(&n) => Some(n),
         _ => {
-            tracing::warn!("recording threads: LARP_SUBRENDER_WORKERS={text} is not {BUILT} to {most}; the title keeps its {BUILT}");
+            tracing::warn!(
+                "recording threads: LARP_SUBRENDER_WORKERS={text} is not {BUILT} to {most}; the title keeps its {BUILT}"
+            );
             None
         }
     }
@@ -642,14 +709,20 @@ fn asked(most: usize) -> Option<usize> {
 /// title runs.
 pub fn recording_threads(blake3_hex: &str, base: usize) {
     let Some(s) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.subrender) else {
-        tracing::warn!("hook: none for this build (recording threads); the title keeps its {BUILT}");
+        tracing::warn!(
+            "hook: none for this build (recording threads); the title keeps its {BUILT}"
+        );
         return;
     };
     // Eight at most: a recording thread's context takes a bit of a byte.
-    let Some(threads) = asked((BUILT + s.added.len().min(larp_loader::MAX_ADDED)).min(8)) else { return };
+    let Some(threads) = asked((BUILT + s.added.len().min(larp_loader::MAX_ADDED)).min(8)) else {
+        return;
+    };
     let added = &s.added[..threads - BUILT];
     let Some(tls) = larp_loader::title_tls_index() else {
-        tracing::warn!("recording threads: the title's TLS index is not known; the title keeps its {BUILT}");
+        tracing::warn!(
+            "recording threads: the title's TLS index is not known; the title keeps its {BUILT}"
+        );
         return;
     };
     let highest = *s.added.iter().max().unwrap_or(&0);
@@ -658,24 +731,43 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
     let moved: Vec<larp_loader::Moved> = s
         .tables
         .iter()
-        .map(|t| larp_loader::Moved { rva: t.rva as u32, len: t.len as u32, room: room(t, highest) as u32, sites: t.sites, extra: t.extra, fields: t.fields })
+        .map(|t| larp_loader::Moved {
+            rva: t.rva as u32,
+            len: t.len as u32,
+            room: room(t, highest) as u32,
+            sites: t.sites,
+            extra: t.extra,
+            fields: t.fields,
+        })
         .collect();
     // SAFETY: the table is for this exact image (its hash), mapped at
     // `base`; no title code has run and no hook is placed.
     let homes = match unsafe { larp_loader::move_data(base, &moved) } {
         Ok(homes) => homes,
         Err(e) => {
-            tracing::warn!("recording threads: the title's arrays not moved: {e}; the title keeps its {BUILT}");
+            tracing::warn!(
+                "recording threads: the title's arrays not moved: {e}; the title keeps its {BUILT}"
+            );
             return;
         }
     };
     let sites: u32 = s.tables.iter().map(|t| t.sites).sum();
-    tracing::debug!("hook: recording threads: {} arrays moved, {sites} instructions aimed at them", s.tables.len());
-    let live = LIVE.get_or_init(|| Live { table: s, base, homes, added });
+    tracing::debug!(
+        "hook: recording threads: {} arrays moved, {sites} instructions aimed at them",
+        s.tables.len()
+    );
+    let live = LIVE.get_or_init(|| Live {
+        table: s,
+        base,
+        homes,
+        added,
+    });
     for (i, t) in s.tables.iter().enumerate() {
         if t.fill == Fill::Ones {
             // SAFETY: elements of an array of ours.
-            live.added_elements(i, |element, _| unsafe { std::ptr::write_bytes(element as *mut u8, 0xFF, t.stride) });
+            live.added_elements(i, |element, _| unsafe {
+                std::ptr::write_bytes(element as *mut u8, 0xFF, t.stride)
+            });
         }
     }
 
@@ -695,20 +787,26 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
     // each detour decodes the function it is placed in, and no title code
     // runs yet.
     let patch = |what: &str, rva: usize, old: &[u8], new: &[u8]| unsafe {
-        larp_loader::patch(base + rva, old, new).map_err(|e| format!("{what} at title+{rva:#x} not patched: {e}"))
+        larp_loader::patch(base + rva, old, new)
+            .map_err(|e| format!("{what} at title+{rva:#x} not patched: {e}"))
     };
     let ends = |starts: &[usize]| -> Result<Vec<(usize, usize)>, String> {
         let rvas: Vec<u32> = starts.iter().map(|&f| f as u32).collect();
         unsafe { larp_loader::function_ends(base, &rvas) }
             .iter()
             .zip(starts)
-            .map(|(end, &start)| end.map(|end| (base + start, base + end as usize)).ok_or(format!("title+{start:#x} is no function of the image")))
+            .map(|(end, &start)| {
+                end.map(|end| (base + start, base + end as usize))
+                    .ok_or(format!("title+{start:#x} is no function of the image"))
+            })
             .collect()
     };
-    let detour = |what: &str, rva: usize, hook: usize, original: &AtomicUsize| -> Result<(), String> {
-        let (start, end) = ends(&[rva])?[0];
-        unsafe { larp_loader::detour_found(start, end, hook, original) }.map_err(|e| format!("{what} at title+{rva:#x} not placed: {e}"))
-    };
+    let detour =
+        |what: &str, rva: usize, hook: usize, original: &AtomicUsize| -> Result<(), String> {
+            let (start, end) = ends(&[rva])?[0];
+            unsafe { larp_loader::detour_found(start, end, hook, original) }
+                .map_err(|e| format!("{what} at title+{rva:#x} not placed: {e}"))
+        };
     let with_last = |site: &larp_game::subrender::Site, last: &[u8]| -> Vec<u8> {
         let mut new = site.old.to_vec();
         let at = new.len() - last.len();
@@ -719,50 +817,137 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
     // 3. The setters.
     larp_loader::replay_bytes(tls, s.flag_at, s.index_at);
     let dirty = LIVE.get().map_or(0, |live| live.homes[s.dirty_words]);
-    larp_loader::replay_dirty(std::array::from_fn(|row| dirty + s.tables[s.dirty_words].rows[row]));
+    larp_loader::replay_dirty(std::array::from_fn(|row| {
+        dirty + s.tables[s.dirty_words].rows[row]
+    }));
     let starts: Vec<usize> = s.replay.iter().map(|&(start, _)| start).collect();
-    let functions: Vec<(usize, usize, u32)> = ends(&starts)?.iter().zip(s.replay).map(|(&(start, end), &(_, dirty))| (start, end, dirty)).collect();
+    let functions: Vec<(usize, usize, u32)> = ends(&starts)?
+        .iter()
+        .zip(s.replay)
+        .map(|(&(start, end), &(_, dirty))| (start, end, dirty))
+        .collect();
     let failed = unsafe { larp_loader::replay_install(&functions) };
     if let Some((at, e)) = failed.first() {
-        return Err(format!("{} of {} setters not detoured, the first at {at:#x}: {e}", failed.len(), s.replay.len()));
+        return Err(format!(
+            "{} of {} setters not detoured, the first at {at:#x}: {e}",
+            failed.len(),
+            s.replay.len()
+        ));
     }
 
     // 5. Arrays inside objects, and elements the title constructs.
     let p = &s.particles;
     let (arrays, size) = particle_arrays(s);
-    patch("the particle manager's size", p.alloc.rva, p.alloc.old, &with_last(&p.alloc, &(size as u32).to_le_bytes()))?;
-    patch("the particle manager's size", p.free.rva, p.free.old, &with_last(&p.free, &(size as u32).to_le_bytes()))?;
-    detour("the particle manager's constructor", p.constructor, particles as *const () as usize, &PARTICLES)?;
+    patch(
+        "the particle manager's size",
+        p.alloc.rva,
+        p.alloc.old,
+        &with_last(&p.alloc, &(size as u32).to_le_bytes()),
+    )?;
+    patch(
+        "the particle manager's size",
+        p.free.rva,
+        p.free.old,
+        &with_last(&p.free, &(size as u32).to_le_bytes()),
+    )?;
+    detour(
+        "the particle manager's constructor",
+        p.constructor,
+        particles as *const () as usize,
+        &PARTICLES,
+    )?;
     for &(rva, array) in p.uses {
-        patch("a particle array's offset", rva, &(p.arrays[array].0 as u32).to_le_bytes(), &(arrays[array].0 as u32).to_le_bytes())?;
+        patch(
+            "a particle array's offset",
+            rva,
+            &(p.arrays[array].0 as u32).to_le_bytes(),
+            &(arrays[array].0 as u32).to_le_bytes(),
+        )?;
     }
     let q = &s.async_queue;
     let size = (async_queue_size(s) as u32).to_le_bytes();
-    patch("the async queue's size", q.alloc.rva, q.alloc.old, &with_last(&q.alloc, &size))?;
-    patch("the async queue's size", q.free.rva, q.free.old, &with_last(&q.free, &size))?;
-    unsafe { larp_loader::call_site(base + q.construct.rva, &q.construct.bytes, async_queue as *const () as usize) }
-        .map_err(|e| format!("the async queue's constructor call not replaced: {e}"))?;
+    patch(
+        "the async queue's size",
+        q.alloc.rva,
+        q.alloc.old,
+        &with_last(&q.alloc, &size),
+    )?;
+    patch(
+        "the async queue's size",
+        q.free.rva,
+        q.free.old,
+        &with_last(&q.free, &size),
+    )?;
+    unsafe {
+        larp_loader::call_site(
+            base + q.construct.rva,
+            &q.construct.bytes,
+            async_queue as *const () as usize,
+        )
+    }
+    .map_err(|e| format!("the async queue's constructor call not replaced: {e}"))?;
     for (k, b) in s.built.iter().enumerate() {
         unsafe { larp_loader::call_after(base + b.call.rva, &b.call.bytes, built, k) }
             .map_err(|e| format!("the call at title+{:#x} not replaced: {e}", b.call.rva))?;
     }
     for (site, size) in s.grown {
-        patch("an object's size", site.rva, site.old, &with_last(site, &size.to_le_bytes()))?;
+        patch(
+            "an object's size",
+            site.rva,
+            site.old,
+            &with_last(site, &size.to_le_bytes()),
+        )?;
     }
-    detour("the slot viewports' maker", s.slot_viewports.create, viewports_create as *const () as usize, &VIEWPORTS_CREATE)?;
-    detour("the slot viewports' refresh", s.slot_viewports.refresh, viewports_refresh as *const () as usize, &VIEWPORTS_REFRESH)?;
-    detour("the reset of an array", s.reset.0, reset as *const () as usize, &RESET)?;
+    detour(
+        "the slot viewports' maker",
+        s.slot_viewports.create,
+        viewports_create as *const () as usize,
+        &VIEWPORTS_CREATE,
+    )?;
+    detour(
+        "the slot viewports' refresh",
+        s.slot_viewports.refresh,
+        viewports_refresh as *const () as usize,
+        &VIEWPORTS_REFRESH,
+    )?;
+    detour(
+        "the reset of an array",
+        s.reset.0,
+        reset as *const () as usize,
+        &RESET,
+    )?;
 
     // 4. Counted or encoded by thread.
     unsafe { larp_loader::call_stub(base + s.tag_index.rva, s.tag_index.old, &tag_stub(s)) }
-        .map_err(|e| format!("the waiter's tag at title+{:#x} not patched: {e}", s.tag_index.rva))?;
-    unsafe { larp_loader::call_stub(base + s.index_store.rva, s.index_store.old, &index_store_stub(s)) }
-        .map_err(|e| format!("the index byte's store at title+{:#x} not patched: {e}", s.index_store.rva))?;
+        .map_err(|e| {
+            format!(
+                "the waiter's tag at title+{:#x} not patched: {e}",
+                s.tag_index.rva
+            )
+        })?;
+    unsafe {
+        larp_loader::call_stub(
+            base + s.index_store.rva,
+            s.index_store.old,
+            &index_store_stub(s),
+        )
+    }
+    .map_err(|e| {
+        format!(
+            "the index byte's store at title+{:#x} not patched: {e}",
+            s.index_store.rva
+        )
+    })?;
     // Every rank the table of ours has an entry for; the title fills as
     // many as it has threads and the rest stay 0, which is what a rank
     // without an entry gets.
     for bound in &s.rank_bounds {
-        patch("a rank bound", bound.rva, bound.old, &with_last(bound, &[(BUILT + s.added.len() - 1) as u8]))?;
+        patch(
+            "a rank bound",
+            bound.rva,
+            bound.old,
+            &with_last(bound, &[(BUILT + s.added.len() - 1) as u8]),
+        )?;
     }
     let routines: [unsafe extern "C" fn(); 6] = [
         larp_track_load_first,
@@ -777,21 +962,54 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
         // stub goes on into the routine, which returns to the title.
         let mut stub = vec![0xFF, 0x25, 0, 0, 0, 0];
         stub.extend((routine as usize as u64).to_le_bytes());
-        unsafe { larp_loader::call_stub(base + site.rva, site.old, &stub) }
-            .map_err(|e| format!("a state record's slot at title+{:#x} not patched: {e}", site.rva))?;
+        unsafe { larp_loader::call_stub(base + site.rva, site.old, &stub) }.map_err(|e| {
+            format!(
+                "a state record's slot at title+{:#x} not patched: {e}",
+                site.rva
+            )
+        })?;
     }
     let views: [unsafe extern "C" fn(); 2] = [larp_shadow_view_r12, larp_shadow_view_r15];
     for (site, routine) in s.shadow_views.iter().zip(views) {
         let mut stub = vec![0xFF, 0x25, 0, 0, 0, 0];
         stub.extend((routine as usize as u64).to_le_bytes());
-        unsafe { larp_loader::call_stub(base + site.rva, site.old, &stub) }
-            .map_err(|e| format!("a shadow map's view at title+{:#x} not patched: {e}", site.rva))?;
+        unsafe { larp_loader::call_stub(base + site.rva, site.old, &stub) }.map_err(|e| {
+            format!(
+                "a shadow map's view at title+{:#x} not patched: {e}",
+                site.rva
+            )
+        })?;
     }
     unsafe { larp_loader::call_after(base + s.track_made.rva, &s.track_made.bytes, track_made, 0) }
-        .map_err(|e| format!("the state record's clearing at title+{:#x} not replaced: {e}", s.track_made.rva))?;
-    patch("the contexts' slot mask", s.context_slots.rva, s.context_slots.old, &with_last(&s.context_slots, &[((1u32 << threads) - 1) as u8]))?;
-    detour("frame_run_render_phases", s.run_phases, run_phases as *const () as usize, &RUN_PHASES)?;
-    patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
-    patch("the count", s.count.rva, s.count.old, &with_last(&s.count, &(threads as u32).to_le_bytes()))?;
+        .map_err(|e| {
+            format!(
+                "the state record's clearing at title+{:#x} not replaced: {e}",
+                s.track_made.rva
+            )
+        })?;
+    patch(
+        "the contexts' slot mask",
+        s.context_slots.rva,
+        s.context_slots.old,
+        &with_last(&s.context_slots, &[((1u32 << threads) - 1) as u8]),
+    )?;
+    detour(
+        "frame_run_render_phases",
+        s.run_phases,
+        run_phases as *const () as usize,
+        &RUN_PHASES,
+    )?;
+    patch(
+        "async compute's switch",
+        s.async_compute.rva,
+        s.async_compute.old,
+        &with_last(&s.async_compute, &[0]),
+    )?;
+    patch(
+        "the count",
+        s.count.rva,
+        s.count.old,
+        &with_last(&s.count, &(threads as u32).to_le_bytes()),
+    )?;
     Ok(s.replay.len())
 }

@@ -12,8 +12,15 @@ fn path_of(folders: &[&Path]) -> OsString {
 }
 
 /// `on_path` over a file system holding only `files`.
-fn find(name: &str, folders: &[&Path], pathext: Option<&str>, files: &[PathBuf]) -> Option<PathBuf> {
-    on_path(OsStr::new(name), &path_of(folders), pathext, |candidate| files.iter().any(|f| f == candidate))
+fn find(
+    name: &str,
+    folders: &[&Path],
+    pathext: Option<&str>,
+    files: &[PathBuf],
+) -> Option<PathBuf> {
+    on_path(OsStr::new(name), &path_of(folders), pathext, |candidate| {
+        files.iter().any(|f| f == candidate)
+    })
 }
 
 #[test]
@@ -52,19 +59,34 @@ fn the_path_fallback_names_a_concrete_file_with_pathext() {
 fn the_first_folder_wins_and_then_the_first_extension() {
     let (first, second) = (Path::new("first"), Path::new("second"));
     let files = [first.join("dxc.CMD"), second.join("dxc.EXE")];
-    assert_eq!(find("dxc", &[first, second], Some(".EXE;.CMD"), &files), Some(first.join("dxc.CMD")));
+    assert_eq!(
+        find("dxc", &[first, second], Some(".EXE;.CMD"), &files),
+        Some(first.join("dxc.CMD"))
+    );
     let files = [first.join("dxc.CMD"), first.join("dxc.EXE")];
-    assert_eq!(find("dxc", &[first], Some(".EXE;.CMD"), &files), Some(first.join("dxc.EXE")));
-    assert_eq!(find("dxc", &[first], Some(".CMD;.EXE"), &files), Some(first.join("dxc.CMD")));
+    assert_eq!(
+        find("dxc", &[first], Some(".EXE;.CMD"), &files),
+        Some(first.join("dxc.EXE"))
+    );
+    assert_eq!(
+        find("dxc", &[first], Some(".CMD;.EXE"), &files),
+        Some(first.join("dxc.CMD"))
+    );
 }
 
 #[test]
 fn a_name_with_an_extension_is_tried_as_it_is_first() {
     let dir = Path::new("tools");
     let files = [dir.join("dxc.exe"), dir.join("dxc.exe.CMD")];
-    assert_eq!(find("dxc.exe", &[dir], Some(".CMD"), &files), Some(dir.join("dxc.exe")));
+    assert_eq!(
+        find("dxc.exe", &[dir], Some(".CMD"), &files),
+        Some(dir.join("dxc.exe"))
+    );
     let files = [dir.join("dxc.exe.CMD")];
-    assert_eq!(find("dxc.exe", &[dir], Some(".CMD"), &files), Some(dir.join("dxc.exe.CMD")));
+    assert_eq!(
+        find("dxc.exe", &[dir], Some(".CMD"), &files),
+        Some(dir.join("dxc.exe.CMD"))
+    );
 }
 
 #[test]
@@ -72,16 +94,28 @@ fn an_unset_or_empty_pathext_is_the_default() {
     let dir = Path::new("tools");
     let files = [dir.join("dxc.EXE")];
     assert!(DEFAULT_PATHEXT.split(';').any(|e| e == ".EXE"));
-    assert_eq!(find("dxc", &[dir], Some(""), &files), Some(dir.join("dxc.EXE")));
-    assert_eq!(find("dxc", &[dir], Some(" ; "), &files), Some(dir.join("dxc.EXE")));
+    assert_eq!(
+        find("dxc", &[dir], Some(""), &files),
+        Some(dir.join("dxc.EXE"))
+    );
+    assert_eq!(
+        find("dxc", &[dir], Some(" ; "), &files),
+        Some(dir.join("dxc.EXE"))
+    );
     // Empty entries and blanks between extensions are passed over.
-    assert_eq!(find("dxc", &[dir], Some(";.BAT; .EXE ;"), &files), Some(dir.join("dxc.EXE")));
+    assert_eq!(
+        find("dxc", &[dir], Some(";.BAT; .EXE ;"), &files),
+        Some(dir.join("dxc.EXE"))
+    );
 }
 
 #[test]
 fn off_windows_only_the_name_itself_is_tried() {
     let dir = Path::new("bin");
-    assert_eq!(find("dxc", &[dir], None, &[dir.join("dxc")]), Some(dir.join("dxc")));
+    assert_eq!(
+        find("dxc", &[dir], None, &[dir.join("dxc")]),
+        Some(dir.join("dxc"))
+    );
     assert_eq!(find("dxc", &[dir], None, &[dir.join("dxc.EXE")]), None);
 }
 
@@ -89,11 +123,24 @@ fn off_windows_only_the_name_itself_is_tried() {
 fn a_compiler_on_no_folder_is_not_found() {
     let dir = Path::new("tools");
     assert_eq!(find("dxc", &[dir], Some(DEFAULT_PATHEXT), &[]), None);
-    assert_eq!(find("dxc", &[], Some(DEFAULT_PATHEXT), &[PathBuf::from("dxc.EXE")]), None);
-    assert_eq!(find("", &[dir], Some(DEFAULT_PATHEXT), &[dir.join(".EXE")]), None);
+    assert_eq!(
+        find(
+            "dxc",
+            &[],
+            Some(DEFAULT_PATHEXT),
+            &[PathBuf::from("dxc.EXE")]
+        ),
+        None
+    );
+    assert_eq!(
+        find("", &[dir], Some(DEFAULT_PATHEXT), &[dir.join(".EXE")]),
+        None
+    );
     // An empty entry of the path is not the current folder.
     let path = std::env::join_paths([Path::new(""), dir]).expect("joined");
-    let found = on_path(OsStr::new("dxc"), &path, Some(".EXE"), |c| c == Path::new("dxc.EXE"));
+    let found = on_path(OsStr::new("dxc"), &path, Some(".EXE"), |c| {
+        c == Path::new("dxc.EXE")
+    });
     assert_eq!(found, None);
 }
 

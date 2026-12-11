@@ -132,7 +132,10 @@ impl At {
 fn buffer_of(resource: usize, case: Case) -> u64 {
     match buffers::texture_buffer(resource, case) {
         Ok(address) => address as u64,
-        Err(why) => stop(&format!("no readback buffer for a texture the CPU reads by address ({case:?})"), why),
+        Err(why) => stop(
+            &format!("no readback buffer for a texture the CPU reads by address ({case:?})"),
+            why,
+        ),
     }
 }
 
@@ -154,8 +157,14 @@ extern "system" fn view_init(view: u64, rtgt: u64, _c: u64) -> u64 {
         put::<u64>(view, rtgt as u64);
         put::<u32>(view + 0x10, t.bits(get::<u8>(texture + 0x3F)) >> 3);
         let level = (get::<u8>(rtgt + 0x12) >> 1) & 0xF;
-        put::<u32>(view + 0x14, (u32::from(get::<u16>(texture + 0x38)) >> level).max(1));
-        put::<u32>(view + 0x18, (u32::from(get::<u16>(texture + 0x3A)) >> level).max(1));
+        put::<u32>(
+            view + 0x14,
+            (u32::from(get::<u16>(texture + 0x38)) >> level).max(1),
+        );
+        put::<u32>(
+            view + 0x18,
+            (u32::from(get::<u16>(texture + 0x3A)) >> level).max(1),
+        );
         let address = buffer_of(get::<usize>(texture + 0x20), Case::RegionMap);
         put::<u64>(view + 8, address);
         address
@@ -197,7 +206,11 @@ extern "system" fn views_setup(query: u64, slots: u64, a: f32, b: f32, c: f32) -
             let texture = get::<usize>(get::<usize>(current + 0x10) + 8);
             if texture != 0 {
                 put::<u64>(at + 0x28, get::<u64>(t.g(g.region_map_layout)));
-                put::<u64>(at + 0x20, u64::from(get::<u16>(texture + 0x3A)) << 32 | u64::from(get::<u16>(texture + 0x38)));
+                put::<u64>(
+                    at + 0x20,
+                    u64::from(get::<u16>(texture + 0x3A)) << 32
+                        | u64::from(get::<u16>(texture + 0x38)),
+                );
                 let mut address = get::<u64>(current + 0x18);
                 if address == 0 {
                     address = buffer_of(get::<usize>(texture + 0x20), Case::RegionMap);
@@ -209,7 +222,11 @@ extern "system" fn views_setup(query: u64, slots: u64, a: f32, b: f32, c: f32) -
                 get::<u64>(at + 0x78)
             } else {
                 put::<u64>(at + 0x88, get::<u64>(t.g(g.region_map_layout)));
-                put::<u64>(at + 0x80, u64::from(get::<u16>(texture + 0x3A)) << 32 | u64::from(get::<u16>(texture + 0x38)));
+                put::<u64>(
+                    at + 0x80,
+                    u64::from(get::<u16>(texture + 0x3A)) << 32
+                        | u64::from(get::<u16>(texture + 0x38)),
+                );
                 let mut address = get::<u64>(previous + 0x18);
                 if address == 0 {
                     address = buffer_of(get::<usize>(texture + 0x20), Case::RegionMap);
@@ -240,7 +257,13 @@ extern "system" fn views_setup(query: u64, slots: u64, a: f32, b: f32, c: f32) -
 /// 0)`), then, unless it has one, its CPU pointer (+0x10) is the texture's
 /// readback buffer. Callers `tex_water_targets_a_create_q` (set A) and
 /// `tex_water_targets_b_create_q` (set B); the result is dropped.
-extern "system" fn target_create(object: u64, format: u64, width: u64, height: u64, cpu: u64) -> u64 {
+extern "system" fn target_create(
+    object: u64,
+    format: u64,
+    width: u64,
+    height: u64,
+    cpu: u64,
+) -> u64 {
     let t = at();
     // SAFETY: the title's function of seven arguments, the arguments as the
     // title passes them on (the fifth a qword 0, the sixth the byte, the
@@ -260,7 +283,10 @@ extern "system" fn target_create(object: u64, format: u64, width: u64, height: u
             return 0;
         }
         let texture = get::<usize>(get::<usize>(object) + 8);
-        put::<u64>(object + 0x10, buffer_of(get::<usize>(texture + 0x20), Case::WaterTarget));
+        put::<u64>(
+            object + 0x10,
+            buffer_of(get::<usize>(texture + 0x20), Case::WaterTarget),
+        );
     }
     0
 }
@@ -289,7 +315,8 @@ extern "system" fn query_item_create(item: u64, layout: u64) -> u64 {
     unsafe {
         put::<u32>(at + 0x38, 0);
         put::<u32>(at + 0x30, 2);
-        let buffer: extern "system" fn(u64, u64) -> u64 = std::mem::transmute(t.f(t.c.calls.query_item_buffer));
+        let buffer: extern "system" fn(u64, u64) -> u64 =
+            std::mem::transmute(t.f(t.c.calls.query_item_buffer));
         buffer(item, layout);
         buffer(item + 0x18, layout);
         let create: extern "system" fn(u64, u64, u64, u64, u64) -> u64 =
@@ -394,13 +421,18 @@ pub(crate) fn card_written(resource: usize) -> bool {
 /// getter just made for it.
 pub(crate) unsafe fn item_block(item: usize, resource: usize, layout: usize) -> u64 {
     if layout == 0 {
-        stop("no block for a readback item of a texture the card writes", "the title made no layout for its description");
+        stop(
+            "no block for a readback item of a texture the card writes",
+            "the title made no layout for its description",
+        );
     }
     // SAFETY: by the caller: the item's fields and the layout's methods.
     unsafe {
         let methods = get::<usize>(layout);
-        let size: extern "system" fn(usize) -> u64 = std::mem::transmute(get::<usize>(methods + 56));
-        let offset: extern "system" fn(usize, u32, u32, u32, u32) -> u64 = std::mem::transmute(get::<usize>(methods + 16));
+        let size: extern "system" fn(usize) -> u64 =
+            std::mem::transmute(get::<usize>(methods + 56));
+        let offset: extern "system" fn(usize, u32, u32, u32, u32) -> u64 =
+            std::mem::transmute(get::<usize>(methods + 16));
         let pitch = get::<u32>(item + 0x58);
         let layout_size = size(layout) & 0xFFFF_FFFF;
         let row = offset(layout, 0, 1, 0, 0);
@@ -419,7 +451,10 @@ pub(crate) unsafe fn item_block(item: usize, resource: usize, layout: usize) -> 
         let want = layout_size.max(rows) as u32;
         let block = match buffers::item_block(resource, level, slice, pitch, want) {
             Ok(block) => block as u64,
-            Err(why) => stop("no block for a readback item of a texture the card writes", why),
+            Err(why) => stop(
+                "no block for a readback item of a texture the card writes",
+                why,
+            ),
         };
         put::<u64>(item + 0x50, block);
         put::<u64>(item + 0x18, block);
@@ -523,13 +558,41 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
             .into());
     };
     let replacements: [(&str, &Function, usize); 7] = [
-        ("tex_water_query_item_create", &c.query_item_create, query_item_create as *const () as usize),
-        ("tex_rtgt_cpu_view_init_q", &c.view_init, view_init as *const () as usize),
-        ("tex_water_query_cpu_views_setup_q", &c.views_setup, views_setup as *const () as usize),
-        ("tex_water_uav_target_create_cpu_view_q", &c.target_create, target_create as *const () as usize),
-        ("tex_water_targets_a_clear_cpu_q", &c.targets_a_clear, targets_a_clear as *const () as usize),
-        ("gctx_copy_from_texture_memory_q", &c.copy_from_texture, copy_from_texture as *const () as usize),
-        ("tex_readback_item_free_copy_dest_q", &c.free_copy_dest, free_copy_dest as *const () as usize),
+        (
+            "tex_water_query_item_create",
+            &c.query_item_create,
+            query_item_create as *const () as usize,
+        ),
+        (
+            "tex_rtgt_cpu_view_init_q",
+            &c.view_init,
+            view_init as *const () as usize,
+        ),
+        (
+            "tex_water_query_cpu_views_setup_q",
+            &c.views_setup,
+            views_setup as *const () as usize,
+        ),
+        (
+            "tex_water_uav_target_create_cpu_view_q",
+            &c.target_create,
+            target_create as *const () as usize,
+        ),
+        (
+            "tex_water_targets_a_clear_cpu_q",
+            &c.targets_a_clear,
+            targets_a_clear as *const () as usize,
+        ),
+        (
+            "gctx_copy_from_texture_memory_q",
+            &c.copy_from_texture,
+            copy_from_texture as *const () as usize,
+        ),
+        (
+            "tex_readback_item_free_copy_dest_q",
+            &c.free_copy_dest,
+            free_copy_dest as *const () as usize,
+        ),
     ];
     // SAFETY: the image is mapped at `base`; each entry's bytes are read.
     let differs = replacements
@@ -554,12 +617,21 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
     let _ = AT.set(At { c, base });
     // SAFETY: a direct call of this exact image, compared above; the hook
     // has the called function's signature; no title code runs yet.
-    match unsafe { larp_loader::call_site(base + site.rva, &site.bytes, query_target as *const () as usize) } {
+    match unsafe {
+        larp_loader::call_site(
+            base + site.rva,
+            &site.bytes,
+            query_target as *const () as usize,
+        )
+    } {
         Ok(()) => tracing::debug!(
             "hook: the water query step's call of tex_cpu_address_of_q at title+{:#x} calls the layer (copies back)",
             site.rva
         ),
-        Err(e) => panic!("the water query step's call at title+{:#x} not changed after it was compared: {e}", site.rva),
+        Err(e) => panic!(
+            "the water query step's call at title+{:#x} not changed after it was compared: {e}",
+            site.rva
+        ),
     }
     for (name, f, hook) in replacements {
         // SAFETY: the table is for this exact image (its hash), mapped at
@@ -577,15 +649,37 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
     #[cfg(feature = "diagnostics")]
     {
         let detours = [
-            ("tex_water_region_map_sample_q", &c.region_sample, region_sampled as *const () as usize, &REGION_SAMPLE),
-            ("tex_water_set_b_sample_cpu", &c.set_b_sample, set_b_sampled as *const () as usize, &SET_B_SAMPLE),
-            ("tex_water_query_sample_set_a_q", &c.set_a_sample, set_a_sampled as *const () as usize, &SET_A_SAMPLE),
+            (
+                "tex_water_region_map_sample_q",
+                &c.region_sample,
+                region_sampled as *const () as usize,
+                &REGION_SAMPLE,
+            ),
+            (
+                "tex_water_set_b_sample_cpu",
+                &c.set_b_sample,
+                set_b_sampled as *const () as usize,
+                &SET_B_SAMPLE,
+            ),
+            (
+                "tex_water_query_sample_set_a_q",
+                &c.set_a_sample,
+                set_a_sampled as *const () as usize,
+                &SET_A_SAMPLE,
+            ),
         ];
         for (name, f, hook, original) in detours {
             // SAFETY: as above.
-            match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) } {
-                Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (copies back checked)", f.rva),
-                Err(e) => tracing::debug!("hook: {name} at title+{:#x} not placed: {e} (copies back checked)", f.rva),
+            match unsafe {
+                larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original)
+            } {
+                Ok(()) => {
+                    tracing::debug!("hook: {name} at title+{:#x} (copies back checked)", f.rva)
+                }
+                Err(e) => tracing::debug!(
+                    "hook: {name} at title+{:#x} not placed: {e} (copies back checked)",
+                    f.rva
+                ),
             }
         }
     }

@@ -8,7 +8,10 @@ pub(crate) const DEFAULT_PATHEXT: &str = ".COM;.EXE;.BAT;.CMD";
 /// for on the path; a name with a folder or a drive is a file's path already.
 pub(crate) fn is_bare(name: &OsStr) -> bool {
     let mut parts = Path::new(name).components();
-    matches!((parts.next(), parts.next()), (Some(Component::Normal(_)), None))
+    matches!(
+        (parts.next(), parts.next()),
+        (Some(Component::Normal(_)), None)
+    )
 }
 
 /// The file a bare program `name` names on the path: the first folder of

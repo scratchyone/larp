@@ -91,18 +91,27 @@ impl At {
     /// The pager's windows: A's base, their size, B's base.
     fn windows(&self) -> (u64, u64, u64) {
         let g = &self.p.globals;
-        (self.global(g.window_a), self.global(g.window_size), self.global(g.window_b))
+        (
+            self.global(g.window_a),
+            self.global(g.window_size),
+            self.global(g.window_b),
+        )
     }
     /// `x` moved from window B to window A where it lies in B, as the title's
     /// texture paths of `tex_lock` move it.
     fn b_to_a(&self, x: u64) -> u64 {
         let (a, size, b) = self.windows();
-        if x >= b && x < b.wrapping_add(size) { x - b + a } else { x }
+        if x >= b && x < b.wrapping_add(size) {
+            x - b + a
+        } else {
+            x
+        }
     }
     /// `rdev_check_hresult_fatal_q(hr)`.
     fn check(&self, hr: i32) {
         // SAFETY: the title's function of one argument.
-        let f: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(self.f(self.p.calls.check_hresult)) };
+        let f: extern "system" fn(u64) -> u64 =
+            unsafe { std::mem::transmute(self.f(self.p.calls.check_hresult)) };
         f(hr as u32 as u64);
     }
 }
@@ -118,8 +127,11 @@ extern "system" fn create(buf: usize, init: usize) -> u64 {
     let wcheap = WCHEAP_CREATES.load(Ordering::Relaxed);
     // SAFETY: the buffer the title passed, alive for this call, and its
     // initial data if not null.
-    let (allocates, data) =
-        if init == 0 { (true, false) } else { unsafe { (get::<u64>(init + 0x10) == 0, get::<u64>(init) != 0) } };
+    let (allocates, data) = if init == 0 {
+        (true, false)
+    } else {
+        unsafe { (get::<u64>(init + 0x10) == 0, get::<u64>(init) != 0) }
+    };
     if wcheap {
         // SAFETY: as above; its bind and mem_flags are set before the call.
         let before = unsafe { crate::hooks::resource_at(buf as *const u8) };
@@ -143,14 +155,21 @@ extern "system" fn create(buf: usize, init: usize) -> u64 {
 }
 
 /// The title's buffer byte count and the description's 16-byte extent.
-fn buffer_extent(count: u32, stride: u16, bind: u16, initial_bytes: Option<u64>) -> Option<(u32, u32)> {
+fn buffer_extent(
+    count: u32,
+    stride: u16,
+    bind: u16,
+    initial_bytes: Option<u64>,
+) -> Option<(u32, u32)> {
     let size = count.checked_mul(u32::from(stride & 0xFFF))?;
     let rounded = if bind & 4 != 0 || bind & 3 != 0 {
         size.checked_add(15)? & !15
     } else {
         size
     };
-    initial_bytes.is_none_or(|bytes| bytes <= u64::from(size)).then_some((size, rounded))
+    initial_bytes
+        .is_none_or(|bytes| bytes <= u64::from(size))
+        .then_some((size, rounded))
 }
 
 /// The title's `gbuf_create_resource`, with the GPU address taken from
@@ -196,14 +215,24 @@ unsafe fn create_buffer(buf: usize, init: usize) -> bool {
         let memory = if init == 0 || get::<u64>(init + 0x10) == 0 {
             let mem_flags = get::<u8>(buf + 0x10);
             // SAFETY: the title's allocator, four integer arguments.
-            let alloc: extern "system" fn(u64, u64, u64, u64) -> u64 = std::mem::transmute(a.f(c.alloc_gpu_memory));
-            let memory = alloc(u64::from(mem_flags >> 3 & 3), u64::from(mem_flags & 3), u64::from(size), 16);
+            let alloc: extern "system" fn(u64, u64, u64, u64) -> u64 =
+                std::mem::transmute(a.f(c.alloc_gpu_memory));
+            let memory = alloc(
+                u64::from(mem_flags >> 3 & 3),
+                u64::from(mem_flags & 3),
+                u64::from(size),
+                16,
+            );
             if memory == 0 {
                 return false;
             }
             put::<u8>(buf + 0x10, get::<u8>(buf + 0x10) | 4);
             if init != 0 && get::<u64>(init) != 0 {
-                std::ptr::copy_nonoverlapping(get::<u64>(init) as *const u8, memory as *mut u8, get::<u64>(init + 8) as usize);
+                std::ptr::copy_nonoverlapping(
+                    get::<u64>(init) as *const u8,
+                    memory as *mut u8,
+                    get::<u64>(init + 8) as usize,
+                );
             }
             memory
         } else {
@@ -214,11 +243,18 @@ unsafe fn create_buffer(buf: usize, init: usize) -> bool {
         let (gpu, system) = if larp_hle::pieces::holds(memory, 1) {
             (memory, larp_hle::pieces::system(memory).unwrap_or(memory))
         } else {
-            piece = larp_hle::pieces::make(buf, get::<usize>(buf), memory as usize, size as usize, bind);
+            piece = larp_hle::pieces::make(
+                buf,
+                get::<usize>(buf),
+                memory as usize,
+                size as usize,
+                bind,
+            );
             (piece.unwrap_or(memory), memory)
         };
         // SAFETY: the title's test, one argument.
-        let wants: extern "system" fn(usize) -> u64 = std::mem::transmute(a.f(c.wants_d3d_resource));
+        let wants: extern "system" fn(usize) -> u64 =
+            std::mem::transmute(a.f(c.wants_d3d_resource));
         if wants(buf) & 0xff != 0 {
             let device = a.global(a.p.globals.device) as usize;
             // SAFETY: the title's device object; its method +0x428 makes a
@@ -226,13 +262,22 @@ unsafe fn create_buffer(buf: usize, init: usize) -> bool {
             // layout, clear value, interface, out).
             let make: extern "system" fn(usize, u64, *const u8, u32, usize, usize, usize) -> i32 =
                 std::mem::transmute(get::<usize>(get::<usize>(device) + 0x428));
-            let hr = make(device, gpu, desc.as_ptr(), u32::MAX, 0, a.f(a.p.globals.resource_iid), buf + 0x20);
+            let hr = make(
+                device,
+                gpu,
+                desc.as_ptr(),
+                u32::MAX,
+                0,
+                a.f(a.p.globals.resource_iid),
+                buf + 0x20,
+            );
             a.check(hr);
             if hr < 0 {
                 let mem_flags = get::<u16>(buf + 0x10);
                 if mem_flags & 4 != 0 {
                     // SAFETY: the title's free, two arguments.
-                    let free: extern "system" fn(u64, u64) -> u64 = std::mem::transmute(a.f(c.free_gpu_memory));
+                    let free: extern "system" fn(u64, u64) -> u64 =
+                        std::mem::transmute(a.f(c.free_gpu_memory));
                     free(u64::from(mem_flags & 3), memory);
                 }
                 if let Some(piece) = piece {
@@ -248,7 +293,8 @@ unsafe fn create_buffer(buf: usize, init: usize) -> bool {
         if bind & 4 != 0 {
             let mut slot = [0u64; 7];
             // SAFETY: the title's pool, one argument (room for its result).
-            let alloc: extern "system" fn(*mut u64) -> u64 = std::mem::transmute(a.f(c.view_pool_alloc));
+            let alloc: extern "system" fn(*mut u64) -> u64 =
+                std::mem::transmute(a.f(c.view_pool_alloc));
             alloc(slot.as_mut_ptr());
             let record = slot[0];
             put::<u64>(buf + 0x38, record);
@@ -262,7 +308,10 @@ unsafe fn create_buffer(buf: usize, init: usize) -> bool {
                 write(main, view.as_ptr(), record);
             } else {
                 put::<u64>(record as usize, gpu.wrapping_add(1 << 52));
-                put::<u64>(record as usize + 8, ((u64::from(rounded) + 15) >> 4) | 0x2_403C_0000_0000);
+                put::<u64>(
+                    record as usize + 8,
+                    ((u64::from(rounded) + 15) >> 4) | 0x2_403C_0000_0000,
+                );
             }
         }
         true
@@ -288,7 +337,10 @@ extern "system" fn graphics_root_view(context: usize, address: u64, size: u64) -
         let size = u64::from(size as u32);
         put::<u64>(context + p.graphics_address_at, address);
         put::<u64>(context + p.graphics_size_at, size);
-        put::<u8>(context + p.graphics_dirty_at, get::<u8>(context + p.graphics_dirty_at) | 0x10);
+        put::<u8>(
+            context + p.graphics_dirty_at,
+            get::<u8>(context + p.graphics_dirty_at) | 0x10,
+        );
         larp_hle::rootsize::learned(false, address, size);
         size
     }
@@ -302,7 +354,10 @@ extern "system" fn compute_root_view(context: usize, address: u64, size: u64) ->
         let size = u64::from(size as u32);
         put::<u64>(context + p.compute_address_at, address);
         put::<u64>(context + p.compute_size_at, size);
-        put::<u8>(context + p.compute_dirty_at, get::<u8>(context + p.compute_dirty_at) | 0x10);
+        put::<u8>(
+            context + p.compute_dirty_at,
+            get::<u8>(context + p.compute_dirty_at) | 0x10,
+        );
         larp_hle::rootsize::learned(true, address, size);
         size
     }
@@ -320,9 +375,14 @@ extern "system" fn bvh_geometry(out: usize, geometry: usize, opaque: u64, own_fo
         let packed = get::<usize>(geometry + 0x40);
         let vb = get::<usize>(geometry + 8);
         let ib = get::<usize>(geometry + 0x10);
-        let indices = if packed != 0 { (get::<u32>(packed + 0xA) & 0x7F_FFFF).wrapping_mul(3) } else { get::<u32>(ib + 8) };
+        let indices = if packed != 0 {
+            (get::<u32>(packed + 0xA) & 0x7F_FFFF).wrapping_mul(3)
+        } else {
+            get::<u32>(ib + 8)
+        };
         let format = get::<usize>(vb + 0x40);
-        let flags = ((opaque as u8).wrapping_add(opaque as u8) | (get::<u8>(out) & 0xF8)).wrapping_add(1);
+        let flags =
+            ((opaque as u8).wrapping_add(opaque as u8) | (get::<u8>(out) & 0xF8)).wrapping_add(1);
         put::<u8>(out, flags);
         put::<u64>(out + 8, get::<u64>(vb + 0x38));
         put::<u8>(out + 0x18, 6);
@@ -335,7 +395,14 @@ extern "system" fn bvh_geometry(out: usize, geometry: usize, opaque: u64, own_fo
             put::<u8>(out + 0x19, 0x39);
         } else {
             put::<u64>(out + 0x10, get::<u64>(ib + 0x38));
-            put::<u8>(out + 0x19, if get::<u16>(ib + 0xC) & 0xFFF == 2 { 0x39 } else { 0x2A });
+            put::<u8>(
+                out + 0x19,
+                if get::<u16>(ib + 0xC) & 0xFFF == 2 {
+                    0x39
+                } else {
+                    0x2A
+                },
+            );
         }
         put::<u64>(out + 0x28, 0);
         if own_format as u8 != 0 {
@@ -366,7 +433,9 @@ extern "system" fn uav_alias(slot: usize, key: u64, source: usize) -> u64 {
         let buffer = get::<usize>(source + 0x10);
         let mut init = [0u8; 0x28];
         if buffer != 0 {
-            let memory = larp_hle::pieces::alias_source(buffer, u64::from(size)).unwrap_or(get::<u64>(buffer + 0x18));
+            let memory =
+                larp_hle::pieces::alias_source(buffer, u64::from(size))
+                    .unwrap_or(get::<u64>(buffer + 0x18));
             init[0x10..0x18].copy_from_slice(&memory.to_le_bytes());
             init[0x18..0x20].copy_from_slice(&u64::from(size).to_le_bytes());
         } else {
@@ -381,9 +450,20 @@ extern "system" fn uav_alias(slot: usize, key: u64, source: usize) -> u64 {
         let stride = (bits(0x39) as u32) >> 3;
         let new_rw: extern "system" fn(u64, u64, u64, *const u8, u64, u64, u64, u64, u64) -> usize =
             std::mem::transmute(a.f(c.new_rw));
-        let made = new_rw(u64::from(size >> 1), u64::from(stride), 0, init.as_ptr(), 0x88, 0, 0xFF, 0x39, 0);
+        let made = new_rw(
+            u64::from(size >> 1),
+            u64::from(stride),
+            0,
+            init.as_ptr(),
+            0x88,
+            0,
+            0xFF,
+            0x39,
+            0,
+        );
         put::<usize>(slot + 0x10, made);
-        let views_release: extern "system" fn(usize) -> u64 = std::mem::transmute(a.f(c.alias_views_release));
+        let views_release: extern "system" fn(usize) -> u64 =
+            std::mem::transmute(a.f(c.alias_views_release));
         let counted = &*((slot + 8) as *const std::sync::atomic::AtomicU32);
         if made == 0 {
             put::<u64>(slot, 0);
@@ -392,11 +472,13 @@ extern "system" fn uav_alias(slot: usize, key: u64, source: usize) -> u64 {
             put::<usize>(slot + 0x10, 0);
             return 0;
         }
-        let make_views: extern "system" fn(usize, usize) -> u64 = std::mem::transmute(a.f(c.alias_make_views));
+        let make_views: extern "system" fn(usize, usize) -> u64 =
+            std::mem::transmute(a.f(c.alias_make_views));
         make_views(slot + 0x18, made);
         if get::<u64>(slot + 0x18) == 0 || get::<u64>(slot + 0x20) == 0 {
             views_release(slot + 0x18);
-            let release: extern "system" fn(usize) -> u64 = std::mem::transmute(a.f(c.buffer_release));
+            let release: extern "system" fn(usize) -> u64 =
+                std::mem::transmute(a.f(c.buffer_release));
             release(get::<usize>(slot + 0x10));
             put::<u64>(slot, 0);
             counted.swap(0, Ordering::SeqCst);
@@ -436,7 +518,11 @@ unsafe fn lock_resource(lock: usize) -> bool {
         let mem_flags = get::<u16>(r + 0x10);
         let kind = mem_flags & 0x1F80;
         let bytes = get::<u32>(r + 8).wrapping_mul(u32::from(get::<u16>(r + 0xC) & 0xFFF));
-        let added = if mem_flags & 0x2040 != 0 { u64::from(get::<u32>(r + 0x14)) } else { 0 };
+        let added = if mem_flags & 0x2040 != 0 {
+            u64::from(get::<u32>(r + 0x14))
+        } else {
+            0
+        };
         // A texture: the subresource's range of its plane's layout, mapped.
         if kind == 0x980 {
             let sub = get::<u32>(lock + 0x38);
@@ -444,22 +530,41 @@ unsafe fn lock_resource(lock: usize) -> bool {
             let resource = get::<usize>(r + 0x20);
             let mip = sub % mips;
             let format = get::<u8>(r + 0x3F);
-            let planes = if format == 0x14 || format == 0x76 { 2 } else { 1 };
+            let planes = if format == 0x14 || format == 0x76 {
+                2
+            } else {
+                1
+            };
             let slice = sub / mips / planes;
-            let arrays = if get::<u8>(r + 0x3E) != 3 { u32::from(get::<u16>(r + 0x3C)) } else { 1 };
+            let arrays = if get::<u8>(r + 0x3E) != 3 {
+                u32::from(get::<u16>(r + 0x3C))
+            } else {
+                1
+            };
             let plane = sub / arrays.wrapping_mul(mips);
             let swizzle = (mem_flags & 0xFF00) | ((mem_flags & 0xFF) >> 3 & 3);
             let mut layout = [0u64; 0x6D0 / 8];
             let plane_layout: extern "system" fn(*mut u64, usize, u64, u64, u64) -> u64 =
                 std::mem::transmute(a.f(a.p.calls.plane_layout));
-            plane_layout(layout.as_mut_ptr(), r + 0x38, u64::from(get::<u16>(r + 0xE)), u64::from(swizzle), u64::from(plane));
+            plane_layout(
+                layout.as_mut_ptr(),
+                r + 0x38,
+                u64::from(get::<u16>(r + 0xE)),
+                u64::from(swizzle),
+                u64::from(plane),
+            );
             let bytes_of = |at: usize| get::<u64>(layout.as_ptr() as usize + at);
             let level = 0x38 + 0x70 * mip as usize;
-            let offset = u64::from(slice).wrapping_mul(bytes_of(0x10)).wrapping_add(bytes_of(level + 8));
+            let offset = u64::from(slice)
+                .wrapping_mul(bytes_of(0x10))
+                .wrapping_add(bytes_of(level + 8));
             let size = bytes_of(level);
             let pitch = get::<u32>(layout.as_ptr() as usize + level + 0x1C);
             let slice_pitch = bytes_of(level + 0x10) as u32;
-            let range: [u64; 2] = [u64::from(offset as u32), u64::from((size as u32).wrapping_add(offset as u32))];
+            let range: [u64; 2] = [
+                u64::from(offset as u32),
+                u64::from((size as u32).wrapping_add(offset as u32)),
+            ];
             let map: extern "system" fn(usize, u32, *const u64, usize) -> i32 =
                 std::mem::transmute(get::<usize>(get::<usize>(resource) + 0x40));
             let hr = map(resource, 0, range.as_ptr(), lock);
@@ -471,13 +576,19 @@ unsafe fn lock_resource(lock: usize) -> bool {
             put::<u32>(lock + 0xC, slice_pitch);
             put::<u32>(lock + 0x18, size as u32);
             put::<usize>(lock + 0x10, resource);
-            put::<u64>(lock, a.b_to_a(u64::from(offset as u32).wrapping_add(get::<u64>(lock))));
+            put::<u64>(
+                lock,
+                a.b_to_a(u64::from(offset as u32).wrapping_add(get::<u64>(lock))),
+            );
             return true;
         }
         // Format 44 with memory: its memory and the subresource's offset.
         if kind == 0x1600 && get::<u64>(r + 0x18) != 0 {
             let memory = a.b_to_a(get::<u64>(r + 0x18));
-            put::<u64>(lock, memory.wrapping_add(u64::from(get::<u32>(lock + 0x38))));
+            put::<u64>(
+                lock,
+                memory.wrapping_add(u64::from(get::<u32>(lock + 0x38))),
+            );
             put::<u64>(lock + 8, 0);
             put::<u32>(lock + 0x18, bytes);
             put::<u64>(lock + 0x10, 0);
@@ -518,32 +629,75 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
         return Err("no table of the pieces' functions for this build (pieces): streamed buffers cannot be bound".into());
     };
     let replacements: [(&str, &Function, usize); 6] = [
-        ("gbuf_create_resource", &p.create, create as *const () as usize),
+        (
+            "gbuf_create_resource",
+            &p.create,
+            create as *const () as usize,
+        ),
         ("tex_lock", &p.lock, lock as *const () as usize),
-        ("gctx_set_root_srv", &p.graphics_root_view, graphics_root_view as *const () as usize),
-        ("cctx_set_root_srv", &p.compute_root_view, compute_root_view as *const () as usize),
-        ("xmem_bvh_title_geometry_from_drawable_q", &p.bvh_geometry, bvh_geometry as *const () as usize),
-        ("gbuf_uav_alias_slot_create_q", &p.uav_alias, uav_alias as *const () as usize),
+        (
+            "gctx_set_root_srv",
+            &p.graphics_root_view,
+            graphics_root_view as *const () as usize,
+        ),
+        (
+            "cctx_set_root_srv",
+            &p.compute_root_view,
+            compute_root_view as *const () as usize,
+        ),
+        (
+            "xmem_bvh_title_geometry_from_drawable_q",
+            &p.bvh_geometry,
+            bvh_geometry as *const () as usize,
+        ),
+        (
+            "gbuf_uav_alias_slot_create_q",
+            &p.uav_alias,
+            uav_alias as *const () as usize,
+        ),
     ];
     // SAFETY: the image is mapped at `base`; each entry's bytes are read.
-    let bytes = |rva: usize, n: usize| unsafe { std::slice::from_raw_parts((base + rva) as *const u8, n) };
-    if let Some((name, f, _)) = replacements.iter().find(|(_, f, _)| bytes(f.rva, f.entry.len()) != f.entry) {
-        return Err(format!("{name} at title+{:#x} is not the code the table names (pieces)", f.rva));
+    let bytes =
+        |rva: usize, n: usize| unsafe { std::slice::from_raw_parts((base + rva) as *const u8, n) };
+    if let Some((name, f, _)) = replacements
+        .iter()
+        .find(|(_, f, _)| bytes(f.rva, f.entry.len()) != f.entry)
+    {
+        return Err(format!(
+            "{name} at title+{:#x} is not the code the table names (pieces)",
+            f.rva
+        ));
     }
-    if let Some(l) = p.loads.iter().find(|l| bytes(l.rva, l.old.len()) != l.old || l.new.len() != l.old.len()) {
-        return Err(format!("the load at title+{:#x} is not the code the table names (pieces)", l.rva));
+    if let Some(l) = p
+        .loads
+        .iter()
+        .find(|l| bytes(l.rva, l.old.len()) != l.old || l.new.len() != l.old.len())
+    {
+        return Err(format!(
+            "the load at title+{:#x} is not the code the table names (pieces)",
+            l.rva
+        ));
     }
     let _ = AT.set(At { p, base });
-    larp_hle::pieces::classes(base + p.globals.placed_vtable, base + p.globals.vertex_vtable);
+    larp_hle::pieces::classes(
+        base + p.globals.placed_vtable,
+        base + p.globals.vertex_vtable,
+    );
     for l in p.loads {
         // SAFETY: the table is for this exact image (its hash), mapped at
         // `base`, the bytes compared above, the same length; no title code
         // runs yet.
         if let Err(e) = unsafe { larp_loader::patch(base + l.rva, l.old, l.new) } {
-            panic!("the load at title+{:#x} not rewritten after it was compared: {e}", l.rva);
+            panic!(
+                "the load at title+{:#x} not rewritten after it was compared: {e}",
+                l.rva
+            );
         }
     }
-    tracing::debug!("hook: {} loads of a buffer's memory as a root view's address read +0x38 (pieces)", p.loads.len());
+    tracing::debug!(
+        "hook: {} loads of a buffer's memory as a root view's address read +0x38 (pieces)",
+        p.loads.len()
+    );
     for (name, f, hook) in replacements {
         // SAFETY: as above, the entries compared above.
         match unsafe { larp_loader::replace(base + f.rva, f.entry, hook) } {

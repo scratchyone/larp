@@ -46,12 +46,36 @@ pub(crate) fn run(
     repeat_index: u32,
 ) -> Result<i32> {
     use larp_gpu::replay::ranges;
-    anyhow::ensure!(dir.is_dir(), "replay: {} is not a capture folder", dir.display());
+    anyhow::ensure!(
+        dir.is_dir(),
+        "replay: {} is not a capture folder",
+        dir.display()
+    );
     let ranges_file = dir.join("ranges.tsv");
     match ranges::early() {
         Some(Ok(n)) => tracing::info!(blocks = n, "replay: the run's addresses are held"),
         Some(Err(ranges::Failure::Read { error: 2 | 3 })) => {
             tracing::warn!(path = %ranges_file.display(), "replay: no ranges.tsv; no address of the run is held")
+        }
+        Some(Err(f @ ranges::Failure::Collisions { .. })) => {
+            // Something of this process (its address layout is random) sat
+            // where a block of the run goes: a new process lays out anew.
+            let tries: u32 = std::env::var("LARP_REPLAY_RESPAWN")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            if tries >= 8 {
+                bail!(ranges::failure_text(&f, &ranges_file));
+            }
+            tracing::warn!(tries, why = %ranges::failure_text(&f, &ranges_file), "replay: the run's addresses are taken in this process; starting another");
+            let mut args = std::env::args_os();
+            let exe = std::env::current_exe()?;
+            args.next();
+            let status = std::process::Command::new(exe)
+                .args(args)
+                .env("LARP_REPLAY_RESPAWN", (tries + 1).to_string())
+                .status()?;
+            return Ok(status.code().unwrap_or(1));
         }
         Some(Err(f)) => bail!(ranges::failure_text(&f, &ranges_file)),
         None => bail!(
@@ -65,7 +89,9 @@ pub(crate) fn run(
     }
     match larp_gpu::replay::play::apply_run_settings(dir) {
         Ok(applied) => tracing::info!(switches = applied.join(" "), "replay: the run's settings"),
-        Err(e) => tracing::warn!(%e, "replay: the run's settings could not be read; this process's own hold"),
+        Err(e) => {
+            tracing::warn!(%e, "replay: the run's settings could not be read; this process's own hold")
+        }
     }
     prepare()?;
     larp_gpu::replay::bench::start(&out, frames, repeat_index)?;
@@ -78,14 +104,25 @@ pub(crate) fn run(
     let options = larp_gpu::replay::play::Options {
         // `--frames a:b`, else `LARP_REPLAY_FRAMES=<n>`: stop after frame n.
         last_frame: frames.map_or_else(
-            || std::env::var("LARP_REPLAY_FRAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
+            || {
+                std::env::var("LARP_REPLAY_FRAMES")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0)
+            },
             |(_, end)| end,
         ),
         trim: std::env::var_os("LARP_REPLAY_TRIM").is_some_and(|v| v == "1"),
-        window: std::env::var("LARP_REPLAY_WINDOW_INDEX").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
+        window: std::env::var("LARP_REPLAY_WINDOW_INDEX")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0),
         // `LARP_REPLAY_LOOPS=<n>` with `--frames a:b`: frames a..b played
         // n more times in this process (timing mode's tight loop).
-        loops: std::env::var("LARP_REPLAY_LOOPS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0),
+        loops: std::env::var("LARP_REPLAY_LOOPS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0),
         first: frames.map_or(0, |(first, _)| first),
     };
     tracing::info!(
@@ -116,7 +153,10 @@ pub(crate) fn run(
             let rows = std::fs::read_to_string(sub.join("timing.csv"))?;
             let body: String = rows.lines().skip(1).map(|l| format!("{l}\n")).collect();
             use std::io::Write as _;
-            std::fs::OpenOptions::new().append(true).open(out.join("timing.csv"))?.write_all(body.as_bytes())?;
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(out.join("timing.csv"))?
+                .write_all(body.as_bytes())?;
         }
     }
     Ok(0)
@@ -135,14 +175,19 @@ fn prepare() -> Result<()> {
         .and_then(|d| std::fs::read_to_string(d.join("MicrosoftGame.config")).ok())
         .unwrap_or_default();
     let title = larp_hle::runtime::Title::from_manifest(&manifest);
-    let settings = cfg.data_dir.join(format!("{:08X}", title.id)).join("settings.ini");
+    let settings = cfg
+        .data_dir
+        .join(format!("{:08X}", title.id))
+        .join("settings.ini");
     let keep = larp_hle::settings::layer_value(&settings, "keep_graphics_pipelines");
     let keep_env = std::env::var_os("LARP_KEEP_GRAPHICS_PIPELINES");
-    larp_hle::modules::d3d12x::configure_graphics_pipeline_residency(crate::run::keep_graphics_pipelines(
-        keep_env.as_deref(),
-        keep.as_deref(),
-    ));
-    larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?, crate::run::pipelines_dir(&cfg, &settings)?);
+    larp_hle::modules::d3d12x::configure_graphics_pipeline_residency(
+        crate::run::keep_graphics_pipelines(keep_env.as_deref(), keep.as_deref()),
+    );
+    larp_hle::modules::d3d12x::use_shader_cache(
+        cfg.cache_subdir("shaders")?,
+        crate::run::pipelines_dir(&cfg, &settings)?,
+    );
     larp_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
     larp_gpu::on_failure(gpu_failed);
     Ok(())
@@ -159,9 +204,17 @@ fn run_text(dir: &Path, frames: Option<(u64, u64)>, repeat: u32) -> String {
     let mut s = String::new();
     let _ = writeln!(s, "build\t{}", crate::header::build_name());
     let _ = writeln!(s, "commit\t{}", crate::header::commit());
-    let _ = writeln!(s, "engine\t{}", std::env::var("LARP_ENGINE_DLL").unwrap_or_else(|_| "larp_engine.dll".into()));
+    let _ = writeln!(
+        s,
+        "engine\t{}",
+        std::env::var("LARP_ENGINE_DLL").unwrap_or_else(|_| "larp_engine.dll".into())
+    );
     let _ = writeln!(s, "capture\t{}", dir.display());
-    let _ = writeln!(s, "frames\t{}", frames.map_or("all".into(), |(a, b)| format!("{a}:{b}")));
+    let _ = writeln!(
+        s,
+        "frames\t{}",
+        frames.map_or("all".into(), |(a, b)| format!("{a}:{b}"))
+    );
     let _ = writeln!(s, "repeat\t{repeat}");
     s
 }
@@ -180,8 +233,15 @@ pub(crate) struct Side {
 impl Side {
     pub(crate) fn at(path: &Path) -> Side {
         let golden = path.join("golden");
-        let root = if !path.join("oracle.tsv").exists() && golden.join("oracle.tsv").exists() { golden } else { path.to_path_buf() };
-        Side { name: path.display().to_string(), root }
+        let root = if !path.join("oracle.tsv").exists() && golden.join("oracle.tsv").exists() {
+            golden
+        } else {
+            path.to_path_buf()
+        };
+        Side {
+            name: path.display().to_string(),
+            root,
+        }
     }
 
     /// `checkpoints.tsv` (HOME-3152's probe) first, so a frame's
@@ -191,7 +251,9 @@ impl Side {
         for name in ["checkpoints.tsv", "oracle.tsv"] {
             let p = self.root.join(name);
             match std::fs::read_to_string(&p) {
-                Ok(text) => out.extend(oracle::parse(&text).with_context(|| p.display().to_string())?),
+                Ok(text) => {
+                    out.extend(oracle::parse(&text).with_context(|| p.display().to_string())?)
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e).with_context(|| p.display().to_string()),
             }
@@ -210,11 +272,16 @@ impl Side {
 
     fn pictures(&self) -> BTreeMap<u64, PathBuf> {
         let mut out = BTreeMap::new();
-        let Ok(dir) = std::fs::read_dir(self.root.join("present")) else { return out };
+        let Ok(dir) = std::fs::read_dir(self.root.join("present")) else {
+            return out;
+        };
         for e in dir.flatten() {
             let p = e.path();
             if p.extension().is_some_and(|x| x == "png")
-                && let Some(frame) = p.file_stem().and_then(|s| s.to_str()).and_then(|s| s.parse().ok())
+                && let Some(frame) = p
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .and_then(|s| s.parse().ok())
             {
                 out.insert(frame, p);
             }
@@ -260,17 +327,36 @@ pub(crate) fn compare_hashes(a: &[oracle::Entry], b: &[oracle::Entry]) -> Vec<Fr
         entries
             .iter()
             .map(|e| {
-                let at = (e.frame, order[&(e.frame, e.checkpoint.clone())], e.kind, e.address, e.sub, e.variant);
+                let at = (
+                    e.frame,
+                    order[&(e.frame, e.checkpoint.clone())],
+                    e.kind,
+                    e.address,
+                    e.sub,
+                    e.variant,
+                );
                 (at, (e.hash.clone(), e.meta_hash.clone()))
             })
             .collect()
     };
-    let checkpoint_name: BTreeMap<(u64, usize), &str> =
-        order.iter().map(|((f, c), &i)| ((*f, i), c.as_str())).collect();
+    let checkpoint_name: BTreeMap<(u64, usize), &str> = order
+        .iter()
+        .map(|((f, c), &i)| ((*f, i), c.as_str()))
+        .collect();
     let (ia, ib) = (index(a), index(b));
     let frames: BTreeSet<u64> = ia.keys().chain(ib.keys()).map(|k| k.0).collect();
-    let mut out: BTreeMap<u64, FrameHashes> =
-        frames.iter().map(|&frame| (frame, FrameHashes { frame, ..Default::default() })).collect();
+    let mut out: BTreeMap<u64, FrameHashes> = frames
+        .iter()
+        .map(|&frame| {
+            (
+                frame,
+                FrameHashes {
+                    frame,
+                    ..Default::default()
+                },
+            )
+        })
+        .collect();
     for (k, ha) in &ia {
         let f = out.get_mut(&k.0).expect("a frame of A");
         match ib.get(k) {
@@ -334,7 +420,12 @@ pub(crate) fn pixel_diff(a: &png::Image, b: &png::Image) -> Result<PixelDiff> {
             }
         }
     }
-    Ok(PixelDiff { max, differing, pixels: u64::from(a.width) * u64::from(a.height), image })
+    Ok(PixelDiff {
+        max,
+        differing,
+        pixels: u64::from(a.width) * u64::from(a.height),
+        image,
+    })
 }
 
 /// One pass's time on each side: the mean, over the frames and repeats that
@@ -356,8 +447,16 @@ impl PassTime {
 fn per_pass(rows: &[timing::Row]) -> BTreeMap<(String, String), f64> {
     let mut sums: BTreeMap<(String, String), BTreeMap<(u64, u32), f64>> = BTreeMap::new();
     for r in rows {
-        let pass = if r.pass.is_empty() { r.list.clone() } else { r.pass.clone() };
-        *sums.entry((r.queue.clone(), pass)).or_default().entry((r.frame, r.repeat)).or_default() += r.ms();
+        let pass = if r.pass.is_empty() {
+            r.list.clone()
+        } else {
+            r.pass.clone()
+        };
+        *sums
+            .entry((r.queue.clone(), pass))
+            .or_default()
+            .entry((r.frame, r.repeat))
+            .or_default() += r.ms();
     }
     sums.into_iter()
         .map(|(k, per)| {
@@ -374,22 +473,36 @@ pub(crate) fn compare_timing(a: &[timing::Row], b: &[timing::Row]) -> Vec<PassTi
     let keys: BTreeSet<&(String, String)> = pa.keys().chain(pb.keys()).collect();
     let mut out: Vec<PassTime> = keys
         .into_iter()
-        .map(|k| PassTime { queue: k.0.clone(), pass: k.1.clone(), a_ms: pa.get(k).copied(), b_ms: pb.get(k).copied() })
+        .map(|k| PassTime {
+            queue: k.0.clone(),
+            pass: k.1.clone(),
+            a_ms: pa.get(k).copied(),
+            b_ms: pb.get(k).copied(),
+        })
         .collect();
     let weight = |p: &PassTime| p.delta().map_or(p.a_ms.or(p.b_ms).unwrap_or(0.0), f64::abs);
-    out.sort_by(|x, y| weight(y).total_cmp(&weight(x)).then_with(|| (&x.queue, &x.pass).cmp(&(&y.queue, &y.pass))));
+    out.sort_by(|x, y| {
+        weight(y)
+            .total_cmp(&weight(x))
+            .then_with(|| (&x.queue, &x.pass).cmp(&(&y.queue, &y.pass)))
+    });
     out
 }
 
 /// Where the two plays' work first parts in a frame (first repeat): the
 /// first stretch, in order on its queue, whose queue, list, pass or mark
 /// differs. `(frame, queue, index, A's, B's)`.
-pub(crate) fn first_divergence(a: &[timing::Row], b: &[timing::Row]) -> Option<(u64, String, usize, String, String)> {
+pub(crate) fn first_divergence(
+    a: &[timing::Row],
+    b: &[timing::Row],
+) -> Option<(u64, String, usize, String, String)> {
     type Seq = BTreeMap<(u64, String), Vec<String>>;
     let seq = |rows: &[timing::Row]| -> Seq {
         let mut m: Seq = BTreeMap::new();
         for r in rows.iter().filter(|r| r.repeat == 0) {
-            m.entry((r.frame, r.queue.clone())).or_default().push(format!("{} | {} | {}", r.list, r.pass, r.name));
+            m.entry((r.frame, r.queue.clone()))
+                .or_default()
+                .push(format!("{} | {} | {}", r.list, r.pass, r.name));
         }
         m
     };
@@ -416,22 +529,48 @@ fn ms(v: Option<f64>) -> String {
 
 /// `larp replay-pack <dir>`: packs `calls.bin` into a new capture folder
 /// (every other file copied) and unpacks it again to check the bytes.
-pub(crate) fn pack(dir: &Path, out: Option<PathBuf>, level: i32, threads: usize, cache_mb: u64, verify: bool) -> Result<i32> {
+pub(crate) fn pack(
+    dir: &Path,
+    out: Option<PathBuf>,
+    level: i32,
+    threads: usize,
+    cache_mb: u64,
+    verify: bool,
+) -> Result<i32> {
     use larp_gpu::replay::pack;
     let from = dir.join("calls.bin");
-    anyhow::ensure!(from.is_file(), "replay-pack: {} has no calls.bin", dir.display());
+    anyhow::ensure!(
+        from.is_file(),
+        "replay-pack: {} has no calls.bin",
+        dir.display()
+    );
     let out = out.unwrap_or_else(|| {
         let mut name = dir.file_name().unwrap_or_default().to_os_string();
         name.push("-packed");
         dir.with_file_name(name)
     });
-    anyhow::ensure!(!out.join("calls.bin").exists(), "replay-pack: {} already holds a calls.bin", out.display());
+    anyhow::ensure!(
+        !out.join("calls.bin").exists(),
+        "replay-pack: {} already holds a calls.bin",
+        out.display()
+    );
     copy_tree(dir, &out, true)?;
-    let opts = pack::Options { level, threads: threads.max(1), cache: (cache_mb << 20) / 4096, ..pack::Options::default() };
+    let opts = pack::Options {
+        level,
+        threads: threads.max(1),
+        cache: (cache_mb << 20) / 4096,
+        ..pack::Options::default()
+    };
     let started = std::time::Instant::now();
     let stats = pack::pack_file(&from, &out.join("calls.pack"), &opts).context("replay-pack")?;
     let secs = started.elapsed().as_secs_f64();
-    println!("replay-pack: {} ({:.1} s, {:.0} MB/s) -> {}", stats.text(), secs, stats.out_bytes as f64 / 1e6 / secs, out.display());
+    println!(
+        "replay-pack: {} ({:.1} s, {:.0} MB/s) -> {}",
+        stats.text(),
+        secs,
+        stats.out_bytes as f64 / 1e6 / secs,
+        out.display()
+    );
     if verify {
         let started = std::time::Instant::now();
         let mut bytes = 0u64;
@@ -439,7 +578,10 @@ pub(crate) fn pack(dir: &Path, out: Option<PathBuf>, level: i32, threads: usize,
             bytes += block.context("replay-pack: the check failed")?.len() as u64;
         }
         let secs = started.elapsed().as_secs_f64();
-        println!("replay-pack: unpacked to the same bytes (blake3) in {secs:.1} s, {:.0} MB/s", bytes as f64 / 1e6 / secs);
+        println!(
+            "replay-pack: unpacked to the same bytes (blake3) in {secs:.1} s, {:.0} MB/s",
+            bytes as f64 / 1e6 / secs
+        );
     }
     Ok(0)
 }
@@ -456,7 +598,8 @@ fn copy_tree(from: &Path, to: &Path, top: bool) -> Result<()> {
         if e.file_type()?.is_dir() {
             copy_tree(&e.path(), &target, false)?;
         } else {
-            std::fs::copy(e.path(), &target).with_context(|| format!("replay-pack: copying {}", e.path().display()))?;
+            std::fs::copy(e.path(), &target)
+                .with_context(|| format!("replay-pack: copying {}", e.path().display()))?;
         }
     }
     Ok(())
@@ -471,7 +614,14 @@ pub(crate) fn diff(a: &Path, b: &Path, out: Option<PathBuf>, top: usize) -> Resu
     std::fs::create_dir_all(&out).with_context(|| format!("making {}", out.display()))?;
     let mut r = String::new();
     let mut same = true;
-    let _ = writeln!(r, "A: {} ({})\nB: {} ({})", sa.name, sa.root.display(), sb.name, sb.root.display());
+    let _ = writeln!(
+        r,
+        "A: {} ({})\nB: {} ({})",
+        sa.name,
+        sa.root.display(),
+        sb.name,
+        sb.root.display()
+    );
 
     let (oa, ob) = (sa.oracle()?, sb.oracle()?);
     let _ = writeln!(r, "\n== hashes ({} and {} lines)", oa.len(), ob.len());
@@ -480,7 +630,11 @@ pub(crate) fn diff(a: &Path, b: &Path, out: Option<PathBuf>, top: usize) -> Resu
     }
     let mut keys = String::from("frame\tcheckpoint\tkind\taddress\tsub\tvariant\n");
     for f in compare_hashes(&oa, &ob) {
-        let verdict = if f.different.is_empty() && f.only_a == 0 && f.only_b == 0 { "equal" } else { "DIFFERENT" };
+        let verdict = if f.different.is_empty() && f.only_a == 0 && f.only_b == 0 {
+            "equal"
+        } else {
+            "DIFFERENT"
+        };
         same &= verdict == "equal";
         let _ = write!(
             r,
@@ -499,7 +653,11 @@ pub(crate) fn diff(a: &Path, b: &Path, out: Option<PathBuf>, top: usize) -> Resu
         }
         r.push('\n');
         for (cp, kind, address, sub, variant) in &f.different {
-            let _ = writeln!(keys, "{}\t{cp}\t{kind}\t{address:#x}\t{sub}\t{variant:#x}", f.frame);
+            let _ = writeln!(
+                keys,
+                "{}\t{cp}\t{kind}\t{address:#x}\t{sub}\t{variant:#x}",
+                f.frame
+            );
         }
     }
     std::fs::write(out.join("different-keys.tsv"), keys)?;
@@ -512,15 +670,24 @@ pub(crate) fn diff(a: &Path, b: &Path, out: Option<PathBuf>, top: usize) -> Resu
             same = false;
             continue;
         };
-        let read = |p: &Path| -> Result<png::Image> { png::decode(&std::fs::read(p)?).with_context(|| p.display().to_string()) };
+        let read = |p: &Path| -> Result<png::Image> {
+            png::decode(&std::fs::read(p)?).with_context(|| p.display().to_string())
+        };
         let (ia, ib) = (read(path_a)?, read(path_b)?);
-        let trivial = ia.trivial().map(|w| format!("A {w}")).or_else(|| ib.trivial().map(|w| format!("B {w}")));
+        let trivial = ia
+            .trivial()
+            .map(|w| format!("A {w}"))
+            .or_else(|| ib.trivial().map(|w| format!("B {w}")));
         match pixel_diff(&ia, &ib) {
             // A picture with nothing in it proves nothing: not counted as
             // equal (exactness fails on it).
             Ok(d) if d.differing == 0 && trivial.is_some() => {
                 same = false;
-                let _ = writeln!(r, "frame {frame:>5}: TRIVIAL ({})", trivial.unwrap_or_default());
+                let _ = writeln!(
+                    r,
+                    "frame {frame:>5}: TRIVIAL ({})",
+                    trivial.unwrap_or_default()
+                );
             }
             Ok(d) if d.differing == 0 => {
                 let _ = writeln!(r, "frame {frame:>5}: equal");
@@ -529,7 +696,10 @@ pub(crate) fn diff(a: &Path, b: &Path, out: Option<PathBuf>, top: usize) -> Resu
                 same = false;
                 let image = read(path_a)?;
                 let file = out.join(format!("{frame:06}-diff.png"));
-                std::fs::write(&file, larp_gpu::screenshot::encode_png(image.width, image.height, &d.image))?;
+                std::fs::write(
+                    &file,
+                    larp_gpu::screenshot::encode_png(image.width, image.height, &d.image),
+                )?;
                 let _ = writeln!(
                     r,
                     "frame {frame:>5}: DIFFERENT  max abs diff {}, {} of {} pixels ({:.4}%) -> {}",
@@ -559,38 +729,90 @@ pub(crate) fn diff(a: &Path, b: &Path, out: Option<PathBuf>, top: usize) -> Resu
                 let _ = writeln!(r, "the same lists, passes and marks in the same order");
             }
             Some((frame, queue, i, x, y)) => {
-                let _ = writeln!(r, "first parts at frame {frame}, {queue} queue, stretch {i}:\n  A: {x}\n  B: {y}");
+                let _ = writeln!(
+                    r,
+                    "first parts at frame {frame}, {queue} queue, stretch {i}:\n  A: {x}\n  B: {y}"
+                );
             }
         }
         let table = compare_timing(&ta, &tb);
         let total = |side: fn(&PassTime) -> Option<f64>, q: &str| -> Option<f64> {
-            let v: Vec<f64> = table.iter().filter(|p| p.queue == q).filter_map(side).collect();
+            let v: Vec<f64> = table
+                .iter()
+                .filter(|p| p.queue == q)
+                .filter_map(side)
+                .collect();
             (!v.is_empty()).then(|| v.iter().sum())
         };
-        let _ = writeln!(r, "\n== card time per frame, by pass (mean over frames and repeats; ms)");
-        let _ = writeln!(r, "{:<8} {:>10} {:>10} {:>10} {:>8}  pass", "queue", "A", "B", "B-A", "%");
+        let _ = writeln!(
+            r,
+            "\n== card time per frame, by pass (mean over frames and repeats; ms)"
+        );
+        let _ = writeln!(
+            r,
+            "{:<8} {:>10} {:>10} {:>10} {:>8}  pass",
+            "queue", "A", "B", "B-A", "%"
+        );
         for q in ["direct", "compute"] {
             let (x, y) = (total(|p| p.a_ms, q), total(|p| p.b_ms, q));
             if x.is_some() || y.is_some() {
                 let d = x.zip(y).map(|(x, y)| y - x);
-                let pct = x.zip(d).map_or("-".into(), |(x, d)| format!("{:+.1}", d * 100.0 / x.max(1e-9)));
-                let _ = writeln!(r, "{q:<8} {:>10} {:>10} {:>10} {pct:>8}  (all)", ms(x), ms(y), ms(d));
+                let pct = x.zip(d).map_or("-".into(), |(x, d)| {
+                    format!("{:+.1}", d * 100.0 / x.max(1e-9))
+                });
+                let _ = writeln!(
+                    r,
+                    "{q:<8} {:>10} {:>10} {:>10} {pct:>8}  (all)",
+                    ms(x),
+                    ms(y),
+                    ms(d)
+                );
             }
         }
         for p in table.iter().take(top) {
-            let pct = p.a_ms.zip(p.delta()).map_or("-".into(), |(x, d)| format!("{:+.1}", d * 100.0 / x.max(1e-9)));
-            let _ = writeln!(r, "{:<8} {:>10} {:>10} {:>10} {pct:>8}  {}", p.queue, ms(p.a_ms), ms(p.b_ms), ms(p.delta()), p.pass);
+            let pct = p.a_ms.zip(p.delta()).map_or("-".into(), |(x, d)| {
+                format!("{:+.1}", d * 100.0 / x.max(1e-9))
+            });
+            let _ = writeln!(
+                r,
+                "{:<8} {:>10} {:>10} {:>10} {pct:>8}  {}",
+                p.queue,
+                ms(p.a_ms),
+                ms(p.b_ms),
+                ms(p.delta()),
+                p.pass
+            );
         }
         if table.len() > top {
-            let _ = writeln!(r, "({} more passes in timing-by-pass.tsv)", table.len() - top);
+            let _ = writeln!(
+                r,
+                "({} more passes in timing-by-pass.tsv)",
+                table.len() - top
+            );
         }
         let mut tsv = String::from("queue\tpass\ta_ms\tb_ms\tdelta_ms\n");
         for p in &table {
-            let _ = writeln!(tsv, "{}\t{}\t{}\t{}\t{}", p.queue, p.pass, ms(p.a_ms), ms(p.b_ms), ms(p.delta()));
+            let _ = writeln!(
+                tsv,
+                "{}\t{}\t{}\t{}\t{}",
+                p.queue,
+                p.pass,
+                ms(p.a_ms),
+                ms(p.b_ms),
+                ms(p.delta())
+            );
         }
         std::fs::write(out.join("timing-by-pass.tsv"), tsv)?;
     }
-    let _ = writeln!(r, "\n{}", if same { "SAME: every hash and picture is equal (and no picture trivial)" } else { "DIFFERENT (or TRIVIAL)" });
+    let _ = writeln!(
+        r,
+        "\n{}",
+        if same {
+            "SAME: every hash and picture is equal (and no picture trivial)"
+        } else {
+            "DIFFERENT (or TRIVIAL)"
+        }
+    );
     print!("{r}");
     std::fs::write(out.join("report.txt"), &r)?;
     Ok(if same { 0 } else { 2 })
@@ -642,11 +864,32 @@ mod tests {
         ];
         let got = compare_hashes(&a, &b);
         assert_eq!(got.len(), 3);
-        assert_eq!((got[0].equal, got[0].different.len(), got[0].only_a, got[0].only_b), (2, 0, 0, 0));
+        assert_eq!(
+            (
+                got[0].equal,
+                got[0].different.len(),
+                got[0].only_a,
+                got[0].only_b
+            ),
+            (2, 0, 0, 0)
+        );
         assert_eq!(got[1].equal, 1);
-        assert_eq!(got[1].different, [("Lighting".to_string(), 1, 0x10, 0, 0), (String::new(), 1, 0x10, 0, 0)]);
+        assert_eq!(
+            got[1].different,
+            [
+                ("Lighting".to_string(), 1, 0x10, 0, 0),
+                (String::new(), 1, 0x10, 0, 0)
+            ]
+        );
         assert_eq!(got[1].first_checkpoint.as_deref(), Some("Lighting"));
-        assert_eq!((got[2].only_a, got[2].only_b, got[2].first_checkpoint.as_deref()), (1, 1, None));
+        assert_eq!(
+            (
+                got[2].only_a,
+                got[2].only_b,
+                got[2].first_checkpoint.as_deref()
+            ),
+            (1, 1, None)
+        );
     }
 
     #[test]
@@ -657,29 +900,60 @@ mod tests {
         let mut b = a.clone();
         b[0].meta_hash = "m2".into();
         let got = compare_hashes(&a, &b);
-        assert_eq!((got[0].equal, got[0].different.len(), got[0].meta_only), (2, 0, 1));
+        assert_eq!(
+            (got[0].equal, got[0].different.len(), got[0].meta_only),
+            (2, 0, 1)
+        );
         b[1].hash = "cc".into();
-        assert_eq!(compare_hashes(&a, &b)[0].different, [(String::new(), 1, 0x10, 0, 7)]);
+        assert_eq!(
+            compare_hashes(&a, &b)[0].different,
+            [(String::new(), 1, 0x10, 0, 7)]
+        );
     }
 
     fn img(w: u32, h: u32, px: &[[u8; 3]]) -> png::Image {
-        png::Image { width: w, height: h, channels: 3, pixels: px.iter().flatten().copied().collect() }
+        png::Image {
+            width: w,
+            height: h,
+            channels: 3,
+            pixels: px.iter().flatten().copied().collect(),
+        }
     }
 
     #[test]
     fn pixels_compare_by_the_largest_channel_difference() {
-        let a = img(2, 2, &[[0, 0, 0], [10, 20, 30], [200, 200, 200], [255, 255, 255]]);
-        let b = img(2, 2, &[[0, 0, 0], [10, 23, 30], [200, 200, 100], [255, 255, 255]]);
+        let a = img(
+            2,
+            2,
+            &[[0, 0, 0], [10, 20, 30], [200, 200, 200], [255, 255, 255]],
+        );
+        let b = img(
+            2,
+            2,
+            &[[0, 0, 0], [10, 23, 30], [200, 200, 100], [255, 255, 255]],
+        );
         let d = pixel_diff(&a, &b).unwrap();
         assert_eq!((d.max, d.differing, d.pixels), (100, 2, 4));
-        assert_eq!(&d.image[3..6], &[64, 0, 0], "a small difference still shows");
+        assert_eq!(
+            &d.image[3..6],
+            &[64, 0, 0],
+            "a small difference still shows"
+        );
         assert_eq!(&d.image[6..9], &[255, 0, 0]);
         assert_eq!(&d.image[9..12], &[63, 63, 63], "equal: A darkened, grey");
         assert!(pixel_diff(&a, &img(1, 1, &[[0, 0, 0]])).is_err());
         assert_eq!(pixel_diff(&a, &a).unwrap().differing, 0);
     }
 
-    fn row(frame: u64, repeat: u32, queue: &str, pass: &str, name: &str, begin: f64, end: f64) -> timing::Row {
+    fn row(
+        frame: u64,
+        repeat: u32,
+        queue: &str,
+        pass: &str,
+        name: &str,
+        begin: f64,
+        end: f64,
+    ) -> timing::Row {
         timing::Row {
             frame,
             repeat,
@@ -709,8 +983,10 @@ mod tests {
             row(0, 0, "direct", "Post", "p", 0.0, 10.0),
         ];
         let t = compare_timing(&a, &b);
-        let got: Vec<(&str, &str, Option<f64>, Option<f64>)> =
-            t.iter().map(|p| (p.queue.as_str(), p.pass.as_str(), p.a_ms, p.b_ms)).collect();
+        let got: Vec<(&str, &str, Option<f64>, Option<f64>)> = t
+            .iter()
+            .map(|p| (p.queue.as_str(), p.pass.as_str(), p.a_ms, p.b_ms))
+            .collect();
         assert_eq!(
             got,
             [
@@ -731,7 +1007,11 @@ mod tests {
             row(0, 1, "direct", "C", "y", 1.0, 2.0),
         ];
         let mut b = a.clone();
-        assert_eq!(first_divergence(&a, &b), None, "repeats past the first do not count");
+        assert_eq!(
+            first_divergence(&a, &b),
+            None,
+            "repeats past the first do not count"
+        );
         b[1].name = "w".into();
         let (frame, queue, i, x, y) = first_divergence(&a, &b).unwrap();
         assert_eq!((frame, queue.as_str(), i), (0, "direct", 1));
@@ -748,21 +1028,47 @@ mod tests {
         for d in [&a, &golden] {
             std::fs::create_dir_all(d.join("present")).unwrap();
         }
-        let lines = |h: &str| format!("{}\n{}", oracle::HEADER, oracle::lines(&[e(0, 1, 0x10, h, "")]));
+        let lines = |h: &str| {
+            format!(
+                "{}\n{}",
+                oracle::HEADER,
+                oracle::lines(&[e(0, 1, 0x10, h, "")])
+            )
+        };
         std::fs::write(a.join("oracle.tsv"), lines("aa")).unwrap();
         std::fs::write(golden.join("oracle.tsv"), lines("bb")).unwrap();
         let px = [10u8, 20, 30, 10, 20, 30];
-        std::fs::write(a.join("present/000000.png"), larp_gpu::screenshot::encode_png(2, 1, &px)).unwrap();
+        std::fs::write(
+            a.join("present/000000.png"),
+            larp_gpu::screenshot::encode_png(2, 1, &px),
+        )
+        .unwrap();
         let mut px2 = px;
         px2[4] = 40;
-        std::fs::write(golden.join("present/000000.png"), larp_gpu::screenshot::encode_png(2, 1, &px2)).unwrap();
+        std::fs::write(
+            golden.join("present/000000.png"),
+            larp_gpu::screenshot::encode_png(2, 1, &px2),
+        )
+        .unwrap();
         let out = root.join("out");
         assert_eq!(diff(&a, &b, Some(out.clone()), 10).unwrap(), 2);
         let report = std::fs::read_to_string(out.join("report.txt")).unwrap();
-        assert!(report.contains("frame     0: DIFFERENT 0 equal, 1 different"), "{report}");
-        assert!(report.contains("max abs diff 20, 1 of 2 pixels"), "{report}");
+        assert!(
+            report.contains("frame     0: DIFFERENT 0 equal, 1 different"),
+            "{report}"
+        );
+        assert!(
+            report.contains("max abs diff 20, 1 of 2 pixels"),
+            "{report}"
+        );
         assert!(out.join("000000-diff.png").exists());
-        assert_eq!(std::fs::read_to_string(out.join("different-keys.tsv")).unwrap().lines().nth(1), Some("0\t\t1\t0x10\t0\t0x0"));
+        assert_eq!(
+            std::fs::read_to_string(out.join("different-keys.tsv"))
+                .unwrap()
+                .lines()
+                .nth(1),
+            Some("0\t\t1\t0x10\t0\t0x0")
+        );
         assert_eq!(diff(&a, &a, Some(root.join("same")), 10).unwrap(), 0);
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -772,11 +1078,18 @@ mod tests {
         let root = std::env::temp_dir().join(format!("larp-replay-trivial-{}", std::process::id()));
         let a = root.join("a");
         std::fs::create_dir_all(a.join("present")).unwrap();
-        std::fs::write(a.join("present/000000.png"), larp_gpu::screenshot::encode_png(2, 1, &[0u8; 6])).unwrap();
+        std::fs::write(
+            a.join("present/000000.png"),
+            larp_gpu::screenshot::encode_png(2, 1, &[0u8; 6]),
+        )
+        .unwrap();
         let out = root.join("out");
         assert_eq!(diff(&a, &a, Some(out.clone()), 10).unwrap(), 2);
         let report = std::fs::read_to_string(out.join("report.txt")).unwrap();
-        assert!(report.contains("frame     0: TRIVIAL (A 100.00% of its pixels black)"), "{report}");
+        assert!(
+            report.contains("frame     0: TRIVIAL (A 100.00% of its pixels black)"),
+            "{report}"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }
