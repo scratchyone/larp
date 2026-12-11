@@ -238,6 +238,42 @@ pub fn shader_opt() -> u32 {
     *PASSES.get_or_init(|| parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref()))
 }
 
+/// `LARP_OPT_LOOP_SINK=1` (opt-in, off by default): compute programs load components of
+/// read-only views again inside the loops that use them instead of keeping them live
+/// through the loop (`bitcode::opt::loop_sink`). Part of the translation.
+pub fn loop_sink() -> bool {
+    if let Some(on) = LOOP_SINK.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_OPT_LOOP_SINK").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// `LARP_OPT_LOOP_SINK_CHECK=1`: [`loop_sink`] keeps a program's original code unless the
+/// CPU interpreter runs it the same before and after (offline validation).
+pub fn loop_sink_check() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_OPT_LOOP_SINK_CHECK").is_ok_and(|v| v.trim() == "1"))
+}
+
+thread_local! {
+    static LOOP_SINK: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with [`loop_sink`] giving `on` on this thread (comparing translations).
+pub fn with_loop_sink<T>(on: bool, f: impl FnOnce() -> T) -> T {
+    let was = LOOP_SINK.replace(Some(on));
+    let r = f();
+    LOOP_SINK.set(was);
+    r
+}
+
+/// Components [`loop_sink`] made again, interpreter runs that agreed, and programs it
+/// left as they were because a run differed or did not finish (this process).
+pub fn loop_sink_stats() -> [usize; 3] {
+    bitcode::opt::loop_sink_stats()
+}
+
 /// `LARP_SHADER_OPT`'s value; every pass when it is unset or
 /// unreadable.
 fn parse_shader_opt(value: Option<&str>) -> u32 {

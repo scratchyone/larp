@@ -82,6 +82,12 @@ use std::hash::{Hash, Hasher};
 
 mod guarded_facts;
 mod mesh_pso;
+mod loop_sink;
+
+/// [`crate::emit::loop_sink_stats`].
+pub(crate) fn loop_sink_stats() -> [usize; 3] {
+    loop_sink::SUNK.each_ref().map(|a| a.load(std::sync::atomic::Ordering::Relaxed))
+}
 mod msps;
 
 use super::{
@@ -955,6 +961,9 @@ impl Module {
         }
         if self.is_mesh_or_pixel && passes & MS_PS_REMAT != 0 && self.remat_cheap_values() {
             self.drop_dead_insts();
+        }
+        if self.is_compute && crate::emit::loop_sink() {
+            self.loop_sink();
         }
     }
 
