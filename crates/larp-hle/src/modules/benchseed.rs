@@ -617,8 +617,8 @@ pub mod clock {
         now
     }
 
-    /// The hook for the title's `QueryPerformanceCounter`: reads the
-    /// caller's return address and goes on to [`read`].
+    // The hook for the title's `QueryPerformanceCounter`: reads the
+    // caller's return address and goes on to `read`.
     unsafe extern "system" {
         pub fn larp_bench_qpc(out: *mut i64) -> i32;
     }
@@ -720,7 +720,7 @@ pub mod clock {
         let mut once: Vec<u64> = c
             .places
             .iter()
-            .filter(|(_, &(reads, seen, _))| seen >= counted && reads == seen)
+            .filter(|(_, (reads, seen, _))| *seen >= counted && reads == seen)
             .map(|(&at, _)| at)
             .collect();
         once.sort_unstable();
