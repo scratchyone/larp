@@ -5540,16 +5540,22 @@ void main(float4 pos : SV_Position) {
         // SAFETY: plain debug layer and device creation on the default adapter.
         let (device, queue) = unsafe {
             let mut debug: Option<ID3D12Debug> = None;
-            D3D12GetDebugInterface(&mut debug).expect("the debug layer");
-            debug.expect("the debug layer").EnableDebugLayer();
+            let layer = D3D12GetDebugInterface(&mut debug);
+            match (&layer, &debug) {
+                (Ok(()), Some(debug)) => debug.EnableDebugLayer(),
+                _ => println!("no debug layer ({layer:?}): results without its messages"),
+            }
             let mut device: Option<ID3D12Device> = None;
             D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).expect("D3D12CreateDevice");
             let device = device.unwrap();
-            let queue: ID3D12InfoQueue = device.cast().expect("the debug layer's messages");
+            let queue: Option<ID3D12InfoQueue> = device.cast().ok();
             (device, queue)
         };
         let drain = || -> Vec<String> {
             let mut out = Vec::new();
+            let Some(queue) = &queue else {
+                return out;
+            };
             // SAFETY: each message is read into a buffer of the size the queue reports.
             unsafe {
                 for i in 0..queue.GetNumStoredMessages() {
