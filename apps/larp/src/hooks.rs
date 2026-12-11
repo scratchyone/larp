@@ -2884,7 +2884,7 @@ mod frame_counts_tests {
 
 #[cfg(test)]
 mod time_step_tests {
-    use super::time_step_measured;
+    use super::{time_step_fixed, time_step_measured};
     use std::ffi::OsStr;
 
     #[test]
