@@ -226,6 +226,19 @@ fn localized_about(def: &Setting) -> String {
     larp_core::i18n::lookup(&key).unwrap_or(def.about).to_owned()
 }
 
+/// The row's name: F10's label, and for a row that takes effect only at
+/// the next start (`rt_local_shadows`, the output size, ...) a "restart
+/// required" mark, since a change there is only written to `settings.ini`.
+fn row_label(def: &Setting) -> String {
+    let label = localized_label(def);
+    if matches!(def.when, larp_game::settings::When::Start(_)) {
+        let mark = "restart required";
+        format!("{label} ({mark})")
+    } else {
+        label
+    }
+}
+
 /// The row's help in the title's own description pane, as F10 gives it for
 /// the highlighted row: what the option does, when a change takes effect,
 /// whose the default is, the values offered and, for the title's own fields
@@ -286,7 +299,7 @@ fn build_catalog() -> (HashMap<u32, CString>, Vec<ItemSpec>) {
         let Some(def) = SETTINGS.iter().find(|s| s.key == entry.key) else {
             continue;
         };
-        let label = localized_label(def);
+        let label = row_label(def);
         let label_hash = alloc_text(&label);
         let alt_label_hash = alloc_text(&label);
         let desc = format_description(def, entry.kind);
@@ -915,6 +928,23 @@ mod tests {
     use std::sync::Mutex;
 
     static LOCALE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    /// `rt_local_shadows` is boot-only (HOME-3110: a live change followed by
+    /// any frame reset reads the wrong light table): its PC-tab row says so.
+    #[test]
+    fn a_boot_only_row_is_marked_restart_required() {
+        let _guard = LOCALE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = larp_core::i18n::language();
+        larp_core::i18n::set_language(Some("en"));
+        let (texts, items) = build_catalog();
+        larp_core::i18n::set_language(Some(prev));
+        let item = items.iter().find(|i| i.key == "rt_local_shadows").expect("rt_local_shadows is on the PC tab");
+        let label = texts.get(&item.label_hash).unwrap().to_str().unwrap();
+        assert!(label.ends_with("(restart required)"), "{label}");
+        assert!(item.value_labels.iter().all(|v| v.to_str().unwrap().contains("(restart required)")));
+        let live = items.iter().find(|i| i.key == "frame_rate").unwrap();
+        assert!(!texts.get(&live.label_hash).unwrap().to_str().unwrap().contains("restart required"));
+    }
 
     #[test]
     fn every_display_entry_exists_in_settings_catalog() {
