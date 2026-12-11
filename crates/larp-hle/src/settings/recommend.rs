@@ -1062,6 +1062,8 @@ mod tests {
         let quality = SETTINGS.iter().find(|d| d.key == "upscaler_mode").and_then(|d| d.choices.iter().position(|c| c.text == "quality"));
         assert_eq!(mode(&s), quality);
         assert_eq!(menu::value(&s, PROMPT_KEY).as_deref(), Some("done"));
+        // The menu's files are written on a thread of their own (`settings::saves`).
+        crate::settings::flush_saves();
         let text = std::fs::read_to_string(dir.join("settings.ini")).unwrap_or_default();
         // Applied: nothing is left to change, and the review only closes.
         let after = review(&s, &hw, &p, false);
