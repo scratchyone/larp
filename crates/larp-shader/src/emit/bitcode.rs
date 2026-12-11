@@ -26,8 +26,10 @@ mod bfe_tests;
 mod bloat_tests;
 #[cfg(test)]
 mod native16_tests;
+// key-neutral begin
 #[cfg(test)]
 mod mesh_split_tests;
+// key-neutral end
 
 /// Fast, deterministic non-cryptographic hasher (FxHash) for internal lookup
 /// tables that are never iterated (so output ordering never depends on hashes).
@@ -129,7 +131,9 @@ pub(crate) enum V {
 }
 
 /// A global variable declaration (thread-group shared memory).
+// key-neutral begin
 #[derive(Clone)]
+// key-neutral end
 struct Global {
     name: String,
     ty: Ty,
@@ -283,7 +287,9 @@ pub(crate) enum Attr {
     NoDuplicate = 4,
 }
 
+// key-neutral begin
 #[derive(Clone)]
+// key-neutral end
 struct Func {
     name: String,
     ty: Ty,
@@ -295,14 +301,19 @@ struct Func {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Md(u32);
 
+// key-neutral begin
 #[derive(Clone)]
+// key-neutral end
 enum MdDef {
     Str(String),
     Value(Ty, V),
     Node(Vec<Option<Md>>),
 }
 
-#[derive(Default, Clone)]
+#[derive(Default)]
+// key-neutral begin
+#[derive(Clone)]
+// key-neutral end
 pub(crate) struct Module {
     types: Vec<TypeDef>,
     type_ids: FxHashMap<TypeDef, u32>,

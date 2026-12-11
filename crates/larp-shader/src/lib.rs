@@ -65,6 +65,9 @@ pub(crate) const SCOPED_COUNTED: &str = include_str!("emit/counted.rs");
 ///   program inside [`emit::rules_for`].
 /// - Auxiliary/test/non-translator sources ([`aux_sources`]): never executed
 ///   by [`emit::translate`] or [`emit::translate_quad_masked`].
+// key-neutral begin
+#[cfg(any())]
+// key-neutral end
 pub fn sources() -> &'static [&'static str] {
     &[
         include_str!("bvh.rs"),
@@ -74,7 +77,6 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/bitcode/opt.rs"),
         include_str!("emit/bitcode/opt/guarded_facts.rs"),
         include_str!("emit/bitcode/opt/mesh_pso.rs"),
-        include_str!("emit/bitcode/opt/mesh_split.rs"),
         include_str!("emit/bitcode/opt/msps.rs"),
         include_str!("emit/by_hash.rs"),
         include_str!("emit/container.rs"),
@@ -82,7 +84,6 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/lower.rs"),
         include_str!("emit/lower/fp16.rs"),
         include_str!("emit/made.rs"),
-        include_str!("emit/mesh_split.rs"),
         include_str!("emit/mod.rs"),
         include_str!("emit/sampler.rs"),
         include_str!("emit/shader.rs"),
@@ -102,6 +103,80 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("structure.rs"),
     ]
 }
+// key-neutral begin
+pub fn sources() -> &'static [&'static str] {
+    static STRIPPED: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+    STRIPPED.get_or_init(|| {
+        [
+            include_str!("bvh.rs"),
+            include_str!("dxbc.rs"),
+            include_str!("dxil.rs"),
+            include_str!("emit/bitcode.rs"),
+            include_str!("emit/bitcode/opt.rs"),
+            include_str!("emit/bitcode/opt/guarded_facts.rs"),
+            include_str!("emit/bitcode/opt/mesh_pso.rs"),
+            include_str!("emit/bitcode/opt/msps.rs"),
+            include_str!("emit/by_hash.rs"),
+            include_str!("emit/container.rs"),
+            include_str!("emit/halves.rs"),
+            include_str!("emit/lower.rs"),
+            include_str!("emit/lower/fp16.rs"),
+            include_str!("emit/made.rs"),
+            include_str!("emit/mod.rs"),
+            include_str!("emit/sampler.rs"),
+            include_str!("emit/shader.rs"),
+            include_str!("emit/sites.rs"),
+            include_str!("emit/threading.rs"),
+            include_str!("emit/wave.rs"),
+            include_str!("gfx10/fields.rs"),
+            include_str!("gfx10/mod.rs"),
+            include_str!("gfx10/opcodes.rs"),
+            include_str!("gfx10/sp3.rs"),
+            include_str!("io.rs"),
+            include_str!("ir.rs"),
+            include_str!("lib.rs"),
+            include_str!("native.rs"),
+            include_str!("resource.rs"),
+            include_str!("spill.rs"),
+            include_str!("structure.rs"),
+        ]
+        .into_iter()
+        .map(|s| &*strip_key_neutral(s).leak())
+        .collect()
+    })
+}
+
+/// `text` without its key-neutral regions: each run of lines from a line
+/// `// key-neutral begin` to a line `// key-neutral end` (both whole lines
+/// but for indentation, both dropped). Such a region holds only what the
+/// mesh program split (`emit::mesh_split`) adds, which runs only while a
+/// split is wanted: [`sources`] gives every file as it is without them, so
+/// that split leaves every kept translation's key as it was.
+pub fn strip_key_neutral(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut inside = false;
+    for line in text.split_inclusive('\n') {
+        match line.trim() {
+            "// key-neutral begin" => inside = true,
+            "// key-neutral end" => inside = false,
+            _ if !inside => out.push_str(line),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The sources of the mesh program split (`emit::mesh_split`), outside
+/// every key: what they change runs only while a split is wanted.
+pub fn split_sources() -> &'static [&'static str] {
+    &[
+        include_str!("emit/bitcode/mesh_split_tests.rs"),
+        include_str!("emit/bitcode/opt/mesh_split.rs"),
+        include_str!("emit/mesh_split.rs"),
+        include_str!("emit/shader/split.rs"),
+    ]
+}
+// key-neutral end
 
 /// Optional translation subsystems hashed per-program in [`emit::rules_for`]
 /// rather than globally in [`sources`].
@@ -131,7 +206,6 @@ pub fn aux_sources() -> &'static [&'static str] {
         include_str!("emit/bitcode/hoist_tests.rs"),
         include_str!("emit/bitcode/interp.rs"),
         include_str!("emit/bitcode/ll.rs"),
-        include_str!("emit/bitcode/mesh_split_tests.rs"),
         include_str!("emit/bitcode/native16_tests.rs"),
         include_str!("emit/buffer_tests.rs"),
         include_str!("emit/host.rs"),

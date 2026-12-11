@@ -55,7 +55,12 @@ fn source_contents() -> Vec<(String, Vec<u8>)> {
 fn check(files: &[(String, Vec<u8>)], registered: &[&str]) -> Result<(), String> {
     let mut remaining: Vec<&str> = registered.to_vec();
     for (path, content) in files {
-        let Some(index) = remaining.iter().position(|entry| entry.as_bytes() == content) else {
+        // A core source is listed without its key-neutral regions.
+        let stripped = std::str::from_utf8(content).ok().map(larp_shader::strip_key_neutral);
+        let Some(index) = remaining
+            .iter()
+            .position(|entry| entry.as_bytes() == content || stripped.as_deref() == Some(*entry))
+        else {
             return Err(format!("{path}: not registered in sources()"));
         };
         remaining.remove(index);
@@ -77,6 +82,7 @@ fn registered() -> Vec<&'static str> {
     let mut all = larp_shader::sources().to_vec();
     all.extend_from_slice(larp_shader::scoped_sources());
     all.extend_from_slice(larp_shader::aux_sources());
+    all.extend_from_slice(larp_shader::split_sources());
     all
 }
 
