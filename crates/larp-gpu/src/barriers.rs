@@ -1741,7 +1741,7 @@ pub(crate) fn title_groups(
     READ.with_borrow_mut(|read| {
         let opt = crate::perf_flags::opt_barriers();
         // SAFETY: a plain query on a live list.
-        read.direct = unsafe { list.list7.GetType() } == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_DIRECT;
+        read.direct = unsafe { list.list7.unhooked().GetType() } == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_DIRECT;
         self::read(count, groups, read);
         if !opt {
             read.widen();
