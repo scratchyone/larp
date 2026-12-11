@@ -307,8 +307,13 @@ fn finish(container: &[u8], mut hook: EmitHook, out: Rc<RefCell<Option<HookOut>>
                 let mine = m.invariant_slice_for(&ids);
                 let theirs = r.kept.invariant_slice_for(&ids);
                 if mine != theirs {
-                    if std::env::var_os("EMIT_SLICE_DUMP").is_some() {
+                    if let Some(d) = std::env::var_os("EMIT_SLICE_DUMP") {
                         eprintln!("SLICE cand\n{mine}\nSLICE ref\n{theirs}");
+                        let d = std::path::PathBuf::from(d);
+                        if d.is_dir() {
+                            let _ = std::fs::write(d.join("slice.cand.dxil"), &shader.dxil);
+                            let _ = std::fs::write(d.join("slice.ref.dxil"), &r.shader.dxil);
+                        }
                     }
                     return Err(CandidateError::Invariant(match invariant_outputs(container) {
                         Some(_) => "invariant slice not instruction-identical",
