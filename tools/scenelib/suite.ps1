@@ -16,7 +16,7 @@
       "args": [],                                   // optional
       "cwd":  "C:\\larp\\bin-unified",              // optional (default: the exe's folder)
       "env":  { "LARP_GAME_DIR": "...", ... },      // the normal boot's env: skip-movies, save, ...
-      "root": "D:\\larp-scenelib"                   // captures, runs and the index live here
+      "root": "D:\\larp-scratch\\scenelib"                   // captures, runs and the index live here
     }
 
   Scenes come from scenes.json beside this script (-Manifest to change),
@@ -150,6 +150,8 @@ $captureBytes = [int64](Get-Field $limits 'capture_bytes' 32GB)
 $libraryBytes = [int64](Get-Field $limits 'library_bytes' 150GB)
 $freeFloor = [int64](Get-Field $limits 'drive_free_floor_bytes' 40GB)
 $replayLimit = [int](Get-Field $limits 'replay_s' 300)
+$sharedRoot = [string](Get-Field $limits 'shared_root' '')
+$sharedCap = [int64](Get-Field $limits 'shared_cap_bytes' 150GB)
 $stopPatterns = @(Get-Field $checks 'stop' @(
         '(?i)device[ _-]?removed|DXGI_ERROR_DEVICE|0x887A000[567]', 'panicked at', 'bench route: stopped',
         'bench route: off', 'benchmark: off', 'benchmark: playlist broken off',
@@ -298,6 +300,13 @@ function Invoke-Scenelib([string[]]$scArgs) {
     return @{ code = $code; last = $(if ($last) { "$($last[0])" } else { 'scenelib: ?' }) }
 }
 
+function Remove-Payload([string]$dir) {
+    # Keeps a run's or capture's logs and summaries; drops the rest.
+    Get-ChildItem -LiteralPath $dir -Recurse -File -Force -ErrorAction SilentlyContinue |
+        Where-Object { $_.Extension -notin '.log', '.txt', '.json', '.md', '.tsv' } |
+        Remove-Item -Force -ErrorAction SilentlyContinue
+}
+
 $dllSha = Get-Sha256 $dll
 $common = [ordered]@{
     LARP_BENCH_SEED = $seed
@@ -370,6 +379,11 @@ if ($Mode -eq 'integration') {
         Write-Index $ix
         Write-Output "accepted as the baseline: $runDir"
     }
+    # Finished runs keep their summaries; only this run and the baseline keep pictures and frames.
+    $keep = @($runDir, [string](Get-Field (Read-Index) 'baseline' ''), $Baseline) | Where-Object { $_ }
+    foreach ($old in @(Get-ChildItem -LiteralPath (Join-Path $Root 'runs') -Directory -ErrorAction SilentlyContinue)) {
+        if ($keep -notcontains $old.FullName) { Remove-Payload $old.FullName }
+    }
     if ($r.ended -ne 'done') { Fail "boot ended: $($r.ended); $runDir $($v.last)" }
     if ($v.code -eq 1) { Fail "$runDir $($v.last)" }
     Write-Output "DONE $runDir $($v.last -replace '^scenelib:\s*', '')"
@@ -377,13 +391,6 @@ if ($Mode -eq 'integration') {
 }
 
 # ---------------------------------------------------------------- capture
-
-function Remove-Payload([string]$dir) {
-    # Keeps a capture's logs and summaries; drops the capture itself.
-    Get-ChildItem -LiteralPath $dir -Recurse -File -Force -ErrorAction SilentlyContinue |
-        Where-Object { $_.Extension -notin '.log', '.txt', '.json', '.md', '.tsv' } |
-        Remove-Item -Force -ErrorAction SilentlyContinue
-}
 
 function Remove-Unused($ix) {
     # A capture folder's payload goes once no scene's current capture is in it.
@@ -401,6 +408,10 @@ function Test-Room([int64]$need) {
     $lib = Get-DirBytes (Join-Path $Root 'captures')
     if ($lib + $need -gt $libraryBytes) { return "library over budget ($lib + $need > $libraryBytes bytes)" }
     if ((Get-FreeBytes $Root) - $need -lt $freeFloor) { return 'drive free under the floor with one more capture' }
+    if ($sharedRoot -and (Test-Path -LiteralPath $sharedRoot)) {
+        $shared = Get-DirBytes $sharedRoot
+        if ($shared + $need -gt $sharedCap) { return "$sharedRoot over its shared cap ($shared + $need > $sharedCap bytes)" }
+    }
     return $null
 }
 
@@ -514,6 +525,9 @@ foreach ($group in $groups) {
         $scArgs = @('capture', $capDir, '--run-json', $runJson, '--replay-dir', $repName)
         if ($null -ne $index) { $scArgs += @('--window', [string]$index) }
         $v = Invoke-Scenelib $scArgs
+        # The replay's pictures are output: its summary is saved, they go.
+        $repPng = Join-Path (Join-Path $capDir $repName) 'png'
+        if (Test-Path -LiteralPath $repPng) { Remove-Item -LiteralPath $repPng -Recurse -Force -ErrorAction SilentlyContinue }
         $pass = $r.ended -eq 'done' -and $v.code -eq 0 -and ($NoReplay -or $meta['replay_ended'] -eq 'exit 0')
         if ($pass) {
             # Superseded: the scene's earlier capture is no longer current.
