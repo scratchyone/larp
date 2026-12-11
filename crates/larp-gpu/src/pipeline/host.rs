@@ -5560,6 +5560,29 @@ void main(float4 pos : SV_Position) {
             let queue: Option<ID3D12InfoQueue> = device.cast().ok();
             (device, queue)
         };
+        // The translator's host settings as `crate::host` sets them for this
+        // device, for the split the host makes (`ms.container`).
+        // SAFETY: feature queries into plain structures of their size.
+        unsafe {
+            let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+            if device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut o1).cast(), size_of_val(&o1) as u32).is_ok() {
+                larp_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
+            }
+            let mut o4 = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();
+            if device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS4, (&raw mut o4).cast(), size_of_val(&o4) as u32).is_ok() {
+                larp_shader::emit::set_host_native16(o4.Native16BitShaderOpsSupported.as_bool());
+            }
+            use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter3, IDXGIFactory4};
+            let nvidia = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+                .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
+                .and_then(|a| a.GetDesc1())
+                .is_ok_and(|d| d.VendorId == 0x10de);
+            larp_shader::emit::set_host_hw_f16_rtz(nvidia);
+            larp_shader::emit::set_host_nvidia(nvidia);
+            println!("host settings: wave {} native16 {} nvidia {nvidia}", o1.WaveLaneCountMax, o4.Native16BitShaderOpsSupported.as_bool());
+        }
+        let views = std::env::var("LARP_REPLAY_VIEWS").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(1_000_000);
+        crate::descriptor::translate_as_host(views - 1);
         let drain = || -> Vec<String> {
             let mut out = Vec::new();
             let Some(queue) = &queue else {
