@@ -2081,11 +2081,13 @@ pub(crate) fn guard_reads(k: u64, asks: &[(u64, u64)]) {
 }
 
 /// Whether the heap's bytes at title address `at` may be written straight
-/// now (the feeder's and the flush's test, [`feeder`]).
-fn writable(at: usize) -> bool {
+/// now: by the feeder, or (`flushing`) by the flush of the submission whose
+/// reads were marked last ([`feeder`]).
+fn writable(at: usize, flushing: bool) -> bool {
     let Some(r) = READERS.get() else { return true };
     let hs = RANGE[0].load(Ordering::Acquire) as usize;
-    r.writable((at - hs) >> SEGMENT_SHIFT, crate::host::finished(), FLUSHING.load(Ordering::Acquire))
+    let k = if flushing { FLUSHING.load(Ordering::Acquire) } else { 0 };
+    r.writable((at - hs) >> SEGMENT_SHIFT, crate::host::finished(), k)
 }
 
 /// A held-back piece `[from, to)` of title memory at the flush: its bytes

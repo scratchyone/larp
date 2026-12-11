@@ -80,7 +80,7 @@ pub(super) struct Feeder {
     /// The guard's test for the block at a title address, and the flush's
     /// way with a held-back piece (`super::writable`, `super::spill`; a test
     /// passes its own).
-    writable: fn(usize) -> bool,
+    writable: fn(usize, bool) -> bool,
     spill: fn(usize, usize),
 }
 
@@ -145,7 +145,7 @@ impl Feeder {
             mirror: 0,
             delta: super::Delta::Off,
             held: (0..(he - hs).div_ceil(1 << SHIFT).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
-            writable: |_| true,
+            writable: |_, _| true,
             spill: |_, _| {},
         }
     }
@@ -204,7 +204,7 @@ impl Feeder {
                     let i = b0.trailing_zeros() as usize;
                     b0 &= b0 - 1;
                     let at = (self.hs + ((w * 64 + i) << SHIFT)).min(self.he);
-                    if !(self.writable)(at) {
+                    if !(self.writable)(at, flushing) {
                         kept_back |= 1 << i;
                     }
                 }
@@ -610,7 +610,7 @@ mod tests {
         let mut f = Feeder::new(hs, hs + len, card.as_ptr() as usize, cards(Vec::new()));
         // Segment: the first 64 blocks, read by submission 7 (unfinished).
         let reader_block = hs + 3 * 256;
-        f.writable = |at| READER_DONE.load(Ordering::SeqCst) || !in_first_segment(at);
+        f.writable = |at, _| READER_DONE.load(Ordering::SeqCst) || !in_first_segment(at);
         f.spill = |x, y| SPILLED.lock().unwrap().push((x, y));
         fn in_first_segment(at: usize) -> bool {
             FIRST.with(|v| {
