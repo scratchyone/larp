@@ -85,6 +85,9 @@ fn one(boot: &std::path::Path, out: &std::path::Path, name: &str, c: &[u8], pack
         return "ref-untranslated\t\t\t\t\t\t\t".into();
     };
     if boot_dxil.as_deref() != Some(&r.shader.dxil[..]) {
+        if std::env::var_os("HOTPACK_DUMP").is_some() {
+            std::fs::write(out.join(format!("{name}.ref.dxil")), &r.shader.dxil).unwrap();
+        }
         return format!("boot-mismatch\t{}\t\t{}\t{}\t\t\t", r.insts, boot_dxil.map_or(0, |b| b.len()), r.shader.dxil.len());
     }
     let licm = std::env::var_os("HOTPACK_LICM").is_some();
