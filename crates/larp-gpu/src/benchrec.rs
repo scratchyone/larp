@@ -1066,6 +1066,40 @@ mod tests {
         assert!((s.heavy_pct - 10.0).abs() < 0.01, "{}", s.heavy_pct);
     }
 
+    /// A recorded run's CSV ([`csv`]) read back into its frames.
+    fn read_csv(text: &str) -> Vec<Sample> {
+        text.lines()
+            .skip(1)
+            .filter_map(|l| {
+                let c: Vec<&str> = l.split(',').collect();
+                let f = |i: usize| c.get(i)?.parse::<f32>().ok();
+                Some(Sample {
+                    at_ms: f(1)?,
+                    frame_ms: f(2)?,
+                    prep_ms: f(3)?,
+                    wait_ms: f(4)?,
+                    sleep_ms: f(5)?,
+                    idle_ms: f(6)?,
+                    draws: c.get(8)?.parse().ok()?,
+                    compiling: c.get(9)?.parse().ok()?,
+                })
+            })
+            .collect()
+    }
+
+    /// `LARP_BENCH_CSV=<a run's .csv>`: the summary of a real run, printed
+    /// (ignored without it; run with `--ignored --nocapture`).
+    #[test]
+    #[ignore]
+    fn a_recorded_run_is_summed_up() {
+        let Ok(path) = std::env::var("LARP_BENCH_CSV") else { return };
+        let samples = read_csv(&std::fs::read_to_string(path).unwrap());
+        let s = summarize(&samples).unwrap();
+        println!("{s:#?}");
+        assert_eq!(s.frames, samples.len());
+        assert!(s.fps_5s_p5 <= s.fps_5s_p25 && s.fps_5s_p25 <= s.fps_5s_median);
+    }
+
     #[test]
     fn too_few_frames_give_no_summary() {
         assert!(summarize(&run()[..50]).is_none());
