@@ -485,6 +485,34 @@ pub fn play(dir: &std::path::Path, options: &Options) -> anyhow::Result<Report> 
             // object header's count), which no record carries, so the player's
             // counts are not the run's. Objects are kept to the end instead: a
             // release played early would free what a later call still names.
+            // A release that left the run's object with no reference (its
+            // count read from the object itself, the title's inlined counts
+            // in it) ends the player's object too: kept to the end, a run
+            // that streams a city outgrows the card (cap14rep4).
+            if r.slot == 2
+                && r.payload.len() >= 12
+                && u32::from_le_bytes(r.payload[8..12].try_into().unwrap_or_default()) == 0
+            {
+                let run = u64::from_le_bytes(r.payload[..8].try_into().unwrap_or_default());
+                if let Some(this) = super::object(run).filter(|t| !t.is_null()) {
+                    let this = this as usize;
+                    threads.run(r.thread, move || {
+                        let this = this as This;
+                        // SAFETY: the player's object, made by a played creation;
+                        // its table's slot 2 is IUnknown::Release.
+                        let f: extern "system" fn(This) -> u32 =
+                            unsafe { std::mem::transmute(method(this, 2)) };
+                        f(this);
+                    });
+                    super::play_objects().forget(run);
+                    report(|rep| {
+                        *rep.notes
+                            .entry("objects released where the run's last reference went")
+                            .or_default() += 1
+                    });
+                }
+                continue;
+            }
             if r.slot == 1 || r.slot == 2 {
                 report(|rep| {
                     *rep.notes
