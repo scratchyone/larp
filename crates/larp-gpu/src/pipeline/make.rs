@@ -1846,7 +1846,13 @@ fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
 fn pipeline_wait_budget() -> Option<Duration> {
     static BUDGET: OnceLock<Option<Duration>> = OnceLock::new();
     *BUDGET.get_or_init(|| {
-        let budget = parse_wait_budget(std::env::var("LARP_PIPELINE_WAIT_MS").ok().as_deref());
+        // A replay waits for every pipeline ([`waits_for_all`]): a budget
+        // would drop the draws whose pipeline is not made within it.
+        let budget = if crate::replay::replaying() {
+            None
+        } else {
+            parse_wait_budget(std::env::var("LARP_PIPELINE_WAIT_MS").ok().as_deref())
+        };
         if let Some(d) = budget {
             tracing::info!(
                 budget_ms = d.as_millis() as u64,
