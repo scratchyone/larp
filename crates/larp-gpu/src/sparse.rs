@@ -321,6 +321,13 @@ fn geometry_tiled_forced() -> bool {
     })
 }
 
+/// Whether streamed geometry is committed whole: not with
+/// `LARP_GEOMETRY_TILED` (`tiled_forced`), else on a card with
+/// [`GEOMETRY_WHOLE_VRAM`] or more (`dedicated_vram`, asked only then).
+fn geometry_whole(tiled_forced: bool, dedicated_vram: impl FnOnce() -> u64) -> bool {
+    !tiled_forced && geometry_whole_fits(dedicated_vram())
+}
+
 impl Sparse {
     /// A reserved buffer of `size` bytes (on `chunk`, whole tiles) starting in `state`, with
     /// unordered access, nothing mapped. `None` below the tiled resources tier its class needs
@@ -333,13 +340,12 @@ impl Sparse {
         // the graphics queue stalls the copy queue (`Host::copies_behind_tiles`),
         // causing streaming hitches; `pieces` commits a DEFAULT VRAM buffer
         // whole when `None` is returned (zero system RAM commit).
-        if class == Class::Geometry && !geometry_tiled_forced() {
-            let vram = host.adapter_memory();
-            if geometry_whole_fits(vram) {
+        if class == Class::Geometry {
+            if geometry_whole(geometry_tiled_forced(), || host.adapter_memory()) {
                 static SAID: std::sync::Once = std::sync::Once::new();
                 SAID.call_once(|| {
                     tracing::info!(
-                        vram_mb = vram >> 20,
+                        vram_mb = host.adapter_memory() >> 20,
                         "streamed geometry: buffers committed whole in VRAM, not tile-mapped \
                          (dedicated VRAM >= 14 GiB)"
                     );
@@ -677,7 +683,24 @@ pub(crate) fn counts(class: Class) -> Counts {
 
 #[cfg(test)]
 mod span_tests {
-    use super::{geometry_whole_fits, round_up_to_chunk, span_chunks};
+    use super::{geometry_whole, geometry_whole_fits, round_up_to_chunk, span_chunks};
+
+    /// `LARP_GEOMETRY_TILED=1` (the #5499 A/B's off arm) keeps streamed
+    /// geometry tile-mapped on a 16 GB card and never asks the card's size;
+    /// unset, a 16 GB card commits it whole and a 12 GB card does not.
+    #[test]
+    fn geometry_tiled_switch_selects_the_tile_mapped_path_on_a_16gb_card() {
+        let sixteen = 16_303u64 << 20;
+        assert!(!geometry_whole(true, || panic!("the card's size is not asked when tiling is forced")));
+        assert!(geometry_whole(false, || sixteen));
+        assert!(!geometry_whole(false, || 12 << 30));
+        let on = |v: Option<&str>| larp_core::switch::value_on("LARP_GEOMETRY_TILED", v.map(std::ffi::OsStr::new));
+        assert!(on(Some("1")));
+        assert!(!on(Some("0")));
+        assert!(!on(None));
+        assert!(!geometry_whole(on(Some("1")), || sixteen));
+        assert!(geometry_whole(on(None), || sixteen));
+    }
 
     #[test]
     fn geometry_whole_threshold_includes_16gb_cards_with_os_reserve_and_excludes_12gb() {
