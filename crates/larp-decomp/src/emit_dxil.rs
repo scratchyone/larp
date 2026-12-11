@@ -157,6 +157,11 @@ pub trait Env {
     fn emit(&mut self, e: &mut Emitter<'_, '_>, inst: &Inst, args: &[Vec<Val>]) -> Result<Vec<Val>>;
     /// Forgets what an abandoned emission attempt copied.
     fn reset(&mut self) {}
+    /// Whether the environment puts each export under the reference's own gate (a mesh
+    /// program's vertex/primitive stores): an `If` around exports alone is then not emitted.
+    fn gates_exports(&self) -> bool {
+        false
+    }
     /// Whether the emitter may make values of scalar `s` (a 16- or 64-bit type the
     /// reference's code has none of would add a feature flag): yes by default.
     fn type_ok(&self, _s: Scalar) -> bool {
@@ -365,6 +370,22 @@ impl<'b, 'm> Emitter<'b, 'm> {
         self.blocks.len() - 1
     }
 
+    /// Opens code only the lanes where `c` holds run (for an environment that reproduces
+    /// the reference's own gate around an effect): returns the join block for [`Self::rejoin`].
+    pub fn gate(&mut self, c: Val) -> Result<usize> {
+        self.block()?;
+        let (then, join) = (self.new_block(), self.new_block());
+        self.terminate(TermDef::CondBr(c, then, join));
+        self.cur = Some(then);
+        Ok(join)
+    }
+
+    /// Closes a [`Self::gate`].
+    pub fn rejoin(&mut self, join: usize) {
+        self.terminate(TermDef::Br(join));
+        self.cur = Some(join);
+    }
+
     fn terminate(&mut self, t: TermDef) {
         if let Some(b) = self.cur.take() {
             self.blocks[b].term = Some(t);
@@ -557,6 +578,15 @@ impl<'b, 'm> Emitter<'b, 'm> {
                 for i in is {
                     self.inst(i, env)?;
                 }
+            }
+            Region::If { then, els, .. }
+                if els.is_empty()
+                    && env.gates_exports()
+                    && !then.is_empty()
+                    && then.iter().all(|r| matches!(r, Region::Block(is) if is.iter().all(|i| matches!(i.op, Op::Export { .. })))) =>
+            {
+                // The reference's gate (copied with the exports) holds this condition.
+                self.regions(then, env)?;
             }
             Region::If { cond, then, els } => {
                 if let Some(why) = self.poisoned.get(&cond.0) {

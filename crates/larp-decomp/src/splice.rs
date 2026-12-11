@@ -23,7 +23,7 @@
 
 use std::collections::HashMap;
 
-use larp_shader::emit::decomp_bridge::{InstDef, OpDef, RefLoop, Snapshot, TyDef, Val};
+use larp_shader::emit::decomp_bridge::{InstDef, OpDef, RefLoop, Snapshot, TermDef, TyDef, Val};
 
 use crate::emit_dxil::{EmitError, Emitter, Env, Result};
 use crate::ir::{Function, Inst, Op, Scalar, V};
@@ -49,6 +49,10 @@ pub struct SpliceEnv {
     /// The machine program's loops as the lowering limited them, and each machine block's
     /// place in the lowering's order.
     pub loops: (Vec<RefLoop>, Vec<u32>),
+    /// Reference block of each instruction; for a mesh program, the condition of the gate
+    /// the lowering put around a block of output stores (its one predecessor's branch).
+    block_of: Vec<u32>,
+    gates: HashMap<u32, Val>,
     /// Reference instructions copied, DIR instructions spliced.
     pub copied_insts: usize,
     pub spliced: usize,
@@ -68,7 +72,37 @@ impl SpliceEnv {
                 holds.entry(i).or_default().push((m, bit));
             }
         }
+        let mut block_of = vec![u32::MAX; snap.insts.len()];
+        let mut preds: HashMap<u32, Vec<u32>> = HashMap::new();
+        for (k, b) in snap.blocks.iter().enumerate() {
+            for &i in b.phis.iter().chain(&b.body) {
+                block_of[i as usize] = k as u32;
+            }
+            match b.term {
+                Some(TermDef::Br(t)) => preds.entry(t as u32).or_default().push(k as u32),
+                Some(TermDef::CondBr(_, t, f)) => {
+                    preds.entry(t as u32).or_default().push(k as u32);
+                    preds.entry(f as u32).or_default().push(k as u32);
+                }
+                _ => {}
+            }
+        }
+        let mesh = snap.funcs.iter().any(|f| f.name.starts_with("dx.op.storeVertexOutput") || f.name.starts_with("dx.op.storePrimitiveOutput"));
+        let mut gates = HashMap::new();
+        if mesh {
+            for (k, ps) in &preds {
+                if let [p] = ps[..]
+                    && let Some(TermDef::CondBr(c, t, f)) = snap.blocks[p as usize].term
+                    && t as u32 == *k
+                    && f as u32 != *k
+                {
+                    gates.insert(*k, c);
+                }
+            }
+        }
         SpliceEnv {
+            block_of,
+            gates,
             snap,
             in_entry,
             origins,
@@ -274,6 +308,10 @@ impl SpliceEnv {
 }
 
 impl Env for SpliceEnv {
+    fn gates_exports(&self) -> bool {
+        !self.gates.is_empty()
+    }
+
     fn type_ok(&self, s: Scalar) -> bool {
         let want = match s {
             Scalar::F16 => TyDef::Half,
@@ -357,7 +395,22 @@ impl SpliceEnv {
             if calls.is_empty() {
                 return Err(EmitError::Env(format!("{}: no reference effect", op_name(&inst.op))));
             }
+            // A mesh program's output stores sit under the lowering's own gate (the lane
+            // guard and the thread's vertex/primitive index in bounds): the same gate here.
+            let mut open: Option<(u32, usize)> = None;
             for c in calls {
+                let b = self.block_of.get(c as usize).copied().unwrap_or(u32::MAX);
+                if matches!(inst.op, Op::Export { .. }) && open.is_none_or(|(ob, _)| ob != b) {
+                    if let Some((_, j)) = open.take() {
+                        e.rejoin(j);
+                    }
+                    if let Some(&g) = self.gates.get(&b) {
+                        let mut budget = MAX_SLICE;
+                        let mut local = HashMap::new();
+                        let g = self.copy(e, g, &mut budget, &mut local)?;
+                        open = Some((b, e.gate(g)?));
+                    }
+                }
                 let InstDef { ty, op } = self.snap.insts[c as usize].clone();
                 let mut budget = MAX_SLICE;
                 let mut local = HashMap::new();
@@ -376,6 +429,9 @@ impl SpliceEnv {
                 };
                 e.push(ty, op)?;
                 self.copied_insts += 1;
+            }
+            if let Some((_, j)) = open {
+                e.rejoin(j);
             }
             return Ok(Vec::new());
         };
