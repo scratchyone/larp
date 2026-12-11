@@ -5532,6 +5532,9 @@ void main(float4 pos : SV_Position) {
     /// `replay.csv` in the cases' directory). The title's graphics state is
     /// not in the cases: one render target of RGBA8, a 32-bit float depth
     /// target, the rest D3D12's defaults.
+    /// The view heap's size on windy (`crate::descriptor::host`'s portable heap).
+    const PORTABLE_VIEWS_FOR_REPLAY: u32 = 1_000_000;
+
     #[test]
     #[ignore = "needs a D3D12 GPU with mesh shaders and LARP_REPLAY_CASES (windy)"]
     fn split_pso_replay() {
@@ -5546,6 +5549,34 @@ void main(float4 pos : SV_Position) {
             .map(|text| usize::from(printed_host(&text, Vec::new()).stage != larp_shader::HwStage::Ls))
             .sum();
         println!("{printed} programs' bindings read");
+        if std::env::var("LARP_REPLAY_OFFLINE").is_ok_and(|v| v == "1") {
+            // No device: the split the host makes under windy's settings
+            // (NVIDIA, waves of 32, native 16-bit), against the case's.
+            larp_shader::emit::set_host_max_wave(32);
+            larp_shader::emit::set_host_native16(true);
+            larp_shader::emit::set_host_hw_f16_rtz(true);
+            larp_shader::emit::set_host_nvidia(true);
+            crate::descriptor::translate_as_host(PORTABLE_VIEWS_FOR_REPLAY - 1);
+            let mut cases: Vec<_> = std::fs::read_dir(&dir).expect("the cases").filter_map(|e| e.ok().map(|e| e.path())).collect();
+            cases.sort();
+            let (mut same, mut total) = (0, 0);
+            for case in cases.iter().filter(|c| c.join("ms.container").is_file()) {
+                let read = |f: &str| std::fs::read(case.join(f)).ok();
+                let record = crate::pipeline::split_record(&read("ms.container").unwrap(), None);
+                let line = match &record {
+                    crate::meshsplit::SplitRecord::Split(code) => {
+                        let equal = read("vs.dxil").as_ref() == Some(&code.vs) && read("cs.dxil").as_ref() == Some(&code.cs);
+                        same += usize::from(equal);
+                        format!("vs and cs equal the case's: {equal}")
+                    }
+                    crate::meshsplit::SplitRecord::Refused(why) => format!("refused: {why}"),
+                };
+                total += 1;
+                println!("{} runtime_split: {line}", case.file_name().unwrap().to_string_lossy());
+            }
+            println!("runtime splits equal to the cases': {same} of {total}");
+            return;
+        }
         // SAFETY: plain debug layer and device creation on the default adapter.
         let (device, queue) = unsafe {
             let mut debug: Option<ID3D12Debug> = None;
@@ -5581,7 +5612,7 @@ void main(float4 pos : SV_Position) {
             larp_shader::emit::set_host_nvidia(nvidia);
             println!("host settings: wave {} native16 {} nvidia {nvidia}", o1.WaveLaneCountMax, o4.Native16BitShaderOpsSupported.as_bool());
         }
-        let views = std::env::var("LARP_REPLAY_VIEWS").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(1_000_000);
+        let views = std::env::var("LARP_REPLAY_VIEWS").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(PORTABLE_VIEWS_FOR_REPLAY);
         crate::descriptor::translate_as_host(views - 1);
         let drain = || -> Vec<String> {
             let mut out = Vec::new();
