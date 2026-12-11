@@ -204,6 +204,21 @@ fn check(program: &[Op], run: &Run) {
     }
 }
 
+/// Whether two dispatches of `program` with a hazard have no call that
+/// orders them (one with a global barrier) between them: a race, which the
+/// window orders with barrier calls of its own.
+fn racy(program: &[Op]) -> bool {
+    let orders = |o: &Op| matches!(o, Op::Barrier(_)) || matches!(o, Op::Textures(g, _) if !g.is_empty());
+    (0..program.len()).any(|j| {
+        (0..j).any(|i| match (&program[i], &program[j]) {
+            (Op::Dispatch(a), Op::Dispatch(b)) => {
+                a.hazard(b).is_some() && !program[i + 1..j].iter().any(|o| orders(o) || matches!(o, Op::Other))
+            }
+            _ => false,
+        })
+    })
+}
+
 fn width(c: &super::Counts) -> f64 {
     c.dispatches as f64 / c.levels.max(1) as f64
 }
@@ -402,7 +417,7 @@ impl Rng {
 #[test]
 fn random_programs_with_texture_barriers_keep_hazards_and_layouts() {
     let mut rng = Rng(0x7e47_b0a7_5c4e_d001);
-    let (mut programs, mut saved_total, mut moved) = (0u64, 0i64, 0u64);
+    let (mut race_free, mut saved_total, mut moved) = (0u64, 0i64, 0u64);
     for _ in 0..20_000 {
         let len = 2 + rng.below(14) as usize;
         let mut program = Vec::with_capacity(len);
@@ -447,10 +462,14 @@ fn random_programs_with_texture_barriers_keep_hazards_and_layouts() {
         }
         let r = run(&program);
         check(&program, &r);
-        saved_total += saved(&program, &r);
+        // Without races, no more barrier calls than the program's.
+        if !racy(&program) {
+            let s = saved(&program, &r);
+            assert!(s >= 0, "{s} saved: {program:?} -> {:?}", r.out);
+            saved_total += s;
+            race_free += 1;
+        }
         moved += r.counts.moved;
-        programs += 1;
     }
-    assert_eq!(programs, 20_000);
-    assert!(moved > 0 && saved_total > 0, "moved {moved}, saved {saved_total}");
+    assert!(race_free > 2000 && moved > 0 && saved_total > 0, "{race_free} race-free, moved {moved}, saved {saved_total}");
 }
