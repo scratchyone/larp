@@ -632,14 +632,8 @@ impl<'a> L<'a> {
                     let l = k(self, l);
                     self.emit(Op::Or, Ty::I1, vec![a, l])
                 }
-                (l, Bool::FALSE) => {
-                    let l = k(self, l);
-                    self.emit(Op::AndNot, Ty::I1, vec![l, a])
-                }
-                (Bool::TRUE, h) => {
-                    let h = k(self, h);
-                    self.emit(Op::OrNot, Ty::I1, vec![h, a])
-                }
+                // the rest as the reference lowers a diagram node (lower.rs `lowered`):
+                // select(a, hi, lo), so a branch condition is its instructions exactly
                 (l, h) => {
                     let l = k(self, l);
                     let h = k(self, h);

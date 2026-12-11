@@ -285,6 +285,26 @@ impl SpliceEnv {
         }
     }
 
+    /// The output-count and culling calls a mesh program's reference made for no machine
+    /// instruction outside its entry block, in order.
+    fn mesh_count_calls(&self) -> Vec<u32> {
+        let mut out = Vec::new();
+        for b in self.snap.blocks.iter().skip(1) {
+            for &i in &b.body {
+                let d = &self.snap.insts[i as usize];
+                if self.origins.get(i as usize).is_none_or(|o| o.0 == u32::MAX)
+                    && matches!(d.op, OpDef::Call(f, _) if {
+                        let n = &self.snap.funcs[f as usize].name;
+                        n.starts_with("dx.op.setMeshOutputCounts") || n.starts_with("dx.op.emitIndices")
+                    })
+                {
+                    out.push(i);
+                }
+            }
+        }
+        out
+    }
+
     /// The reference's calls with side effects made for machine instruction `origin`.
     fn effects_of(&self, origin: (u32, u32)) -> Vec<u32> {
         let void = self.snap.types.iter().position(|t| *t == TyDef::Void).map(|t| t as u32);
@@ -387,6 +407,12 @@ impl SpliceEnv {
             let no_barrier = || {
                 !self.snap.insts.iter().any(|d| matches!(d.op, OpDef::Call(f, _) if self.snap.funcs[f as usize].name.starts_with("dx.op.barrier")))
             };
+            // A mesh program's allocation request (`s_sendmsg`): the reference's clean-up
+            // planned its output counts and the culled primitives where the counts are known
+            // (`opt::exact_mesh_counts`), with no instruction of their own; they go here.
+            if calls.is_empty() && matches!(inst.op, Op::Message { .. }) && !self.gates.is_empty() {
+                calls = self.mesh_count_calls();
+            }
             if calls.is_empty()
                 && (matches!(inst.op, Op::Message { .. } | Op::Fence(_) | Op::Export { .. }) || matches!(inst.op, Op::Barrier) && no_barrier())
             {
@@ -400,7 +426,7 @@ impl SpliceEnv {
             let mut open: Option<(u32, usize)> = None;
             for c in calls {
                 let b = self.block_of.get(c as usize).copied().unwrap_or(u32::MAX);
-                if matches!(inst.op, Op::Export { .. }) && open.is_none_or(|(ob, _)| ob != b) {
+                if matches!(inst.op, Op::Export { .. } | Op::Message { .. }) && open.is_none_or(|(ob, _)| ob != b) {
                     if let Some((_, j)) = open.take() {
                         e.rejoin(j);
                     }
