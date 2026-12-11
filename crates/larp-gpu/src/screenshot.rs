@@ -47,7 +47,11 @@ static RAW: Mutex<Option<(u64, Raw)>> = Mutex::new(None);
 /// The raw frame of `ticket` (while a capture plays), taken.
 pub fn take_raw(ticket: u64) -> Option<Raw> {
     let mut raw = RAW.lock().unwrap_or_else(|e| e.into_inner());
-    if raw.as_ref().is_some_and(|(t, _)| *t == ticket) { raw.take().map(|(_, r)| r) } else { None }
+    if raw.as_ref().is_some_and(|(t, _)| *t == ticket) {
+        raw.take().map(|(_, r)| r)
+    } else {
+        None
+    }
 }
 
 /// A shot asked for, taken or failed.
@@ -61,7 +65,11 @@ struct State {
     done: Vec<(u64, Result<Arc<Shot>, String>)>,
 }
 
-static STATE: Mutex<State> = Mutex::new(State { last: 0, asked: None, done: Vec::new() });
+static STATE: Mutex<State> = Mutex::new(State {
+    last: 0,
+    asked: None,
+    done: Vec::new(),
+});
 static READY: Condvar = Condvar::new();
 /// [`State::asked`] is set, for the present to look at without the lock.
 static ASKED: AtomicBool = AtomicBool::new(false);
@@ -111,9 +119,15 @@ pub fn wait(ticket: u64, timeout: Duration) -> Result<Arc<Shot>, String> {
         }
         let left = until.saturating_duration_since(Instant::now());
         if left.is_zero() {
-            return Err(format!("no frame was presented and saved within {} ms", timeout.as_millis()));
+            return Err(format!(
+                "no frame was presented and saved within {} ms",
+                timeout.as_millis()
+            ));
         }
-        s = READY.wait_timeout(s, left).unwrap_or_else(|e| e.into_inner()).0;
+        s = READY
+            .wait_timeout(s, left)
+            .unwrap_or_else(|e| e.into_inner())
+            .0;
     }
 }
 
@@ -201,10 +215,21 @@ impl Claim {
         };
         let format = f.Format.0 as u32;
         if crate::replay::replaying() || crate::replay::bench::live() {
-            let raw = Raw { format, width, height, row_pitch: pitch as u32, color_space, bytes: rows.clone() };
+            let raw = Raw {
+                format,
+                width,
+                height,
+                row_pitch: pitch as u32,
+                color_space,
+                bytes: rows.clone(),
+            };
             *RAW.lock().unwrap_or_else(|e| e.into_inner()) = Some((ticket, raw));
         }
-        let paper_white = if color_space == SPACE_SDR { 0.0 } else { crate::hdr::paper_white() };
+        let paper_white = if color_space == SPACE_SDR {
+            0.0
+        } else {
+            crate::hdr::paper_white()
+        };
         let encode = move || {
             let started = Instant::now();
             let result = to_srgb8(format, color_space, width, height, pitch, &rows, paper_white)
@@ -229,7 +254,10 @@ impl Claim {
             }
             finish(ticket, result);
         };
-        if let Err(e) = std::thread::Builder::new().name("screenshot".into()).spawn(encode) {
+        if let Err(e) = std::thread::Builder::new()
+            .name("screenshot".into())
+            .spawn(encode)
+        {
             finish(ticket, Err(format!("no thread to encode it: {e}")));
         }
     }
@@ -290,7 +318,9 @@ pub fn to_srgb8(
         }
         (RGB10A2, SPACE_HDR10) => {
             let map = ToneMap::new(paper_white);
-            let nits: Vec<f32> = (0..1024u16).map(|code| pq_to_nits(f32::from(code) / 1023.0)).collect();
+            let nits: Vec<f32> = (0..1024u16)
+                .map(|code| pq_to_nits(f32::from(code) / 1023.0))
+                .collect();
             for y in 0..h {
                 for p in row(y).chunks_exact(4) {
                     let v = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
@@ -311,7 +341,8 @@ pub fn to_srgb8(
         (RGBA16F, SPACE_SDR) => {
             for y in 0..h {
                 for p in row(y).chunks_exact(8) {
-                    let c = |i: usize| unit_to_u8(half_to_f32(u16::from_le_bytes([p[i], p[i + 1]])));
+                    let c =
+                        |i: usize| unit_to_u8(half_to_f32(u16::from_le_bytes([p[i], p[i + 1]])));
                     out.extend([c(0), c(2), c(4)]);
                 }
             }
@@ -354,14 +385,24 @@ fn half_to_f32(h: u16) -> f32 {
     let man = f32::from(h & 0x3ff);
     sign * match exp {
         0 => man * 2f32.powi(-24),
-        31 => if man == 0.0 { f32::INFINITY } else { 0.0 },
+        31 => {
+            if man == 0.0 {
+                f32::INFINITY
+            } else {
+                0.0
+            }
+        }
         _ => (1.0 + man / 1024.0) * 2f32.powi(exp - 15),
     }
 }
 
 /// A value already sRGB-encoded (0..=1) as 8 bits.
 fn unit_to_u8(v: f32) -> u8 {
-    if v.is_nan() { 0 } else { (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8 }
+    if v.is_nan() {
+        0
+    } else {
+        (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+    }
 }
 
 /// HDR light (nits, BT.709 primaries) to 8-bit sRGB: `paper_white` nits
@@ -383,22 +424,43 @@ impl ToneMap {
         let srgb = (0..=SRGB_STEPS)
             .map(|i| {
                 let l = i as f32 / SRGB_STEPS as f32;
-                let v = if l <= 0.003_130_8 { 12.92 * l } else { 1.055 * l.powf(1.0 / 2.4) - 0.055 };
+                let v = if l <= 0.003_130_8 {
+                    12.92 * l
+                } else {
+                    1.055 * l.powf(1.0 / 2.4) - 0.055
+                };
                 unit_to_u8(v)
             })
             .collect();
-        ToneMap { scale: 1.0 / paper_white.max(1.0), srgb }
+        ToneMap {
+            scale: 1.0 / paper_white.max(1.0),
+            srgb,
+        }
     }
 
     /// The curve on the brightest channel (relative to SDR white).
     pub fn curve(x: f32) -> f32 {
-        if x <= KNEE { x } else { KNEE + (1.0 - KNEE) * (1.0 - (-(x - KNEE) / (1.0 - KNEE)).exp()) }
+        if x <= KNEE {
+            x
+        } else {
+            KNEE + (1.0 - KNEE) * (1.0 - (-(x - KNEE) / (1.0 - KNEE)).exp())
+        }
     }
 
     pub fn pixel(&self, nits: [f32; 3]) -> [u8; 3] {
-        let rgb = nits.map(|c| if c.is_finite() { (c * self.scale).max(0.0) } else { 0.0 });
+        let rgb = nits.map(|c| {
+            if c.is_finite() {
+                (c * self.scale).max(0.0)
+            } else {
+                0.0
+            }
+        });
         let top = rgb[0].max(rgb[1]).max(rgb[2]);
-        let k = if top > KNEE { Self::curve(top) / top } else { 1.0 };
+        let k = if top > KNEE {
+            Self::curve(top) / top
+        } else {
+            1.0
+        };
         rgb.map(|c| self.srgb[((c * k).min(1.0) * SRGB_STEPS as f32 + 0.5) as usize])
     }
 }
@@ -413,7 +475,11 @@ pub fn encode_png(width: u32, height: u32, rgb: &[u8]) -> Vec<u8> {
     let zero = vec![0u8; stride];
     for y in 0..height as usize {
         let row = &rgb[y * stride..(y + 1) * stride];
-        let up = if y == 0 { &zero[..] } else { &rgb[(y - 1) * stride..y * stride] };
+        let up = if y == 0 {
+            &zero[..]
+        } else {
+            &rgb[(y - 1) * stride..y * stride]
+        };
         let mut best_kind = 0u8;
         let mut best_cost = u64::MAX;
         for kind in 0..5u8 {
@@ -430,7 +496,10 @@ pub fn encode_png(width: u32, height: u32, rgb: &[u8]) -> Vec<u8> {
                 };
                 candidate[x] = row[x].wrapping_sub(predicted);
             }
-            let cost: u64 = candidate.iter().map(|&v| u64::from((v as i8).unsigned_abs())).sum();
+            let cost: u64 = candidate
+                .iter()
+                .map(|&v| u64::from((v as i8).unsigned_abs()))
+                .sum();
             if cost < best_cost {
                 best_cost = cost;
                 best_kind = kind;
@@ -457,7 +526,11 @@ pub fn encode_png(width: u32, height: u32, rgb: &[u8]) -> Vec<u8> {
 
 fn paeth(a: u8, b: u8, c: u8) -> u8 {
     let p = i16::from(a) + i16::from(b) - i16::from(c);
-    let (pa, pb, pc) = ((p - i16::from(a)).abs(), (p - i16::from(b)).abs(), (p - i16::from(c)).abs());
+    let (pa, pb, pc) = (
+        (p - i16::from(a)).abs(),
+        (p - i16::from(b)).abs(),
+        (p - i16::from(c)).abs(),
+    );
     if pa <= pb && pa <= pc {
         a
     } else if pb <= pc {
@@ -498,7 +571,10 @@ mod tests {
             let crc = u32::from_be_bytes(png[at + 8 + len..at + 12 + len].try_into().unwrap());
             let mut check = Vec::new();
             chunk(&mut check, &kind, &data);
-            assert_eq!(u32::from_be_bytes(check[check.len() - 4..].try_into().unwrap()), crc);
+            assert_eq!(
+                u32::from_be_bytes(check[check.len() - 4..].try_into().unwrap()),
+                crc
+            );
             out.push((kind, data));
             at += 12 + len;
         }
@@ -513,10 +589,15 @@ mod tests {
         let h = u32::from_be_bytes(chunks[0].1[4..8].try_into().unwrap());
         assert_eq!(&chunks[0].1[8..], &[8, 2, 0, 0, 0]);
         assert_eq!(&chunks.last().unwrap().0, b"IEND");
-        let idat: Vec<u8> = chunks.iter().filter(|(k, _)| k == b"IDAT").flat_map(|(_, d)| d.clone()).collect();
+        let idat: Vec<u8> = chunks
+            .iter()
+            .filter(|(k, _)| k == b"IDAT")
+            .flat_map(|(_, d)| d.clone())
+            .collect();
         let stride = w as usize * 3;
         let mut raw = vec![0u8; (stride + 1) * h as usize];
-        let (got, rc) = zlib_rs::decompress_slice(&mut raw, &idat, zlib_rs::InflateConfig::default());
+        let (got, rc) =
+            zlib_rs::decompress_slice(&mut raw, &idat, zlib_rs::InflateConfig::default());
         assert_eq!(rc, zlib_rs::ReturnCode::Ok);
         assert_eq!(got.len(), raw.len());
         let mut out = vec![0u8; stride * h as usize];
@@ -526,7 +607,11 @@ mod tests {
                 let v = raw[y * (stride + 1) + 1 + x];
                 let a = if x >= 3 { out[y * stride + x - 3] } else { 0 };
                 let b = if y > 0 { out[(y - 1) * stride + x] } else { 0 };
-                let c = if x >= 3 && y > 0 { out[(y - 1) * stride + x - 3] } else { 0 };
+                let c = if x >= 3 && y > 0 {
+                    out[(y - 1) * stride + x - 3]
+                } else {
+                    0
+                };
                 let p = match kind {
                     0 => 0,
                     1 => a,
@@ -544,11 +629,15 @@ mod tests {
     #[test]
     fn png_round_trips_every_filter_kind() {
         let (w, h) = (37u32, 23u32);
-        let rgb: Vec<u8> = (0..w * h * 3).map(|i| ((i * 7) ^ (i / 13) * 31) as u8).collect();
+        let rgb: Vec<u8> = (0..w * h * 3)
+            .map(|i| ((i * 7) ^ (i / 13) * 31) as u8)
+            .collect();
         let png = encode_png(w, h, &rgb);
         assert_eq!(decode(&png), (w, h, rgb));
         // A smooth gradient picks prediction over none, and compresses.
-        let grad: Vec<u8> = (0..256u32 * 64).flat_map(|i| [(i % 256) as u8, (i / 256) as u8, 128]).collect();
+        let grad: Vec<u8> = (0..256u32 * 64)
+            .flat_map(|i| [(i % 256) as u8, (i / 256) as u8, 128])
+            .collect();
         let png = encode_png(256, 64, &grad);
         assert!(png.len() < grad.len() / 4, "{} bytes", png.len());
         assert_eq!(decode(&png).2, grad);
@@ -585,7 +674,10 @@ mod tests {
     #[test]
     fn ten_bit_sdr_scales_to_eight_bits() {
         let v: u32 = 1023 | (512 << 10) | (3 << 30);
-        assert_eq!(to_srgb8(RGB10A2, SPACE_SDR, 1, 1, 4, &v.to_le_bytes(), 0.0).unwrap(), [255, 128, 0]);
+        assert_eq!(
+            to_srgb8(RGB10A2, SPACE_SDR, 1, 1, 4, &v.to_le_bytes(), 0.0).unwrap(),
+            [255, 128, 0]
+        );
     }
 
     fn pq_code(nits: f32) -> u32 {
@@ -637,7 +729,10 @@ mod tests {
         }
         // 2.5 x 80 = 200 nits at a 200-nit paper white: SDR white (rolled off).
         let rgb = to_srgb8(RGBA16F, SPACE_SCRGB, 1, 1, 8, &rows, 200.0).unwrap();
-        assert!(rgb[0] >= 235 && rgb[0] == rgb[1] && rgb[1] == rgb[2], "{rgb:?}");
+        assert!(
+            rgb[0] >= 235 && rgb[0] == rgb[1] && rgb[1] == rgb[2],
+            "{rgb:?}"
+        );
         assert_eq!(half_to_f32(0x3c00), 1.0);
         assert_eq!(half_to_f32(0x4100), 2.5);
         assert_eq!(half_to_f32(0xbc00), -1.0);
@@ -672,20 +767,36 @@ mod tests {
         drop(taking);
         assert!(claim().is_none(), "a finished claim is not given back");
         let rgb = to_srgb8(RGBA8, SPACE_SDR, 1, 1, 4, &rows, 0.0).unwrap();
-        finish(ticket, Ok(Shot { width: 1, height: 1, hdr: false, png: encode_png(1, 1, &rgb) }));
+        finish(
+            ticket,
+            Ok(Shot {
+                width: 1,
+                height: 1,
+                hdr: false,
+                png: encode_png(1, 1, &rgb),
+            }),
+        );
         let shot = wait(ticket, Duration::from_millis(10)).unwrap();
         assert_eq!(decode(&shot.png).2, [10, 20, 30]);
         // The next ask is a new ticket; unanswered, the wait times out.
         let second = request();
         assert_ne!(second, first);
-        assert!(wait(second, Duration::from_millis(20)).unwrap_err().contains("within"));
+        assert!(
+            wait(second, Duration::from_millis(20))
+                .unwrap_err()
+                .contains("within")
+        );
         cancel(second);
         assert!(claim().is_none(), "cancelled before a present took it");
         assert!(wait(second + 1, Duration::ZERO).is_err());
         // A failed read-back fails the ticket at once.
         let third = request();
         claim().unwrap().taken(None, SPACE_SDR);
-        assert!(wait(third, Duration::from_secs(1)).unwrap_err().contains("read back"));
+        assert!(
+            wait(third, Duration::from_secs(1))
+                .unwrap_err()
+                .contains("read back")
+        );
         assert!(on_presenting_thread());
     }
 }

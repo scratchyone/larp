@@ -51,7 +51,11 @@ impl Kinds {
     pub(super) fn of(map: &Map) -> Kinds {
         Kinds {
             oct24: map.normals_kind == Normals::Oct24,
-            rough_channel: if map.roughness == Roughness::Packed { 3 } else { 0 },
+            rough_channel: if map.roughness == Roughness::Packed {
+                3
+            } else {
+                0
+            },
             gloss: matches!(map.roughness, Roughness::Gloss(_)),
             specular: match map.specular_kind {
                 Specular::Albedo => 0,
@@ -212,8 +216,12 @@ unsafe impl Sync for Made {}
 impl Made {
     fn new(device: &ID3D12Device, kinds: Kinds) -> Result<Made, String> {
         let source = format!("{}{SOURCE}", kinds.defines());
-        let code = crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
-            .map_err(|e| format!("HLSL compile: {e}"))?;
+        let code = crate::host::compile(
+            &source,
+            windows::core::s!("main"),
+            windows::core::s!("cs_5_1"),
+        )
+        .map_err(|e| format!("HLSL compile: {e}"))?;
         let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
         // SAFETY: valid compiled DXBC blob containing `[RootSignature(RS)]`.
         unsafe {
@@ -223,7 +231,10 @@ impl Made {
             let pso: ID3D12PipelineState = device
                 .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
                     pRootSignature: std::mem::transmute_copy(&root),
-                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: code.as_ptr().cast(),
+                        BytecodeLength: code.len(),
+                    },
                     ..Default::default()
                 })
                 .map_err(|e| format!("CreateComputePipelineState: {e}"))?;
@@ -238,7 +249,15 @@ impl Made {
             let cpu = views.GetCPUDescriptorHandleForHeapStart().ptr;
             let gpu = views.GetGPUDescriptorHandleForHeapStart().ptr;
             let step = device.GetDescriptorHandleIncrementSize(kind);
-            Ok(Made { root, pso, views, cpu, gpu, step, next: AtomicU32::new(0) })
+            Ok(Made {
+                root,
+                pso,
+                views,
+                cpu,
+                gpu,
+                step,
+                next: AtomicU32::new(0),
+            })
         }
     }
 }
@@ -248,7 +267,11 @@ fn made(device: &ID3D12Device, kinds: Kinds) -> Result<&'static Made, String> {
     let entry = MADE.get_or_init(|| {
         let res = Made::new(device, kinds).map(|m| (kinds, m));
         match &res {
-            Ok(_) => tracing::info!(?kinds, ring_slots = RING_SLOTS, "Ray Reconstruction: G-buffer conversion pass ready"),
+            Ok(_) => tracing::info!(
+                ?kinds,
+                ring_slots = RING_SLOTS,
+                "Ray Reconstruction: G-buffer conversion pass ready"
+            ),
             Err(why) => tracing::warn!("Ray Reconstruction: conversion pass failed: {why}"),
         }
         res
@@ -268,7 +291,11 @@ pub(super) struct Input<'a> {
 pub(super) fn view_format(input: &Input<'_>) -> DXGI_FORMAT {
     // SAFETY: live D3D12 resource.
     let own = unsafe { input.texture.GetDesc() }.Format;
-    if super::typeless(own.0 as u32) { DXGI_FORMAT(input.view_format as i32) } else { own }
+    if super::typeless(own.0 as u32) {
+        DXGI_FORMAT(input.view_format as i32)
+    } else {
+        own
+    }
 }
 
 struct Targets {
@@ -280,8 +307,15 @@ struct Targets {
 unsafe impl Send for Targets {}
 static TARGETS: Mutex<Option<Targets>> = Mutex::new(None);
 
-fn create_texture(device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) -> windows::core::Result<ID3D12Resource> {
-    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+fn create_texture(
+    device: &ID3D12Device,
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+) -> windows::core::Result<ID3D12Resource> {
+    let heap = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_DEFAULT,
+        ..Default::default()
+    };
     let mut texture: Option<ID3D12Resource> = None;
     // SAFETY: committed texture starts in `D3D12_RESOURCE_STATE_COMMON` (`LAYOUT_COMMON`),
     // matching D3D12 Enhanced Barriers initial layout rules.
@@ -296,7 +330,10 @@ fn create_texture(device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) ->
                 DepthOrArraySize: 1,
                 MipLevels: 1,
                 Format: format,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
                 Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                 ..Default::default()
             },
@@ -305,7 +342,8 @@ fn create_texture(device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) ->
             &mut texture,
         )?;
     }
-    let texture = texture.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
+    let texture =
+        texture.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
     crate::hostmem::committed(crate::hostmem::Pool::RayTracing, &heap, &texture);
     crate::residency::set_resource(device, &texture, crate::residency::Priority::Critical);
     Ok(texture)
@@ -313,7 +351,9 @@ fn create_texture(device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) ->
 
 fn targets(device: &ID3D12Device, size: [u32; 2]) -> Result<([ID3D12Resource; 4], bool), String> {
     let mut guard = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(t) = guard.as_mut() && t.size == size {
+    if let Some(t) = guard.as_mut()
+        && t.size == size
+    {
         let first = std::mem::replace(&mut t.first_use, false);
         return Ok((t.textures.clone(), first));
     }
@@ -325,9 +365,21 @@ fn targets(device: &ID3D12Device, size: [u32; 2]) -> Result<([ID3D12Resource; 4]
             create_texture(device, size, HIT_FORMAT)?,
         ])
     })()
-    .map_err(|e| format!("failed creating {}x{} RR guide textures: {e}", size[0], size[1]))?;
-    tracing::info!(?size, "Ray Reconstruction: created 3x RGBA16F + R16F guide textures");
-    *guard = Some(Targets { size, textures: made.clone(), first_use: false });
+    .map_err(|e| {
+        format!(
+            "failed creating {}x{} RR guide textures: {e}",
+            size[0], size[1]
+        )
+    })?;
+    tracing::info!(
+        ?size,
+        "Ray Reconstruction: created 3x RGBA16F + R16F guide textures"
+    );
+    *guard = Some(Targets {
+        size,
+        textures: made.clone(),
+        first_use: false,
+    });
     Ok((made, true))
 }
 
@@ -342,11 +394,18 @@ fn write_views(
         Format: format,
         ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
         Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } },
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2D: D3D12_TEX2D_SRV {
+                MipLevels: 1,
+                ..Default::default()
+            },
+        },
     };
     let slot = (pass.next.fetch_add(1, Relaxed) % RING_SLOTS) * DESCRIPTORS_PER_PASS;
     let step = pass.step as usize;
-    let at = |i: usize| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + (slot as usize + i) * step };
+    let at = |i: usize| D3D12_CPU_DESCRIPTOR_HANDLE {
+        ptr: pass.cpu + (slot as usize + i) * step,
+    };
     // SAFETY: writes live descriptors into this pass's private ring-buffered shader-visible heap.
     unsafe {
         for (i, input) in inputs.iter().enumerate() {
@@ -358,20 +417,42 @@ fn write_views(
             let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
                 Format: if i == 3 { HIT_FORMAT } else { FORMAT },
                 ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
-                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV::default() },
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Texture2D: D3D12_TEX2D_UAV::default(),
+                },
             };
             device.CreateUnorderedAccessView(output, None, Some(&desc), at(5 + i));
         }
     }
-    D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot) * u64::from(pass.step) }
+    D3D12_GPU_DESCRIPTOR_HANDLE {
+        ptr: pass.gpu + u64::from(slot) * u64::from(pass.step),
+    }
 }
 
 fn constants(render: [u32; 2], view: Option<super::View>, hit: u32) -> [u32; 16] {
     let camera = view.filter(|v| v.scale[0] > 0.0 && v.scale[1] > 0.0);
-    let mut words = [render[0], render[1], NOV.to_bits(), u32::from(camera.is_some()), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, hit];
+    let mut words = [
+        render[0],
+        render[1],
+        NOV.to_bits(),
+        u32::from(camera.is_some()),
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        hit,
+    ];
     if let Some(v) = camera {
         for (row, axis) in v.view_to_world.iter().take(3).enumerate() {
-            words[4 + row * 4..7 + row * 4].copy_from_slice(&[axis[0], axis[1], axis[2]].map(f32::to_bits));
+            words[4 + row * 4..7 + row * 4]
+                .copy_from_slice(&[axis[0], axis[1], axis[2]].map(f32::to_bits));
         }
         (words[7], words[11]) = (v.scale[0].to_bits(), v.scale[1].to_bits());
     }
@@ -412,9 +493,11 @@ pub(super) fn record(
         list.list.SetDescriptorHeaps(&[Some(made.views.clone())]);
         list.list.SetComputeRootSignature(&made.root);
         list.list.SetPipelineState(&made.pso);
-        list.list.SetComputeRoot32BitConstants(0, 16, words.as_ptr().cast(), 0);
+        list.list
+            .SetComputeRoot32BitConstants(0, 16, words.as_ptr().cast(), 0);
         list.list.SetComputeRootDescriptorTable(1, gpu_table);
-        list.list.Dispatch(render[0].div_ceil(GROUP), render[1].div_ceil(GROUP), 1);
+        list.list
+            .Dispatch(render[0].div_ceil(GROUP), render[1].div_ceil(GROUP), 1);
     }
     list.note_gpu_work();
     record_textures(&list.list, &to_srv);
@@ -429,7 +512,15 @@ mod tests {
     fn kinds_and_defines_match_built_in_map() {
         let map = Map::parse(super::super::BUILT_IN).unwrap();
         let kinds = Kinds::of(&map);
-        assert_eq!(kinds, Kinds { oct24: true, rough_channel: 0, gloss: true, specular: 2 });
+        assert_eq!(
+            kinds,
+            Kinds {
+                oct24: true,
+                rough_channel: 0,
+                gloss: true,
+                specular: 2
+            }
+        );
         let defs = kinds.defines();
         assert!(defs.contains("#define OCT24 1"));
         assert!(defs.contains("#define GLOSS 1"));
@@ -439,11 +530,24 @@ mod tests {
     #[test]
     fn constants_pack_camera_axes_and_hit_flag() {
         let words = constants([2048, 1152], None, HIT_SIGNED);
-        assert_eq!((words[0], words[1], words[3], words[15]), (2048, 1152, 0, 1));
+        assert_eq!(
+            (words[0], words[1], words[3], words[15]),
+            (2048, 1152, 0, 1)
+        );
         assert_eq!(constants([2048, 1152], None, HIT_ABS)[15], 2);
         let view = super::super::View {
-            world_to_view: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]],
-            view_to_world: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]],
+            world_to_view: [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+            view_to_world: [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
             position: [0.0; 3],
             scale: [1.5, 2.5],
         };
@@ -470,14 +574,22 @@ mod tests {
             [n[0] / len, n[1] / len, n[2] / len]
         };
         let p = 3071u32 | (1024u32 << 12);
-        let n = decode([(p & 0xff) as u8, ((p >> 8) & 0xff) as u8, ((p >> 16) & 0xff) as u8]);
+        let n = decode([
+            (p & 0xff) as u8,
+            ((p >> 8) & 0xff) as u8,
+            ((p >> 16) & 0xff) as u8,
+        ]);
         assert!(n[0] > 0.4 && n[1] < -0.4 && n[2] < 0.1, "{n:?}");
     }
 
     #[test]
     fn hit_kinds_and_sanitizing_are_in_the_shader() {
         let map = Map::parse(super::super::BUILT_IN).unwrap();
-        assert!(Kinds::of(&map).defines().contains(&format!("#define HIT_ABS {HIT_ABS}")));
+        assert!(
+            Kinds::of(&map)
+                .defines()
+                .contains(&format!("#define HIT_ABS {HIT_ABS}"))
+        );
         assert_ne!(HIT_SIGNED, HIT_ABS);
         assert_eq!(HIT_NONE, 0);
         assert!(SOURCE.contains("(hit == HIT_ABS ? abs(raw) >= 9999.0 : raw < 0.0)"));
@@ -499,8 +611,12 @@ mod tests {
     fn convert_hlsl_compiles_for_default_kinds() {
         let map = Map::parse(super::super::BUILT_IN).unwrap();
         let source = format!("{}{SOURCE}", Kinds::of(&map).defines());
-        let code = crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
-            .expect("RR convert HLSL must compile under FXC cs_5_1");
+        let code = crate::host::compile(
+            &source,
+            windows::core::s!("main"),
+            windows::core::s!("cs_5_1"),
+        )
+        .expect("RR convert HLSL must compile under FXC cs_5_1");
         assert!(!code.is_empty());
     }
 }

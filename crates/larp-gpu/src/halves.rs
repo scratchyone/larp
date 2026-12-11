@@ -24,7 +24,9 @@ fn buffer_format(view: &View) -> Option<u32> {
         View::Shader(_, Some(desc)) | View::Unordered(_, _, Some(desc)) if desc[1] == BUFFER => {
             Some(desc[0])
         }
-        View::Placed(_, resource, desc) if resource[0] == BUFFER && desc[1] == BUFFER => Some(desc[0]),
+        View::Placed(_, resource, desc) if resource[0] == BUFFER && desc[1] == BUFFER => {
+            Some(desc[0])
+        }
         _ => None,
     }
     .filter(|&f| f != 0)
@@ -183,7 +185,11 @@ pub(crate) fn report(frames: f64) {
         per_frame(N::Looked),
         per_frame(N::Twins),
         per_frame(N::Fresh),
-        if formats.is_empty() { "none".into() } else { formats.join(", ") },
+        if formats.is_empty() {
+            "none".into()
+        } else {
+            formats.join(", ")
+        },
         at(N::Unhandled),
     );
 }

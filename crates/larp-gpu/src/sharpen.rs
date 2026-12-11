@@ -55,7 +55,9 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::Interface;
 
-use crate::barriers::{ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, LAYOUT_COMMON, LAYOUT_UNORDERED_ACCESS};
+use crate::barriers::{
+    ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, LAYOUT_COMMON, LAYOUT_UNORDERED_ACCESS,
+};
 use crate::host::HostList;
 
 /// The strength asked for, 0 (off) to 1, as an `f32`'s bits.
@@ -63,7 +65,11 @@ static ASKED: AtomicU32 = AtomicU32::new(0);
 
 /// Asks for a strength, 0 (off) to 1; taken at the next dispatch.
 pub fn ask(strength: f64) {
-    let s = if strength.is_finite() { strength.clamp(0.0, 1.0) as f32 } else { 0.0 };
+    let s = if strength.is_finite() {
+        strength.clamp(0.0, 1.0) as f32
+    } else {
+        0.0
+    };
     ASKED.store(s.to_bits(), Relaxed);
 }
 
@@ -101,7 +107,9 @@ static MADE: AtomicU64 = AtomicU64::new(0);
 
 fn give_up(why: String) {
     if GIVEN_UP.set(why.clone()).is_ok() {
-        tracing::warn!("sharpening: NVIDIA Image Scaling given up for the run; DLSS's picture is not sharpened: {why}");
+        tracing::warn!(
+            "sharpening: NVIDIA Image Scaling given up for the run; DLSS's picture is not sharpened: {why}"
+        );
     }
 }
 
@@ -141,9 +149,16 @@ fn config(sharpness: f32, width: u32, height: u32, hdr: bool) -> Config {
     let slider = sharpness.clamp(0.0, 1.0) - 0.5;
     // Different scales below and above the middle: 0 sharpens nothing, 1
     // not too much.
-    let (max_scale, min_scale, limit_scale) = if slider >= 0.0 { (1.25, 1.25, 1.25) } else { (1.75, 1.0, 1.0) };
-    let (detect_thres, min_contrast, max_contrast, start_y, end_y) =
-        if hdr { (32.0 / 1024.0, 1.5, 5.0, 0.3, 0.5) } else { (64.0 / 1024.0, 2.0, 10.0, 0.45, 0.9) };
+    let (max_scale, min_scale, limit_scale) = if slider >= 0.0 {
+        (1.25, 1.25, 1.25)
+    } else {
+        (1.75, 1.0, 1.0)
+    };
+    let (detect_thres, min_contrast, max_contrast, start_y, end_y) = if hdr {
+        (32.0 / 1024.0, 1.5, 5.0, 0.3, 0.5)
+    } else {
+        (64.0 / 1024.0, 2.0, 10.0, 0.45, 0.9)
+    };
     let (strength_min, strength_max, limit_min, limit_max) = if hdr {
         (
             (0.4 + slider * min_scale * 1.1f32).max(0.0),
@@ -215,8 +230,12 @@ unsafe impl Sync for Pass {}
 
 fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
     static PASS: OnceLock<Option<Pass>> = OnceLock::new();
-    PASS.get_or_init(|| Pass::new(device).map_err(|e| give_up(format!("its heap or root signature ({e})"))).ok())
-        .as_ref()
+    PASS.get_or_init(|| {
+        Pass::new(device)
+            .map_err(|e| give_up(format!("its heap or root signature ({e})")))
+            .ok()
+    })
+    .as_ref()
 }
 
 impl Pass {
@@ -230,7 +249,10 @@ impl Pass {
             OffsetInDescriptorsFromTableStart: at,
         };
         // t0, then u0.
-        let ranges = [range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 0), range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1)];
+        let ranges = [
+            range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 0),
+            range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1),
+        ];
         let params = [
             crate::host::root_param_constants(0, CONSTANTS),
             D3D12_ROOT_PARAMETER {
@@ -271,15 +293,19 @@ impl Pass {
             let mut blob: Option<windows::Win32::Graphics::Direct3D::ID3DBlob> = None;
             D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None)?;
             let blob = blob.ok_or_else(windows::core::Error::empty)?;
-            let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+            let bytes = std::slice::from_raw_parts(
+                blob.GetBufferPointer().cast::<u8>(),
+                blob.GetBufferSize(),
+            );
             crate::pipeline::samplers::know_desc(device, &sampler);
             let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
-            let views: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-                Type: kind,
-                NumDescriptors: VIEWS,
-                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
-                NodeMask: 0,
-            })?;
+            let views: ID3D12DescriptorHeap =
+                device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: kind,
+                    NumDescriptors: VIEWS,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })?;
             Ok(Pass {
                 cpu: views.GetCPUDescriptorHandleForHeapStart().ptr,
                 gpu: views.GetGPUDescriptorHandleForHeapStart().ptr,
@@ -298,7 +324,8 @@ impl Pass {
         self.pipelines[usize::from(hdr)]
             .get_or_init(|| {
                 let made = self.make(device, hdr);
-                made.map_err(|e| give_up(format!("its pipeline, HDR {hdr} ({e})"))).ok()
+                made.map_err(|e| give_up(format!("its pipeline, HDR {hdr} ({e})")))
+                    .ok()
             })
             .as_ref()
     }
@@ -311,7 +338,10 @@ impl Pass {
         unsafe {
             device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::transmute_copy(&self.root),
-                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                CS: D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: code.as_ptr().cast(),
+                    BytecodeLength: code.len(),
+                },
                 ..Default::default()
             })
         }
@@ -319,7 +349,12 @@ impl Pass {
 
     /// Our texture for an output of `desc`: the one there is if it has the
     /// output's size and format, else a new one in the common layout.
-    fn copy(&self, device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC, hdr: bool) -> Option<ID3D12Resource> {
+    fn copy(
+        &self,
+        device: &ID3D12Device,
+        desc: &D3D12_RESOURCE_DESC,
+        hdr: bool,
+    ) -> Option<ID3D12Resource> {
         let mut copy = self.copy.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(c) = copy.as_ref() {
             // SAFETY: a live resource.
@@ -328,12 +363,18 @@ impl Pass {
                 return Some(c.clone());
             }
         }
-        if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.DepthOrArraySize != 1 || desc.SampleDesc.Count != 1 {
+        if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            || desc.DepthOrArraySize != 1
+            || desc.SampleDesc.Count != 1
+        {
             give_up(format!("the output is no plain 2D texture ({desc:?})"));
             return None;
         }
         if !usable(device, desc.Format) {
-            give_up(format!("the output's format {} cannot be sampled and stored by shaders on this host", desc.Format.0));
+            give_up(format!(
+                "the output's format {} cannot be sampled and stored by shaders on this host",
+                desc.Format.0
+            ));
             return None;
         }
         let made_desc = D3D12_RESOURCE_DESC {
@@ -343,7 +384,10 @@ impl Pass {
             Flags: D3D12_RESOURCE_FLAG_NONE,
             ..*desc
         };
-        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
         let mut made: Option<ID3D12Resource> = None;
         // SAFETY: plain creation of a texture; the common state is the
         // common layout.
@@ -360,7 +404,10 @@ impl Pass {
         let made = match (result, made) {
             (Ok(()), Some(t)) => t,
             (result, _) => {
-                give_up(format!("a copy of the output ({}x{}, format {}: {result:?})", desc.Width, desc.Height, desc.Format.0));
+                give_up(format!(
+                    "a copy of the output ({}x{}, format {}: {result:?})",
+                    desc.Width, desc.Height, desc.Format.0
+                ));
                 return None;
             }
         };
@@ -382,10 +429,17 @@ impl Pass {
 /// Whether shaders on the host can sample `format` and store to it through
 /// a typed unordered access view.
 fn usable(device: &ID3D12Device, format: DXGI_FORMAT) -> bool {
-    let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT { Format: format, ..Default::default() };
+    let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
+        Format: format,
+        ..Default::default()
+    };
     // SAFETY: a plain query into a struct of its size.
     let asked = unsafe {
-        device.CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, (&raw mut support).cast(), size_of_val(&support) as u32)
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_FORMAT_SUPPORT,
+            (&raw mut support).cast(),
+            size_of_val(&support) as u32,
+        )
     };
     asked.is_ok()
         && support.Support1.0 & D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE.0 != 0
@@ -398,7 +452,12 @@ fn usable(device: &ID3D12Device, format: DXGI_FORMAT) -> bool {
 /// (`hdr`, the context's FFX_HDR) or not: where a strength is asked, the
 /// pass is recorded behind it (module comment), and the title's state is
 /// set again by its next draw or dispatch.
-pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *mut c_void, hdr: bool) {
+pub(crate) fn record(
+    list: &HostList,
+    state: &mut crate::draw::State,
+    output: *mut c_void,
+    hdr: bool,
+) {
     LAST_DLSS.store(crate::frame::current().max(1), Relaxed);
     HDR.store(hdr, Relaxed);
     let strength = strength();
@@ -407,50 +466,91 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
     }
     // SAFETY: the host texture of the title's output, alive while the
     // title's resource is, through this call.
-    let Some(output) = (unsafe { ID3D12Resource::from_raw_borrowed(&output) }) else { return };
-    let Some(host) = crate::host::host() else { return };
-    let Some(pass) = pass(&host.device) else { return };
-    let Some(pipeline) = pass.pipeline(&host.device, hdr) else { return };
+    let Some(output) = (unsafe { ID3D12Resource::from_raw_borrowed(&output) }) else {
+        return;
+    };
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let Some(pass) = pass(&host.device) else {
+        return;
+    };
+    let Some(pipeline) = pass.pipeline(&host.device, hdr) else {
+        return;
+    };
     // SAFETY: a live resource.
     let desc = unsafe { output.GetDesc() };
-    let Some(copy) = pass.copy(&host.device, &desc, hdr) else { return };
+    let Some(copy) = pass.copy(&host.device, &desc, hdr) else {
+        return;
+    };
     let (width, height) = (desc.Width as u32, desc.Height);
     let constants = config(strength, width, height, hdr);
     let slot = pass.next.fetch_add(1, Relaxed) % (VIEWS / 2) * 2;
-    let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + ((slot + at) * pass.step) as usize };
+    let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE {
+        ptr: pass.cpu + ((slot + at) * pass.step) as usize,
+    };
     let read = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: desc.Format,
         ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
         Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
         Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-            Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
+            Texture2D: D3D12_TEX2D_SRV {
+                MostDetailedMip: 0,
+                MipLevels: 1,
+                ..Default::default()
+            },
         },
     };
     let write = D3D12_UNORDERED_ACCESS_VIEW_DESC {
         Format: desc.Format,
         ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
-        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 } },
+        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+            Texture2D: D3D12_TEX2D_UAV {
+                MipSlice: 0,
+                PlaneSlice: 0,
+            },
+        },
     };
     let location = |texture: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: a borrowed pointer the location never releases.
         pResource: unsafe { std::mem::transmute_copy(texture) },
         Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+            SubresourceIndex: 0,
+        },
     };
-    let [output_there, output_back] = crate::barriers::around(output, FIRST, LAYOUT_UNORDERED_ACCESS, ACCESS_COPY_SOURCE);
-    let [copy_there, copy_back] = crate::barriers::around(&copy, FIRST, LAYOUT_COMMON, ACCESS_COPY_DEST);
+    let [output_there, output_back] =
+        crate::barriers::around(output, FIRST, LAYOUT_UNORDERED_ACCESS, ACCESS_COPY_SOURCE);
+    let [copy_there, copy_back] =
+        crate::barriers::around(&copy, FIRST, LAYOUT_COMMON, ACCESS_COPY_DEST);
     crate::cardzones::own(list, "layer: NIS sharpening of DLSS's picture");
     #[cfg(feature = "diagnostics")]
-    list.note_op(|| "NIS sharpening (ours): DLSS's output copied, sharpened back into it".to_owned());
+    list.note_op(|| {
+        "NIS sharpening (ours): DLSS's output copied, sharpened back into it".to_owned()
+    });
     let l = &list.list;
     // SAFETY: an open list; slots of our heap; the output, live, and our
     // texture, which the list keeps; our heap, root signature and pipeline,
     // live as long as the process; constants of the root signature's count.
     unsafe {
-        host.device.CreateShaderResourceView(&copy, Some(&read), cpu(0));
-        crate::shows::wrote(cpu(0), Some(&copy), "as NIS's view of its copy of the upscaled picture");
-        host.device.CreateUnorderedAccessView(output, None::<&ID3D12Resource>, Some(&write), cpu(1));
-        crate::shows::wrote(cpu(1), Some(output), "as NIS's view of the upscaled picture");
+        host.device
+            .CreateShaderResourceView(&copy, Some(&read), cpu(0));
+        crate::shows::wrote(
+            cpu(0),
+            Some(&copy),
+            "as NIS's view of its copy of the upscaled picture",
+        );
+        host.device.CreateUnorderedAccessView(
+            output,
+            None::<&ID3D12Resource>,
+            Some(&write),
+            cpu(1),
+        );
+        crate::shows::wrote(
+            cpu(1),
+            Some(output),
+            "as NIS's view of the upscaled picture",
+        );
         crate::barriers::record_textures(l, &[output_there, copy_there]);
         l.CopyTextureRegion(&location(&copy), 0, 0, 0, &location(output), None);
         crate::barriers::record_textures(l, &[output_back, copy_back]);
@@ -458,7 +558,12 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
         l.SetComputeRootSignature(&pass.root);
         l.SetPipelineState(pipeline);
         l.SetComputeRoot32BitConstants(0, CONSTANTS, (&raw const constants).cast(), 0);
-        l.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) });
+        l.SetComputeRootDescriptorTable(
+            1,
+            D3D12_GPU_DESCRIPTOR_HANDLE {
+                ptr: pass.gpu + u64::from(slot * pass.step),
+            },
+        );
         l.Dispatch(width.div_ceil(BLOCK), height.div_ceil(BLOCK), 1);
     }
     list.keep(&copy);
@@ -501,6 +606,8 @@ pub(crate) fn report(frames: f64) {
         PASSES.swap(0, Relaxed) as f64 / frames,
         strength(),
         MADE.load(Relaxed),
-        GIVEN_UP.get().map_or(String::new(), |why| format!("; given up: {why}")),
+        GIVEN_UP
+            .get()
+            .map_or(String::new(), |why| format!("; given up: {why}")),
     );
 }

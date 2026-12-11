@@ -97,7 +97,10 @@ struct Config {
 }
 
 fn var<T: std::str::FromStr>(name: &str, default: T) -> T {
-    std::env::var(name).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default)
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(default)
 }
 
 fn config() -> Option<&'static Config> {
@@ -112,11 +115,19 @@ fn read_config() -> Option<Config> {
         let (hash, mode) = entry.split_once(':').unwrap_or((entry, ""));
         let hash = hash.trim().trim_start_matches("0x").to_ascii_lowercase();
         let mode = mode.trim();
-        if !matches!(hash.len(), 8 | 16) || !hash.bytes().all(|b| b.is_ascii_hexdigit()) || !matches!(mode, "" | "c") {
-            tracing::warn!("LARP_RECORD: {entry:?} is not 8 or 16 hex digits with an optional :c; left out");
+        if !matches!(hash.len(), 8 | 16)
+            || !hash.bytes().all(|b| b.is_ascii_hexdigit())
+            || !matches!(mode, "" | "c")
+        {
+            tracing::warn!(
+                "LARP_RECORD: {entry:?} is not 8 or 16 hex digits with an optional :c; left out"
+            );
             continue;
         }
-        watch.push(Watch { prefix: hash, textures: mode != "c" });
+        watch.push(Watch {
+            prefix: hash,
+            textures: mode != "c",
+        });
     }
     if watch.is_empty() {
         tracing::warn!("LARP_RECORD: names no program, the pass recorder is off");
@@ -150,8 +161,11 @@ fn read_config() -> Option<Config> {
         backlog: mb("LARP_RECORD_BACKLOG_MB", 1536),
         session_cap: var("LARP_RECORD_TOGGLE_GB", 40u64).max(1) << 30,
     };
-    let watched: Vec<String> =
-        c.watch.iter().map(|w| format!("{}{}", w.prefix, if w.textures { "" } else { ":c" })).collect();
+    let watched: Vec<String> = c
+        .watch
+        .iter()
+        .map(|w| format!("{}{}", w.prefix, if w.textures { "" } else { ":c" }))
+        .collect();
     tracing::debug!(
         "pass recorder (LARP_RECORD): watching {}; the first {} executions of each a frame in full; {} frames kept, \
          ring {} MiB, at most {} texture copies and {} constant ranges ({} bytes each) a frame; flash detector {}; \
@@ -179,7 +193,10 @@ fn read_config() -> Option<Config> {
         c.chunk >> 20,
         c.backlog >> 20,
         c.session_cap >> 30,
-        c.crop.map_or_else(|| "none".to_owned(), |f| format!("{:?} (textures of {} texels or more a side)", f, CROP_MIN)),
+        c.crop.map_or_else(
+            || "none".to_owned(),
+            |f| format!("{:?} (textures of {} texels or more a side)", f, CROP_MIN)
+        ),
         if c.depth { "copied whole" } else { "left out" },
     );
     Some(c)
@@ -199,7 +216,9 @@ fn watched(p: &HostPipeline) -> Option<(usize, bool)> {
     for s in &p.stages {
         let hash = s.shader.hash.as_bytes();
         for (i, w) in c.watch.iter().enumerate() {
-            if hash.len() >= w.prefix.len() && hash[..w.prefix.len()].eq_ignore_ascii_case(w.prefix.as_bytes()) {
+            if hash.len() >= w.prefix.len()
+                && hash[..w.prefix.len()].eq_ignore_ascii_case(w.prefix.as_bytes())
+            {
                 found.get_or_insert(i);
                 textures |= w.textures;
             }
@@ -303,7 +322,13 @@ impl TexCopy {
     }
 
     fn header(&self) -> [u32; 5] {
-        [self.boxed[2], self.boxed[3], self.footprint, self.pitch, self.rows]
+        [
+            self.boxed[2],
+            self.boxed[3],
+            self.footprint,
+            self.pitch,
+            self.rows,
+        ]
     }
 }
 
@@ -360,15 +385,27 @@ fn frame_in(frames: &mut VecDeque<Frame>, frame: u64) -> &mut Frame {
     let at = match frames.iter().rposition(|f| f.frame == frame) {
         Some(at) => at,
         None => {
-            let at = frames.iter().rposition(|f| f.frame < frame).map_or(0, |i| i + 1);
-            frames.insert(at, Frame { frame, ..Frame::default() });
+            let at = frames
+                .iter()
+                .rposition(|f| f.frame < frame)
+                .map_or(0, |i| i + 1);
+            frames.insert(
+                at,
+                Frame {
+                    frame,
+                    ..Frame::default()
+                },
+            );
             at
         }
     };
     &mut frames[at]
 }
 
-static FRAMES: Mutex<Frames> = Mutex::new(Frames { ring: VecDeque::new(), toggle: VecDeque::new() });
+static FRAMES: Mutex<Frames> = Mutex::new(Frames {
+    ring: VecDeque::new(),
+    toggle: VecDeque::new(),
+});
 /// Watched executions of lists not yet submitted, by list id.
 static PENDING: Mutex<Option<HashMap<u64, Vec<Exec>>>> = Mutex::new(None);
 static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -459,22 +496,42 @@ fn seal(a: &mut Alloc) {
     }
 }
 
-fn buffer(kind: D3D12_HEAP_TYPE, size: u64, state: D3D12_RESOURCE_STATES) -> Option<ID3D12Resource> {
+fn buffer(
+    kind: D3D12_HEAP_TYPE,
+    size: u64,
+    state: D3D12_RESOURCE_STATES,
+) -> Option<ID3D12Resource> {
     let host = crate::host::host()?;
-    let heap = D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() };
+    let heap = D3D12_HEAP_PROPERTIES {
+        Type: kind,
+        ..Default::default()
+    };
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
         Width: size,
         Height: 1,
         DepthOrArraySize: 1,
         MipLevels: 1,
-        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
         Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
         ..Default::default()
     };
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: plain creation.
-    unsafe { host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut made) }.ok()?;
+    unsafe {
+        host.device.CreateCommittedResource(
+            &heap,
+            D3D12_HEAP_FLAG_NONE,
+            &desc,
+            state,
+            None,
+            &mut made,
+        )
+    }
+    .ok()?;
     made.inspect(|b| crate::hostmem::committed(crate::hostmem::Pool::Diagnostics, &heap, b))
 }
 
@@ -498,12 +555,23 @@ fn alloc(
         if len > c.chunk {
             return Err("larger than a chunk of the pool");
         }
-        let waiting: u64 = a.chunks.iter().filter(|ch| ch.busy && ch.sealed.is_some()).map(|ch| ch.used).sum();
-        let fits = a.current.is_some_and(|i| a.chunks[i].used.next_multiple_of(ALIGN) + len <= c.chunk);
+        let waiting: u64 = a
+            .chunks
+            .iter()
+            .filter(|ch| ch.busy && ch.sealed.is_some())
+            .map(|ch| ch.used)
+            .sum();
+        let fits = a
+            .current
+            .is_some_and(|i| a.chunks[i].used.next_multiple_of(ALIGN) + len <= c.chunk);
         let behind = waiting + QUEUED.load(Relaxed) > c.backlog;
         if !fits {
             seal(a);
-            let free = if behind { None } else { a.chunks.iter().position(|ch| !ch.busy) };
+            let free = if behind {
+                None
+            } else {
+                a.chunks.iter().position(|ch| !ch.busy)
+            };
             match free {
                 Some(i) => {
                     a.chunks[i].busy = true;
@@ -512,7 +580,11 @@ fn alloc(
                 }
                 None => {
                     drop_frame(a, record_frame);
-                    return Err(if behind { "the writer was behind" } else { "the pool was empty" });
+                    return Err(if behind {
+                        "the writer was behind"
+                    } else {
+                        "the pool was empty"
+                    });
                 }
             }
         } else if behind {
@@ -523,14 +595,33 @@ fn alloc(
         let ch = &mut a.chunks[i];
         let offset = ch.used.next_multiple_of(ALIGN);
         ch.used = offset + len;
-        ch.entries.push(Entry { offset, len, record_frame, tail, head, ordinal: None, path: None, dropped: false });
+        ch.entries.push(Entry {
+            offset,
+            len,
+            record_frame,
+            tail,
+            head,
+            ordinal: None,
+            path: None,
+            dropped: false,
+        });
         return Ok((ch.buffer.clone(), offset, Dest::Pool { chunk: i, offset }));
     }
     if a.ring.is_none() && !a.ring_failed {
-        a.ring = buffer(D3D12_HEAP_TYPE_DEFAULT, c.ring, D3D12_RESOURCE_STATE_COMMON).map(|buffer| Ring { buffer, cap: c.ring, head: 0 });
+        a.ring =
+            buffer(D3D12_HEAP_TYPE_DEFAULT, c.ring, D3D12_RESOURCE_STATE_COMMON).map(|buffer| {
+                Ring {
+                    buffer,
+                    cap: c.ring,
+                    head: 0,
+                }
+            });
         a.ring_failed = a.ring.is_none();
         if a.ring_failed {
-            tracing::warn!("pass recorder: no ring of {} MiB on the card; nothing is recorded into it", c.ring >> 20);
+            tracing::warn!(
+                "pass recorder: no ring of {} MiB on the card; nothing is recorded into it",
+                c.ring >> 20
+            );
         }
     }
     let ring = a.ring.as_mut().ok_or("no ring")?;
@@ -553,7 +644,11 @@ fn drop_frame(a: &mut Alloc, record_frame: u64) {
         add(at::TOGGLE_DROPPED, 1);
     }
     for ch in a.chunks.iter_mut().filter(|ch| ch.busy) {
-        for e in ch.entries.iter_mut().filter(|e| e.record_frame == record_frame) {
+        for e in ch
+            .entries
+            .iter_mut()
+            .filter(|e| e.record_frame == record_frame)
+        {
             e.dropped = true;
         }
     }
@@ -637,7 +732,12 @@ pub(crate) fn before(
     };
     let id = NEXT.fetch_add(1, Relaxed);
     let list_id = list.id();
-    let program = p.stages.iter().map(|s| format!("{}:{}", s.shader.stage, s.shader.hash)).collect::<Vec<_>>().join(",");
+    let program = p
+        .stages
+        .iter()
+        .map(|s| format!("{}:{}", s.shader.stage, s.shader.hash))
+        .collect::<Vec<_>>()
+        .join(",");
     let toggle = TOGGLE.load(Relaxed);
     let mut exec = Exec {
         id,
@@ -675,13 +775,25 @@ pub(crate) fn before(
         }
         if textures {
             let mut inputs: Vec<(Arc<crate::resource::HostTexture>, String, usize)> = Vec::new();
-            let named_twice = |list: &[(Arc<crate::resource::HostTexture>, String, usize)], tex: &Arc<crate::resource::HostTexture>| {
-                list.iter().any(|t| Arc::ptr_eq(&t.0, tex))
-            };
+            let named_twice =
+                |list: &[(Arc<crate::resource::HostTexture>, String, usize)],
+                 tex: &Arc<crate::resource::HostTexture>| {
+                    list.iter().any(|t| Arc::ptr_eq(&t.0, tex))
+                };
             for n in &named {
-                let Some((resource, uav)) = texture_of(&n.view) else { continue };
-                let Some(tex) = host_texture(resource, uav) else { continue };
-                let place = format!("{} t{}+{} {}", n.stage, n.slot, n.entry, if uav { "uav" } else { "srv" });
+                let Some((resource, uav)) = texture_of(&n.view) else {
+                    continue;
+                };
+                let Some(tex) = host_texture(resource, uav) else {
+                    continue;
+                };
+                let place = format!(
+                    "{} t{}+{} {}",
+                    n.stage,
+                    n.slot,
+                    n.entry,
+                    if uav { "uav" } else { "srv" }
+                );
                 if !named_twice(&inputs, &tex) {
                     inputs.push((tex.clone(), place.clone(), resource));
                 }
@@ -712,11 +824,19 @@ pub(crate) fn before(
         add(at::COUNTED, 1);
     }
     let mut pending = lock(&PENDING);
-    let execs = pending.get_or_insert_with(HashMap::new).entry(list_id).or_default();
+    let execs = pending
+        .get_or_insert_with(HashMap::new)
+        .entry(list_id)
+        .or_default();
     exec.pos = execs.len() as u32;
     execs.push(exec);
     drop(pending);
-    Some(Token { list: list_id, id, record_frame, outputs })
+    Some(Token {
+        list: list_id,
+        id,
+        record_frame,
+        outputs,
+    })
 }
 
 /// The title's clear of `resource` on `list` (`what`: its value and
@@ -745,7 +865,10 @@ pub(crate) fn clear(list: &HostList, resource: usize, what: impl FnOnce() -> Str
         consts: Vec::new(),
     };
     let mut pending = lock(&PENDING);
-    let execs = pending.get_or_insert_with(HashMap::new).entry(list_id).or_default();
+    let execs = pending
+        .get_or_insert_with(HashMap::new)
+        .entry(list_id)
+        .or_default();
     exec.pos = execs.len() as u32;
     execs.push(exec);
 }
@@ -760,16 +883,34 @@ pub(crate) fn after(list: &HostList, token: Option<Token>) {
     let copies: Vec<TexCopy> = token
         .outputs
         .iter()
-        .map(|(tex, place, resource)| texture(list, c, tex, "out", place.clone(), *resource, token.id, token.record_frame))
+        .map(|(tex, place, resource)| {
+            texture(
+                list,
+                c,
+                tex,
+                "out",
+                place.clone(),
+                *resource,
+                token.id,
+                token.record_frame,
+            )
+        })
         .collect();
     let mut pending = lock(&PENDING);
-    if let Some(e) = pending.as_mut().and_then(|p| p.get_mut(&token.list)).and_then(|v| v.iter_mut().rev().find(|e| e.id == token.id)) {
+    if let Some(e) = pending
+        .as_mut()
+        .and_then(|p| p.get_mut(&token.list))
+        .and_then(|v| v.iter_mut().rev().find(|e| e.id == token.id))
+    {
         e.copies.extend(copies);
     }
 }
 
 fn file_word(place: &str) -> String {
-    place.chars().map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '-' }).collect()
+    place
+        .chars()
+        .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '-' })
+        .collect()
 }
 
 /// Block-compressed formats (4x4 texel blocks).
@@ -814,7 +955,11 @@ fn texture(
     // SAFETY: a live texture.
     let d = unsafe { tex.texture.GetDesc() };
     let three = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
-    let depth = if three { u32::from(d.DepthOrArraySize) } else { 1 };
+    let depth = if three {
+        u32::from(d.DepthOrArraySize)
+    } else {
+        1
+    };
     let mut copy = TexCopy {
         role,
         place,
@@ -851,7 +996,9 @@ fn texture(
             if asset && let Some(s) = a.assets.get(&(resource, host)) {
                 return Some((s.clone(), true));
             }
-            if role == "in" && let Some(s) = a.inputs.get(&host) {
+            if role == "in"
+                && let Some(s) = a.inputs.get(&host)
+            {
                 return Some((s.clone(), false));
             }
             None
@@ -869,7 +1016,13 @@ fn texture(
     if depth_stencil && !c.depth {
         return refuse(copy, "depth textures are left out", at::KIND);
     }
-    copy.boxed = crop_box(c, d.Width as u32, d.Height, compressed(copy.format), depth_stencil);
+    copy.boxed = crop_box(
+        c,
+        d.Width as u32,
+        d.Height,
+        compressed(copy.format),
+        depth_stencil,
+    );
     let whole = copy.boxed == [0, 0, d.Width as u32, d.Height];
     let Some(host_device) = crate::host::host() else {
         return refuse(copy, "no host", at::KIND);
@@ -888,7 +1041,16 @@ fn texture(
     let mut total = 0u64;
     // SAFETY: outputs for one subresource of a description.
     unsafe {
-        host_device.device.GetCopyableFootprints(&shape, 0, 1, 0, Some(&mut fp), Some(&mut rows), Some(&mut row_bytes), Some(&mut total))
+        host_device.device.GetCopyableFootprints(
+            &shape,
+            0,
+            1,
+            0,
+            Some(&mut fp),
+            Some(&mut rows),
+            Some(&mut row_bytes),
+            Some(&mut total),
+        )
     };
     if total == 0 || total == u64::MAX || rows == 0 {
         return refuse(copy, "no footprint", at::KIND);
@@ -907,7 +1069,9 @@ fn texture(
         let got = alloc(a, len, record_frame, tail, Some(header)).map_err(|why| {
             let counter = match why {
                 "the ring was being saved" => at::FROZEN,
-                "the frame's copies were dropped" | "the writer was behind" | "the pool was empty" => at::DROPPED,
+                "the frame's copies were dropped"
+                | "the writer was behind"
+                | "the pool was empty" => at::DROPPED,
                 _ => at::ROOM,
             };
             (why, counter)
@@ -920,7 +1084,8 @@ fn texture(
             a.inputs.remove(&host);
         }
         if asset {
-            a.assets.insert((resource, host), (exec, copy.place.clone()));
+            a.assets
+                .insert((resource, host), (exec, copy.place.clone()));
         }
         Ok(got)
     });
@@ -950,14 +1115,22 @@ fn texture(
         let to = D3D12_TEXTURE_COPY_LOCATION {
             pResource: std::mem::transmute_copy(&into),
             Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: fp },
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: fp,
+            },
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
             pResource: std::mem::transmute_copy(&tex.texture),
             Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                SubresourceIndex: 0,
+            },
         };
-        let source_box = if whole { None } else { Some(&boxed as *const D3D12_BOX) };
+        let source_box = if whole {
+            None
+        } else {
+            Some(&boxed as *const D3D12_BOX)
+        };
         l.CopyTextureRegion(&to, 0, 0, 0, &from, source_box);
         if let Some([_, back]) = &moved {
             crate::barriers::record_textures(l, std::slice::from_ref(back));
@@ -972,7 +1145,15 @@ fn texture(
 /// A table's constant view of `size` bytes at `address`: the title's bytes
 /// now, and the card's as the execution reads them if the view is in the
 /// fed heap (a copy on the list, behind a wait for everything before it).
-fn constants(list: &HostList, c: &Config, exec: &mut Exec, place: String, address: u64, size: u32, waited: &mut bool) {
+fn constants(
+    list: &HostList,
+    c: &Config,
+    exec: &mut Exec,
+    place: String,
+    address: u64,
+    size: u32,
+    waited: &mut bool,
+) {
     let fits = with_alloc(|a| {
         frame_turn(a, exec.record_frame);
         if a.consts >= c.consts {
@@ -998,15 +1179,32 @@ fn constants(list: &HostList, c: &Config, exec: &mut Exec, place: String, addres
         Ok(_) => add(at::CARD, 1),
         Err(_) => add(at::CARD_NONE, 1),
     }
-    exec.consts.push(ConstRange { place, address, size: kept, view: size, bind, submit: None, card });
+    exec.consts.push(ConstRange {
+        place,
+        address,
+        size: kept,
+        view: size,
+        bind,
+        submit: None,
+        card,
+    });
 }
 
-fn card_constants(list: &HostList, exec: &Exec, k: usize, address: u64, len: u32, waited: &mut bool) -> Result<Dest, &'static str> {
+fn card_constants(
+    list: &HostList,
+    exec: &Exec,
+    k: usize,
+    address: u64,
+    len: u32,
+    waited: &mut bool,
+) -> Result<Dest, &'static str> {
     if len == 0 {
         return Err("no bytes");
     }
     let shadow = crate::heapfeed::holding(address, u64::from(len)).ok_or("not in the fed heap")?;
-    let offset = shadow.offset_in(address).ok_or("not in the fed heap's card buffer")?;
+    let offset = shadow
+        .offset_in(address)
+        .ok_or("not in the fed heap's card buffer")?;
     if shadow.left(address) < u64::from(len) {
         return Err("past the fed heap's card buffer");
     }
@@ -1019,7 +1217,10 @@ fn card_constants(list: &HostList, exec: &Exec, k: usize, address: u64, len: u32
     }
     // SAFETY: an open list; both buffers are live and the ranges inside
     // them (checked above; the destination is the copy's own).
-    unsafe { list.list.CopyBufferRegion(&into, at, &shadow.buffer, offset, u64::from(len)) };
+    unsafe {
+        list.list
+            .CopyBufferRegion(&into, at, &shadow.buffer, offset, u64::from(len))
+    };
     Ok(dest)
 }
 
@@ -1064,7 +1265,10 @@ pub(crate) fn submitted(list: &HostList) {
         with_alloc(|a| {
             let mut set = |dest: &Dest| {
                 if let Dest::Pool { chunk, offset, .. } = *dest
-                    && let Some(entry) = a.chunks.get_mut(chunk).and_then(|ch| ch.entries.iter_mut().find(|e| e.offset == offset))
+                    && let Some(entry) = a
+                        .chunks
+                        .get_mut(chunk)
+                        .and_then(|ch| ch.entries.iter_mut().find(|e| e.offset == offset))
                 {
                     entry.ordinal = Some(ordinal);
                     entry.path = Some(folder.join(format!("f{frame}-{}", entry.tail)));
@@ -1087,7 +1291,11 @@ pub(crate) fn submitted(list: &HostList) {
     let keep = RING_FRAMES;
     let mut frames = lock(&FRAMES);
     for e in execs {
-        let into = if e.toggle { &mut frames.toggle } else { &mut frames.ring };
+        let into = if e.toggle {
+            &mut frames.toggle
+        } else {
+            &mut frames.ring
+        };
         let f = frame_in(into, frame);
         if e.full {
             f.execs.push(e);
@@ -1114,7 +1322,11 @@ pub(crate) fn flip() {
     let ordinal = crate::host::started();
     let frame = crate::queue::presented() + 1;
     let mut frames = lock(&FRAMES);
-    let into = if TOGGLE.load(Relaxed) { &mut frames.toggle } else { &mut frames.ring };
+    let into = if TOGGLE.load(Relaxed) {
+        &mut frames.toggle
+    } else {
+        &mut frames.ring
+    };
     frame_in(into, frame).flips.push(ordinal);
 }
 
@@ -1147,7 +1359,10 @@ struct Saves {
     armed_at: u64,
 }
 
-static SAVES: Mutex<Saves> = Mutex::new(Saves { written: 0, armed_at: 0 });
+static SAVES: Mutex<Saves> = Mutex::new(Saves {
+    written: 0,
+    armed_at: 0,
+});
 
 /// After the title's present of `frame` and the host's: the frame's
 /// ordinals, the flash detector, the keys, a save, the toggle's frames.
@@ -1156,7 +1371,11 @@ pub(crate) fn presented(frame: u64) {
     let host_present = crate::host::started();
     {
         let mut frames = lock(&FRAMES);
-        let into = if TOGGLE.load(Relaxed) { &mut frames.toggle } else { &mut frames.ring };
+        let into = if TOGGLE.load(Relaxed) {
+            &mut frames.toggle
+        } else {
+            &mut frames.ring
+        };
         let f = frame_in(into, frame);
         f.present = Some(PRESENT_AT.load(Relaxed));
         f.host_present = Some(host_present);
@@ -1189,13 +1408,22 @@ pub(crate) fn presented(frame: u64) {
     let flash = if c.flash { flash_poll() } else { None };
     if let Some((at_frame, blocks, score)) = flash {
         TRIGGERS[0].fetch_add(1, Relaxed);
-        trigger(frame, format!("a flash in frame {at_frame} ({blocks} blocks, score {score:.3}), found at the present of frame {frame}"), at_frame);
+        trigger(
+            frame,
+            format!(
+                "a flash in frame {at_frame} ({blocks} blocks, score {score:.3}), found at the present of frame {frame}"
+            ),
+            at_frame,
+        );
     }
     if TOGGLE.load(Relaxed) {
         close_toggle_frames(frame);
         let written = SESSION_WRITTEN.load(Relaxed);
         if written > c.session_cap {
-            toggle_off(frame, "the session's bytes on disk reached LARP_RECORD_TOGGLE_GB");
+            toggle_off(
+                frame,
+                "the session's bytes on disk reached LARP_RECORD_TOGGLE_GB",
+            );
         }
     }
 }
@@ -1214,7 +1442,9 @@ fn trigger(frame: u64, why: String, named: u64) {
         Some(n) => save(frame, named, n, &why),
         None => {
             if TRIGGERS[1].fetch_add(1, Relaxed) < 16 {
-                tracing::debug!("pass recorder: {why}; not saved (no saves left, not re-armed, or continuous recording on)");
+                tracing::debug!(
+                    "pass recorder: {why}; not saved (no saves left, not re-armed, or continuous recording on)"
+                );
             }
         }
     }
@@ -1242,7 +1472,9 @@ fn writer() -> &'static Mutex<std::sync::mpsc::Sender<Job>> {
     static WRITER: OnceLock<Mutex<std::sync::mpsc::Sender<Job>>> = OnceLock::new();
     WRITER.get_or_init(|| {
         let (send, receive) = std::sync::mpsc::channel::<Job>();
-        let spawned = std::thread::Builder::new().name("pass recorder".into()).spawn(move || write_loop(&receive));
+        let spawned = std::thread::Builder::new()
+            .name("pass recorder".into())
+            .spawn(move || write_loop(&receive));
         if let Err(e) = spawned {
             tracing::warn!(error = %e, "pass recorder: no writer thread; nothing is saved");
         }
@@ -1292,7 +1524,11 @@ fn write_file(path: &Path, head: Option<[u32; 5]>, bytes: &[u8]) -> u64 {
 
 fn append(path: &Path, text: &str) {
     use std::io::Write;
-    let _ = std::fs::OpenOptions::new().create(true).append(true).open(path).and_then(|mut f| f.write_all(text.as_bytes()));
+    let _ = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .and_then(|mut f| f.write_all(text.as_bytes()));
 }
 
 /// The writer thread: every job queued, then the chunks that are ready. The
@@ -1346,26 +1582,43 @@ fn write_chunks() {
             }
             let given_up = now > sealed + GIVE_UP;
             // A dropped copy is still the card's to write until its list ran.
-            let done = ch.entries.iter().all(|e| e.ordinal.map_or(given_up, |o| o <= finished));
+            let done = ch
+                .entries
+                .iter()
+                .all(|e| e.ordinal.map_or(given_up, |o| o <= finished));
             if done {
                 ch.writing = true;
-                ready.push((i, ch.buffer.clone(), ch.used, std::mem::take(&mut ch.entries)));
+                ready.push((
+                    i,
+                    ch.buffer.clone(),
+                    ch.used,
+                    std::mem::take(&mut ch.entries),
+                ));
             }
         }
         ready
     });
     for (i, buffer, used, entries) in ready {
         let mut data = std::ptr::null_mut();
-        let range = D3D12_RANGE { Begin: 0, End: used as usize };
+        let range = D3D12_RANGE {
+            Begin: 0,
+            End: used as usize,
+        };
         // SAFETY: a read-back buffer whose copies have run.
-        let mapped = unsafe { buffer.Map(0, Some(&range), Some(&mut data)) }.is_ok() && !data.is_null();
+        let mapped =
+            unsafe { buffer.Map(0, Some(&range), Some(&mut data)) }.is_ok() && !data.is_null();
         let pack = format!("pack-{}.bin", PACKS.fetch_add(1, Relaxed));
         let mut lines = String::new();
         let mut folder = None;
         for e in &entries {
-            match (&e.path, mapped && !e.dropped && e.ordinal.is_some_and(|o| o <= finished)) {
+            match (
+                &e.path,
+                mapped && !e.dropped && e.ordinal.is_some_and(|o| o <= finished),
+            ) {
                 (Some(path), true) => {
-                    let name = path.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
+                    let name = path
+                        .file_name()
+                        .map_or(String::new(), |n| n.to_string_lossy().into_owned());
                     let _ = write!(lines, "{name} {pack} {} {}", e.offset, e.len);
                     for w in e.head.iter().flatten() {
                         let _ = write!(lines, " {w}");
@@ -1442,14 +1695,24 @@ fn save(frame: u64, named: u64, n: u32, why: &str) {
                 if let Outcome::Copied(Dest::Ring { pos, len }) = t.outcome
                     && valid(pos)
                 {
-                    reads.push((pos % cap, len, folder.join(format!("f{}-{}", e.frame, t.tail(e.id))), Some(t.header())));
+                    reads.push((
+                        pos % cap,
+                        len,
+                        folder.join(format!("f{}-{}", e.frame, t.tail(e.id))),
+                        Some(t.header()),
+                    ));
                 }
             }
             for (k, c) in e.consts.iter().enumerate() {
                 if let Ok(Dest::Ring { pos, len }) = c.card
                     && valid(pos)
                 {
-                    reads.push((pos % cap, len, folder.join(format!("f{}-e{}-c{k}-card.bin", e.frame, e.id)), None));
+                    reads.push((
+                        pos % cap,
+                        len,
+                        folder.join(format!("f{}-e{}-c{k}-card.bin", e.frame, e.id)),
+                        None,
+                    ));
                 }
             }
         }
@@ -1457,8 +1720,18 @@ fn save(frame: u64, named: u64, n: u32, why: &str) {
     let total: u64 = reads.iter().map(|r| r.1).sum();
     let read = read_back(&ring, &reads);
     with_alloc(|a| a.frozen = false);
-    let index = index_text(&frames, "ring save", why, Some((&|pos: u64| valid(pos)) as &dyn Fn(u64) -> bool), &[]);
-    send(Job::Write(folder.join("index.txt"), None, index.into_bytes()));
+    let index = index_text(
+        &frames,
+        "ring save",
+        why,
+        Some((&|pos: u64| valid(pos)) as &dyn Fn(u64) -> bool),
+        &[],
+    );
+    send(Job::Write(
+        folder.join("index.txt"),
+        None,
+        index.into_bytes(),
+    ));
     for f in &frames {
         constant_files(&folder, f);
     }
@@ -1481,11 +1754,17 @@ fn save(frame: u64, named: u64, n: u32, why: &str) {
 /// each batch a list run and waited for; hands the bytes to the writer.
 /// The copies read back.
 fn read_back(ring: &ID3D12Resource, reads: &[(u64, u64, PathBuf, Option<[u32; 5]>)]) -> usize {
-    let Some(host) = crate::host::host() else { return 0 };
+    let Some(host) = crate::host::host() else {
+        return 0;
+    };
     let mut saver = lock(&SAVER);
     if saver.is_none() {
         let list = host.new_closed_list().ok();
-        let staging = buffer(D3D12_HEAP_TYPE_READBACK, STAGING, D3D12_RESOURCE_STATE_COPY_DEST);
+        let staging = buffer(
+            D3D12_HEAP_TYPE_READBACK,
+            STAGING,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        );
         if let (Some(list), Some(staging)) = (list, staging) {
             *saver = Some(Saver { list, staging });
         }
@@ -1505,7 +1784,15 @@ fn read_back(ring: &ID3D12Resource, reads: &[(u64, u64, PathBuf, Option<[u32; 5]
             used = used.next_multiple_of(ALIGN) + reads[end].1;
             end += 1;
         }
-        let own = (end == i).then(|| buffer(D3D12_HEAP_TYPE_READBACK, reads[i].1, D3D12_RESOURCE_STATE_COPY_DEST)).flatten();
+        let own = (end == i)
+            .then(|| {
+                buffer(
+                    D3D12_HEAP_TYPE_READBACK,
+                    reads[i].1,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                )
+            })
+            .flatten();
         if end == i {
             end = i + 1;
             if own.is_none() {
@@ -1527,12 +1814,18 @@ fn read_back(ring: &ID3D12Resource, reads: &[(u64, u64, PathBuf, Option<[u32; 5]
         s.list.close();
         host.execute(&[&s.list]);
         let mut data = std::ptr::null_mut();
-        let range = D3D12_RANGE { Begin: 0, End: offset as usize };
+        let range = D3D12_RANGE {
+            Begin: 0,
+            End: offset as usize,
+        };
         // SAFETY: the list was waited for; the mapping spans its copies.
         if unsafe { into.Map(0, Some(&range), Some(&mut data)) }.is_ok() && !data.is_null() {
             for (r, &o) in reads[i..end].iter().zip(&at) {
                 // SAFETY: inside the mapped range.
-                let bytes = unsafe { std::slice::from_raw_parts(data.cast::<u8>().add(o as usize), r.1 as usize) }.to_vec();
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(data.cast::<u8>().add(o as usize), r.1 as usize)
+                }
+                .to_vec();
                 send(Job::Write(r.2.clone(), r.3, bytes));
                 done += 1;
             }
@@ -1575,7 +1868,13 @@ fn constant_files(folder: &Path, f: &Frame) {
 /// The index's text for `frames`. `valid`: for the ring, whether a copy at
 /// a stream position is still there; `dropped`: for the toggle, the frames
 /// (at recording) whose copies were dropped.
-fn index_text(frames: &[Frame], kind: &str, why: &str, valid: Option<&dyn Fn(u64) -> bool>, dropped: &[u64]) -> String {
+fn index_text(
+    frames: &[Frame],
+    kind: &str,
+    why: &str,
+    valid: Option<&dyn Fn(u64) -> bool>,
+    dropped: &[u64],
+) -> String {
     use std::fmt::Write;
     let mut t = String::new();
     if !kind.is_empty() {
@@ -1620,7 +1919,8 @@ fn index_text(frames: &[Frame], kind: &str, why: &str, valid: Option<&dyn Fn(u64
         } else if there {
             format!("f{}-{tail}", e.frame)
         } else {
-            "- lost (overwritten in the ring, or recorded for continuous recording that had ended)".to_owned()
+            "- lost (overwritten in the ring, or recorded for continuous recording that had ended)"
+                .to_owned()
         }
     };
     for f in frames {
@@ -1629,7 +1929,11 @@ fn index_text(frames: &[Frame], kind: &str, why: &str, valid: Option<&dyn Fn(u64
             t,
             "frame {} flips {} present {} host-present {}",
             f.frame,
-            if flips.is_empty() { "-".to_owned() } else { flips.join(",") },
+            if flips.is_empty() {
+                "-".to_owned()
+            } else {
+                flips.join(",")
+            },
             f.present.map_or("-".to_owned(), |o| o.to_string()),
             f.host_present.map_or("-".to_owned(), |o| o.to_string()),
         );
@@ -1639,13 +1943,25 @@ fn index_text(frames: &[Frame], kind: &str, why: &str, valid: Option<&dyn Fn(u64
             let _ = writeln!(
                 t,
                 "exec {} frame {} submission {} list-in-submission {} list {} pos {} recorded-at-frame {} program {} what {}",
-                e.id, e.frame, e.submission, e.in_submission, e.list, e.pos, e.record_frame, e.program, e.what
+                e.id,
+                e.frame,
+                e.submission,
+                e.in_submission,
+                e.list,
+                e.pos,
+                e.record_frame,
+                e.program,
+                e.what
             );
             for c in &e.copies {
                 let file = match &c.outcome {
                     Outcome::Copied(d) => {
                         let n = name(e, d, c.tail(e.id));
-                        if n.starts_with('-') { n } else { format!("file {n}") }
+                        if n.starts_with('-') {
+                            n
+                        } else {
+                            format!("file {n}")
+                        }
                     }
                     Outcome::Same(x, p) => format!("same-as exec {x} place {p}"),
                     Outcome::Refused(why) => format!("refused {why}"),
@@ -1684,8 +2000,16 @@ fn index_text(frames: &[Frame], kind: &str, why: &str, valid: Option<&dyn Fn(u64
                     c.address,
                     c.size,
                     c.view,
-                    if c.bind.is_empty() { "- (not readable)".to_owned() } else { format!("f{}-e{}-c{k}-bind.bin", e.frame, e.id) },
-                    if c.submit.is_some() { format!("f{}-e{}-c{k}-submit.bin", e.frame, e.id) } else { "- (not readable)".to_owned() },
+                    if c.bind.is_empty() {
+                        "- (not readable)".to_owned()
+                    } else {
+                        format!("f{}-e{}-c{k}-bind.bin", e.frame, e.id)
+                    },
+                    if c.submit.is_some() {
+                        format!("f{}-e{}-c{k}-submit.bin", e.frame, e.id)
+                    } else {
+                        "- (not readable)".to_owned()
+                    },
                 );
             }
         }
@@ -1721,8 +2045,19 @@ fn toggle_on(c: &Config, frame: u64) {
     let made = with_alloc(|a| {
         let want = (c.pool / c.chunk).max(2) as usize;
         while a.chunks.len() < want {
-            match buffer(D3D12_HEAP_TYPE_READBACK, c.chunk, D3D12_RESOURCE_STATE_COPY_DEST) {
-                Some(buffer) => a.chunks.push(Chunk { buffer, used: 0, busy: false, sealed: None, writing: false, entries: Vec::new() }),
+            match buffer(
+                D3D12_HEAP_TYPE_READBACK,
+                c.chunk,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            ) {
+                Some(buffer) => a.chunks.push(Chunk {
+                    buffer,
+                    used: 0,
+                    busy: false,
+                    sealed: None,
+                    writing: false,
+                    entries: Vec::new(),
+                }),
                 None => break,
             }
         }
@@ -1736,9 +2071,22 @@ fn toggle_on(c: &Config, frame: u64) {
         return;
     }
     SESSION_WRITTEN.store(0, Relaxed);
-    let header = index_text(&[], "continuous recording", &format!("from frame {first}"), None, &[]);
-    send(Job::Write(folder.join("index.txt"), None, header.into_bytes()));
-    *lock(&SESSION) = Some(Session { folder: folder.clone(), first });
+    let header = index_text(
+        &[],
+        "continuous recording",
+        &format!("from frame {first}"),
+        None,
+        &[],
+    );
+    send(Job::Write(
+        folder.join("index.txt"),
+        None,
+        header.into_bytes(),
+    ));
+    *lock(&SESSION) = Some(Session {
+        folder: folder.clone(),
+        first,
+    });
     // Writer started before any chunk is sealed.
     let _ = writer();
     TOGGLE.store(true, Relaxed);
@@ -1770,7 +2118,9 @@ fn toggle_off(frame: u64, why: &str) {
 /// The toggle's frames up to `upto`, all of whose lists were submitted: their
 /// lines appended to the session's index, their constants written.
 fn close_toggle_frames(upto: u64) {
-    let Some(folder) = session_folder() else { return };
+    let Some(folder) = session_folder() else {
+        return;
+    };
     let closing: Vec<Frame> = {
         let mut frames = lock(&FRAMES);
         let n = frames.toggle.iter().take_while(|f| f.frame <= upto).count();
@@ -1842,7 +2192,10 @@ pub(crate) fn rows(list: &ID3D12GraphicsCommandList, texture: &ID3D12Resource, f
     let Some(bpp) = bytes_per_texel(format) else {
         if !r.said {
             r.said = true;
-            tracing::warn!(format, "pass recorder: the flash detector does not read this presented format; it is off");
+            tracing::warn!(
+                format,
+                "pass recorder: the flash detector does not read this presented format; it is off"
+            );
         }
         return false;
     };
@@ -1857,13 +2210,32 @@ pub(crate) fn rows(list: &ID3D12GraphicsCommandList, texture: &ID3D12Resource, f
         Some(at) => at,
         None => {
             // A new slot, or one too small made again.
-            let room = if r.slots.len() < SLOTS { Some(r.slots.len()) } else { r.slots.iter().position(|s| !s.pending) };
+            let room = if r.slots.len() < SLOTS {
+                Some(r.slots.len())
+            } else {
+                r.slots.iter().position(|s| !s.pending)
+            };
             let Some(room) = room else {
                 add(at::ROWS_BUSY, 1);
                 return false;
             };
-            let Some(buffer) = buffer(D3D12_HEAP_TYPE_READBACK, bytes, D3D12_RESOURCE_STATE_COPY_DEST) else { return false };
-            let slot = Slot { buffer, bytes, frame, ordinal: 0, pending: false, width, format, stride };
+            let Some(buffer) = buffer(
+                D3D12_HEAP_TYPE_READBACK,
+                bytes,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            ) else {
+                return false;
+            };
+            let slot = Slot {
+                buffer,
+                bytes,
+                frame,
+                ordinal: 0,
+                pending: false,
+                width,
+                format,
+                stride,
+            };
             if room == r.slots.len() {
                 r.slots.push(slot);
             } else {
@@ -1873,7 +2245,8 @@ pub(crate) fn rows(list: &ID3D12GraphicsCommandList, texture: &ID3D12Resource, f
         }
     };
     let s = &mut r.slots[at];
-    (s.frame, s.ordinal, s.pending, s.width, s.format, s.stride) = (frame, 0, true, width, format, stride);
+    (s.frame, s.ordinal, s.pending, s.width, s.format, s.stride) =
+        (frame, 0, true, width, format, stride);
     for i in 0..FLASH_ROWS {
         let y = (2 * i + 1) * height / (2 * FLASH_ROWS);
         let to = D3D12_TEXTURE_COPY_LOCATION {
@@ -1897,9 +2270,18 @@ pub(crate) fn rows(list: &ID3D12GraphicsCommandList, texture: &ID3D12Resource, f
             // SAFETY: as above.
             pResource: unsafe { std::mem::transmute_copy(texture) },
             Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                SubresourceIndex: 0,
+            },
         };
-        let row = D3D12_BOX { left: 0, top: y, front: 0, right: width, bottom: y + 1, back: 1 };
+        let row = D3D12_BOX {
+            left: 0,
+            top: y,
+            front: 0,
+            right: width,
+            bottom: y + 1,
+            back: 1,
+        };
         // SAFETY: an open list; the texture in the copy source state; the
         // row inside it and the slot's range.
         unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, Some(&row)) };
@@ -1919,13 +2301,21 @@ pub(crate) fn rows_sent(recorded: bool, flown: u64) {
     if let Some(r) = guard.as_mut()
         && let Some(at) = r.last.take()
     {
-        r.slots[at].ordinal = if flown != 0 { flown } else { crate::host::started().max(1) };
+        r.slots[at].ordinal = if flown != 0 {
+            flown
+        } else {
+            crate::host::started().max(1)
+        };
     }
 }
 
 /// A 16-bit float.
 fn half(h: u16) -> f32 {
-    let (sign, exp, man) = (u32::from(h >> 15), u32::from((h >> 10) & 0x1f), u32::from(h & 0x3ff));
+    let (sign, exp, man) = (
+        u32::from(h >> 15),
+        u32::from((h >> 10) & 0x1f),
+        u32::from(h & 0x3ff),
+    );
     let magnitude = match exp {
         0 => man as f32 / 1024.0 / 16384.0,
         31 => f32::INFINITY,
@@ -1936,8 +2326,12 @@ fn half(h: u16) -> f32 {
 
 fn luma(format: u32, p: &[u8]) -> f32 {
     match format {
-        28 | 29 => (0.2126 * f32::from(p[0]) + 0.7152 * f32::from(p[1]) + 0.0722 * f32::from(p[2])) / 255.0,
-        87 | 91 => (0.2126 * f32::from(p[2]) + 0.7152 * f32::from(p[1]) + 0.0722 * f32::from(p[0])) / 255.0,
+        28 | 29 => {
+            (0.2126 * f32::from(p[0]) + 0.7152 * f32::from(p[1]) + 0.0722 * f32::from(p[2])) / 255.0
+        }
+        87 | 91 => {
+            (0.2126 * f32::from(p[2]) + 0.7152 * f32::from(p[1]) + 0.0722 * f32::from(p[0])) / 255.0
+        }
         24 => {
             let v = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
             let ch = |s: u32| ((v >> s) & 0x3ff) as f32 / 1023.0;
@@ -1958,12 +2352,21 @@ fn flash_poll() -> Option<(u64, u32, f32)> {
     let mut guard = lock(&ROWS);
     let r = guard.as_mut()?;
     let mut read: Vec<(u64, Vec<f32>)> = Vec::new();
-    for s in r.slots.iter_mut().filter(|s| s.pending && s.ordinal != 0 && s.ordinal <= finished) {
+    for s in r
+        .slots
+        .iter_mut()
+        .filter(|s| s.pending && s.ordinal != 0 && s.ordinal <= finished)
+    {
         s.pending = false;
-        let Some(bpp) = bytes_per_texel(s.format) else { continue };
+        let Some(bpp) = bytes_per_texel(s.format) else {
+            continue;
+        };
         let mut data = std::ptr::null_mut();
         let len = s.stride * u64::from(FLASH_ROWS);
-        let range = D3D12_RANGE { Begin: 0, End: len as usize };
+        let range = D3D12_RANGE {
+            Begin: 0,
+            End: len as usize,
+        };
         // SAFETY: the copy has run; the mapping spans the rows.
         if unsafe { s.buffer.Map(0, Some(&range), Some(&mut data)) }.is_err() || data.is_null() {
             continue;
@@ -1984,12 +2387,21 @@ fn flash_poll() -> Option<(u64, u32, f32)> {
         }
         // SAFETY: mapped above; nothing written.
         unsafe { s.buffer.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 })) };
-        read.push((s.frame, sums.iter().zip(&counts).map(|(s, &n)| s / n.max(1) as f32).collect()));
+        read.push((
+            s.frame,
+            sums.iter()
+                .zip(&counts)
+                .map(|(s, &n)| s / n.max(1) as f32)
+                .collect(),
+        ));
     }
     read.sort_by_key(|r| r.0);
     let mut found = None;
     for (frame, means) in read {
-        if r.history.back().is_some_and(|h| h.0 + 1 != frame || h.1.len() != means.len()) {
+        if r.history
+            .back()
+            .is_some_and(|h| h.0 + 1 != frame || h.1.len() != means.len())
+        {
             r.history.clear();
         }
         r.history.push_back((frame, means));
@@ -2003,7 +2415,11 @@ fn flash_poll() -> Option<(u64, u32, f32)> {
         let mut blocks = 0;
         let mut best = 0f32;
         for i in 0..b.len() {
-            let (d1, d2, d3) = ((b[i] - a[i]).abs(), (b[i] - cc[i]).abs(), (a[i] - cc[i]).abs());
+            let (d1, d2, d3) = (
+                (b[i] - a[i]).abs(),
+                (b[i] - cc[i]).abs(),
+                (a[i] - cc[i]).abs(),
+            );
             if d3 < AGREE {
                 let score = d1.min(d2);
                 best = best.max(score);
@@ -2032,7 +2448,13 @@ pub(crate) fn line(frames: f64) {
     }
     let n: Vec<u64> = COUNTS.iter().map(|c| c.swap(0, Relaxed)).collect();
     let f = |i: usize| n[i] as f64 / frames;
-    let waiting: u64 = with_alloc(|a| a.chunks.iter().filter(|ch| ch.busy && ch.sealed.is_some()).map(|ch| ch.used).sum());
+    let waiting: u64 = with_alloc(|a| {
+        a.chunks
+            .iter()
+            .filter(|ch| ch.busy && ch.sealed.is_some())
+            .map(|ch| ch.used)
+            .sum()
+    });
     tracing::debug!(
         "  pass recorder, per frame: {:.1} watched executions, {:.1} in full, {:.1} counted only; texture copies {:.1} \
          ({:.1} MiB), refused {:.2} at the frame's cap, {:.2} for room, {:.2} while saving, {:.2} the list had no use of, {:.2} \

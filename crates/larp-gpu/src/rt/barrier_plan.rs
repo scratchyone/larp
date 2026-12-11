@@ -116,7 +116,10 @@ impl PoolWrites {
     /// earlier on the list may have read the array) and one whose range overlaps a range
     /// written since the last wait (the same top level twice in a call). The range is noted.
     pub(super) fn wait_before(&mut self, opt: bool, at: u64, len: u64) -> bool {
-        let overlaps = self.ranges.iter().any(|&(a, n)| at < a.saturating_add(n) && a < at.saturating_add(len));
+        let overlaps = self
+            .ranges
+            .iter()
+            .any(|&(a, n)| at < a.saturating_add(n) && a < at.saturating_add(len));
         let wait = !opt || !self.waited || overlaps;
         if wait {
             self.waited = true;
@@ -166,7 +169,12 @@ mod tests {
 
     #[derive(Debug)]
     enum Ev {
-        Work { name: &'static str, reads: Vec<R>, writes: Vec<R>, need: Need },
+        Work {
+            name: &'static str,
+            reads: Vec<R>,
+            writes: Vec<R>,
+            need: Need,
+        },
         Call(Vec<E>),
     }
 
@@ -201,7 +209,10 @@ mod tests {
     /// The events of one call, in `record_jobs`'s order; `reference` gives the earlier
     /// recording with the flag on in place of the plans.
     fn timeline(shape: Shape, opt: bool, reference: bool) -> Vec<Ev> {
-        let pools: Vec<R> = (0..shape.tops.max(1) as u32).map(R::Pool).chain([R::Pool(100)]).collect();
+        let pools: Vec<R> = (0..shape.tops.max(1) as u32)
+            .map(R::Pool)
+            .chain([R::Pool(100)])
+            .collect();
         let shadows: Vec<R> = (0..shape.copies.max(1) as u32).map(R::Shadow).collect();
         let mut ev = vec![Ev::Work {
             name: "earlier on the list",
@@ -213,7 +224,12 @@ mod tests {
         if shape.decode {
             // (It reads the title's packed indices or quantised positions, which no shader
             // writes.)
-            ev.push(Ev::Work { name: "decode", reads: vec![], writes: vec![R::Input(input)], need: Need::None });
+            ev.push(Ev::Work {
+                name: "decode",
+                reads: vec![],
+                writes: vec![R::Input(input)],
+                need: Need::None,
+            });
             input += 1;
         }
         let mut writes = PoolWrites::default();
@@ -255,7 +271,10 @@ mod tests {
         }
         ev.push(Ev::Work {
             name: "builds",
-            reads: (0..inputs).map(R::Input).chain([R::Vertices, R::Dest]).collect(),
+            reads: (0..inputs)
+                .map(R::Input)
+                .chain([R::Vertices, R::Dest])
+                .collect(),
             writes: built,
             need: Need::Builds,
         });
@@ -276,11 +295,20 @@ mod tests {
         }
         if shape.post {
             for c in 0..shape.copies as u32 {
-                ev.push(Ev::Work { name: "sizes", reads: vec![R::Post], writes: vec![R::Shadow(c)], need: Need::Copies });
+                ev.push(Ev::Work {
+                    name: "sizes",
+                    reads: vec![R::Post],
+                    writes: vec![R::Shadow(c)],
+                    need: Need::Copies,
+                });
             }
         }
         let copies = if shape.post { shape.copies } else { 0 };
-        let tail = if reference { Some(vec![Bar::AllUav]) } else { sizes_tail(opt, copies) };
+        let tail = if reference {
+            Some(vec![Bar::AllUav])
+        } else {
+            sizes_tail(opt, copies)
+        };
         if let Some(call) = tail {
             ev.push(plan(call));
         }
@@ -343,18 +371,25 @@ mod tests {
                         }
                     }
                 }
-                Ev::Work { name, reads, writes, need } => {
+                Ev::Work {
+                    name,
+                    reads,
+                    writes,
+                    need,
+                } => {
                     match need {
                         Need::Builds => {
                             for r in reads {
                                 if let R::Input(k) = r
                                     && inputs[*k] != "NON_PIXEL_SHADER_RESOURCE"
                                 {
-                                    problems.push(format!("builds read input {k} in {}", inputs[*k]));
+                                    problems
+                                        .push(format!("builds read input {k} in {}", inputs[*k]));
                                 }
                             }
                             if writes.contains(&R::Post) && post != "UNORDERED_ACCESS" {
-                                problems.push(format!("builds write the post-build buffer in {post}"));
+                                problems
+                                    .push(format!("builds write the post-build buffer in {post}"));
                             }
                         }
                         Need::Copies if post != "COPY_SOURCE" => {
@@ -363,10 +398,24 @@ mod tests {
                         _ => {}
                     }
                     for (j, earlier) in ev[..i].iter().enumerate() {
-                        let Ev::Work { name: before, reads: r0, writes: w0, .. } = earlier else { continue };
+                        let Ev::Work {
+                            name: before,
+                            reads: r0,
+                            writes: w0,
+                            ..
+                        } = earlier
+                        else {
+                            continue;
+                        };
                         let mut hazards = Vec::new();
                         for &w in w0 {
-                            hazards.extend(reads.iter().chain(writes).filter(|&&x| conflicts(w, x)).copied());
+                            hazards.extend(
+                                reads
+                                    .iter()
+                                    .chain(writes)
+                                    .filter(|&&x| conflicts(w, x))
+                                    .copied(),
+                            );
                         }
                         for &r in r0 {
                             hazards.extend(writes.iter().filter(|&&x| conflicts(r, x)).copied());
@@ -399,7 +448,14 @@ mod tests {
                     for positions in [false, true] {
                         for post in [false, true] {
                             for copies in [0, 2] {
-                                all.push(Shape { decode, tops, same, positions, post, copies });
+                                all.push(Shape {
+                                    decode,
+                                    tops,
+                                    same,
+                                    positions,
+                                    post,
+                                    copies,
+                                });
                             }
                         }
                     }
@@ -429,7 +485,14 @@ mod tests {
 
     #[test]
     fn the_check_finds_a_missing_wait() {
-        let shape = Shape { decode: false, tops: 1, same: false, positions: true, post: true, copies: 0 };
+        let shape = Shape {
+            decode: false,
+            tops: 1,
+            same: false,
+            positions: true,
+            post: true,
+            copies: 0,
+        };
         let mut ev = timeline(shape, true, false);
         // The wait behind the builds, with the transition kept.
         let at = ev
@@ -438,13 +501,30 @@ mod tests {
             .unwrap();
         ev[at] = Ev::Call(vec![E::Plan(Bar::PostOut)]);
         let problems = check(&ev);
-        assert!(problems.iter().any(|p| p.contains("builds -> after the call") && p.contains("Dest")), "{problems:?}");
-        assert!(problems.iter().any(|p| p.contains("positions -> after the call")), "{problems:?}");
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.contains("builds -> after the call") && p.contains("Dest")),
+            "{problems:?}"
+        );
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.contains("positions -> after the call")),
+            "{problems:?}"
+        );
     }
 
     #[test]
     fn the_check_finds_overlapping_arrays_left_unordered() {
-        let shape = Shape { decode: false, tops: 2, same: true, positions: false, post: false, copies: 0 };
+        let shape = Shape {
+            decode: false,
+            tops: 2,
+            same: true,
+            positions: false,
+            post: false,
+            copies: 0,
+        };
         let mut ev = timeline(shape, true, false);
         let second = ev
             .iter()
@@ -454,15 +534,30 @@ mod tests {
             .nth(1)
             .expect("a second wait on the pool for the same array");
         ev.remove(second);
-        assert!(check(&ev).iter().any(|p| p.contains("instances -> instances on Pool(0)")));
+        assert!(
+            check(&ev)
+                .iter()
+                .any(|p| p.contains("instances -> instances on Pool(0)"))
+        );
     }
 
     #[test]
     fn the_check_finds_a_transition_from_the_wrong_state() {
-        let shape = Shape { decode: true, tops: 0, same: false, positions: false, post: true, copies: 1 };
+        let shape = Shape {
+            decode: true,
+            tops: 0,
+            same: false,
+            positions: false,
+            post: true,
+            copies: 1,
+        };
         let mut ev = timeline(shape, true, false);
         ev.insert(ev.len() - 1, plan(vec![Bar::PostOut]));
-        assert!(check(&ev).iter().any(|p| p.contains("PostOut from COPY_SOURCE")));
+        assert!(
+            check(&ev)
+                .iter()
+                .any(|p| p.contains("PostOut from COPY_SOURCE"))
+        );
     }
 
     #[test]
@@ -476,10 +571,16 @@ mod tests {
 
     #[test]
     fn the_flag_off_is_the_recording_before_the_flag() {
-        assert_eq!(before_builds(false, 2, true), vec![inputs_ready(2), vec![Bar::AllUav, Bar::PostIn]]);
+        assert_eq!(
+            before_builds(false, 2, true),
+            vec![inputs_ready(2), vec![Bar::AllUav, Bar::PostIn]]
+        );
         assert_eq!(before_builds(false, 0, false), vec![vec![Bar::AllUav]]);
         assert_eq!(after_builds(false, true), vec![Bar::AllUav]);
-        assert_eq!(sizes_head(false, true), Some(vec![Bar::PostOut, Bar::AllUav]));
+        assert_eq!(
+            sizes_head(false, true),
+            Some(vec![Bar::PostOut, Bar::AllUav])
+        );
         assert_eq!(sizes_head(false, false), None);
         assert_eq!(sizes_tail(false, 0), Some(vec![Bar::AllUav]));
         let mut w = PoolWrites::default();
@@ -489,21 +590,65 @@ mod tests {
     #[test]
     fn typical_calls_record_fewer_barrier_calls() {
         // A top level, no compaction: 5 calls before (pool, inputs, before, after, tail).
-        let tlas = Shape { decode: false, tops: 1, same: false, positions: false, post: false, copies: 0 };
-        assert_eq!((calls(&timeline(tlas, true, true)), calls(&timeline(tlas, true, false))), (5, 3));
+        let tlas = Shape {
+            decode: false,
+            tops: 1,
+            same: false,
+            positions: false,
+            post: false,
+            copies: 0,
+        };
+        assert_eq!(
+            (
+                calls(&timeline(tlas, true, true)),
+                calls(&timeline(tlas, true, false))
+            ),
+            (5, 3)
+        );
         // Bottom-level builds with compaction sizes copied out: 4 calls to 3.
-        let blas = Shape { decode: false, tops: 0, same: false, positions: true, post: true, copies: 3 };
-        assert_eq!((calls(&timeline(blas, true, true)), calls(&timeline(blas, true, false))), (4, 3));
+        let blas = Shape {
+            decode: false,
+            tops: 0,
+            same: false,
+            positions: true,
+            post: true,
+            copies: 3,
+        };
+        assert_eq!(
+            (
+                calls(&timeline(blas, true, true)),
+                calls(&timeline(blas, true, false))
+            ),
+            (4, 3)
+        );
         // Packed inputs decoded, compaction asked but no size given back: 5 calls to 2.
-        let packed = Shape { decode: true, tops: 0, same: false, positions: true, post: true, copies: 0 };
-        assert_eq!((calls(&timeline(packed, true, true)), calls(&timeline(packed, true, false))), (5, 2));
+        let packed = Shape {
+            decode: true,
+            tops: 0,
+            same: false,
+            positions: true,
+            post: true,
+            copies: 0,
+        };
+        assert_eq!(
+            (
+                calls(&timeline(packed, true, true)),
+                calls(&timeline(packed, true, false))
+            ),
+            (5, 2)
+        );
     }
 
     #[test]
     fn the_opt_plans_merge_what_was_split() {
         assert_eq!(
             before_builds(true, 2, true),
-            vec![vec![Bar::AllUav, Bar::InputRead(0), Bar::InputRead(1), Bar::PostIn]]
+            vec![vec![
+                Bar::AllUav,
+                Bar::InputRead(0),
+                Bar::InputRead(1),
+                Bar::PostIn
+            ]]
         );
         assert_eq!(after_builds(true, true), vec![Bar::AllUav, Bar::PostOut]);
         assert_eq!(after_builds(true, false), vec![Bar::AllUav]);
@@ -515,13 +660,19 @@ mod tests {
     #[test]
     fn pool_waits_only_for_the_first_pass_and_overlaps() {
         let mut w = PoolWrites::default();
-        assert!(w.wait_before(true, 0, 256), "the first pass waits on earlier readers");
+        assert!(
+            w.wait_before(true, 0, 256),
+            "the first pass waits on earlier readers"
+        );
         assert!(!w.wait_before(true, 256, 256), "disjoint");
         assert!(!w.wait_before(true, 1024, 64), "disjoint");
         assert!(w.wait_before(true, 300, 8), "overlaps the second");
         // The wait ordered everything before it: only the range since then counts.
         assert!(!w.wait_before(true, 0, 256));
-        assert!(w.wait_before(true, 304, 4), "overlaps the range noted at the last wait");
+        assert!(
+            w.wait_before(true, 304, 4),
+            "overlaps the range noted at the last wait"
+        );
     }
 
     #[test]
@@ -531,6 +682,9 @@ mod tests {
         assert!(!w.wait_before(true, 128, 64));
         assert!(!w.wait_before(true, 0, 64));
         assert!(w.wait_before(true, 127, 1));
-        assert!(!w.wait_before(true, u64::MAX - 8, 16), "no overflow at the top");
+        assert!(
+            !w.wait_before(true, u64::MAX - 8, 16),
+            "no overflow at the top"
+        );
     }
 }

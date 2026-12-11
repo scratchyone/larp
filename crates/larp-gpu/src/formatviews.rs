@@ -55,7 +55,11 @@ pub(crate) fn casts_for(format: u32, flags: u32, samples: u32, title: &[u32]) ->
     const DEPTH: u32 = 0x2;
     const UNORDERED: u32 = 0x4;
     let mut casts: Vec<u32> = if flags & UNORDERED != 0 && flags & DEPTH == 0 && samples <= 1 {
-        CASTS.iter().filter(|c| c.0 == format).map(|c| c.1).collect()
+        CASTS
+            .iter()
+            .filter(|c| c.0 == format)
+            .map(|c| c.1)
+            .collect()
     } else {
         Vec::new()
     };
@@ -185,9 +189,17 @@ pub(crate) fn report(frames: f64) {
         at(N::LeftNotCastable),
         copies,
         both,
-        if programs.is_empty() { "none".into() } else { programs.join(", ") },
+        if programs.is_empty() {
+            "none".into()
+        } else {
+            programs.join(", ")
+        },
         at(N::OtherFamily),
-        if same.is_empty() { "none".into() } else { same.join(", ") },
+        if same.is_empty() {
+            "none".into()
+        } else {
+            same.join(", ")
+        },
         at(N::SameFamilyOther),
         at(N::TitleLists),
     );

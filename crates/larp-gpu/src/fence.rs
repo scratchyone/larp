@@ -3,8 +3,8 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::c_void;
-use std::sync::{Condvar, Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex, OnceLock};
 
 use crate::object::{self, FENCE, HRESULT, Iid, Object, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
@@ -81,7 +81,9 @@ struct AddressWait {
 }
 
 fn address_wait() -> &'static AddressWait {
-    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetModuleHandleW, GetProcAddress, LoadLibraryW,
+    };
 
     static API: OnceLock<AddressWait> = OnceLock::new();
     API.get_or_init(|| {
@@ -94,7 +96,10 @@ fn address_wait() -> &'static AddressWait {
                 module = LoadLibraryW(name.as_ptr());
             }
             if module.is_null() {
-                return AddressWait { wake: None, wait: None };
+                return AddressWait {
+                    wake: None,
+                    wait: None,
+                };
             }
             type Procedure = unsafe extern "system" fn() -> isize;
             AddressWait {
@@ -121,7 +126,12 @@ pub(crate) fn wake_address(addr: *const c_void) {
 /// `addr` and `cmp` must be valid, readable, and properly aligned for `size`
 /// bytes for the full duration of the call, and `size` must be one of the
 /// widths accepted by `WaitOnAddress` (1, 2, 4, or 8 bytes).
-pub unsafe fn wait_on_address(addr: *const c_void, cmp: *const c_void, size: usize, timeout_ms: u32) -> bool {
+pub unsafe fn wait_on_address(
+    addr: *const c_void,
+    cmp: *const c_void,
+    size: usize,
+    timeout_ms: u32,
+) -> bool {
     if let Some(wait) = address_wait().wait {
         // SAFETY: the caller passes live equally sized values.
         unsafe { wait(addr, cmp, size, timeout_ms) != 0 }
@@ -417,8 +427,14 @@ mod tests {
     #[test]
     fn null_event_returns_immediately_when_value_already_reached() {
         let f = TestFence::new(5);
-        assert_eq!(set_event_on_completion(f.ptr(), 5, std::ptr::null_mut()), S_OK);
-        assert_eq!(set_event_on_completion(f.ptr(), 3, std::ptr::null_mut()), S_OK);
+        assert_eq!(
+            set_event_on_completion(f.ptr(), 5, std::ptr::null_mut()),
+            S_OK
+        );
+        assert_eq!(
+            set_event_on_completion(f.ptr(), 3, std::ptr::null_mut()),
+            S_OK
+        );
     }
 
     #[test]
@@ -505,7 +521,10 @@ mod tests {
         assert_eq!(unsafe { WaitForSingleObject(ev_later, 0) }, WAIT_TIMEOUT);
 
         set(f.ptr(), 4);
-        assert_eq!(unsafe { WaitForSingleObject(ev_later, 1000) }, WAIT_OBJECT_0);
+        assert_eq!(
+            unsafe { WaitForSingleObject(ev_later, 1000) },
+            WAIT_OBJECT_0
+        );
 
         unsafe {
             CloseHandle(ev_already);
@@ -519,7 +538,10 @@ mod tests {
         use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
         let mut out: This = std::ptr::null_mut();
-        assert_eq!(create(std::ptr::null_mut(), 10, 0, &FENCE_IIDS[0], &mut out), S_OK);
+        assert_eq!(
+            create(std::ptr::null_mut(), 10, 0, &FENCE_IIDS[0], &mut out),
+            S_OK
+        );
         // SAFETY: manual-reset Win32 event.
         let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
         assert!(!event.is_null());
@@ -539,7 +561,9 @@ mod tests {
     fn set_and_set_event_on_completion_race_never_loses_wakeup() {
         use std::sync::{Arc, Barrier};
         use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
-        use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
+        use windows_sys::Win32::System::Threading::{
+            CreateEventW, ResetEvent, WaitForSingleObject,
+        };
 
         struct OwnedFence(This);
         // SAFETY: `Fence` is thread-safe (`AtomicU64` + `Mutex`).
@@ -553,7 +577,10 @@ mod tests {
 
         const ITERS: u64 = 5_000;
         let mut out: This = std::ptr::null_mut();
-        assert_eq!(create(std::ptr::null_mut(), 0, 0, &FENCE_IIDS[0], &mut out), S_OK);
+        assert_eq!(
+            create(std::ptr::null_mut(), 0, 0, &FENCE_IIDS[0], &mut out),
+            S_OK
+        );
         let f = Arc::new(OwnedFence(out));
         // SAFETY: creating a manual-reset Win32 event.
         let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
@@ -580,7 +607,10 @@ mod tests {
             assert_eq!(set_event_on_completion(f.0, target, event), S_OK);
             // SAFETY: valid event handle; must become signaled promptly with zero lost wakeups.
             let waited = unsafe { WaitForSingleObject(event, 5_000) };
-            assert_eq!(waited, WAIT_OBJECT_0, "lost fence wakeup at target {target}");
+            assert_eq!(
+                waited, WAIT_OBJECT_0,
+                "lost fence wakeup at target {target}"
+            );
             done_step.wait();
         }
 
@@ -596,7 +626,10 @@ mod tests {
         use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
         let mut out: This = std::ptr::null_mut();
-        assert_eq!(create(std::ptr::null_mut(), 0, 0, &FENCE_IIDS[0], &mut out), S_OK);
+        assert_eq!(
+            create(std::ptr::null_mut(), 0, 0, &FENCE_IIDS[0], &mut out),
+            S_OK
+        );
         // SAFETY: manual-reset Win32 event.
         let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
         assert!(!event.is_null());

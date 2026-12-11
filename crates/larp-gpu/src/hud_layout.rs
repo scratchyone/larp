@@ -16,7 +16,10 @@ pub fn live() -> bool {
 }
 
 pub fn set_active_virtual_size(stage: (u32, u32)) {
-    ACTIVE_STAGE.store(u64::from(stage.0) | u64::from(stage.1) << 32, Ordering::Release);
+    ACTIVE_STAGE.store(
+        u64::from(stage.0) | u64::from(stage.1) << 32,
+        Ordering::Release,
+    );
 }
 
 pub fn active_virtual_size() -> Option<(u32, u32)> {
@@ -29,7 +32,11 @@ pub fn ask_placement(value: f64) {
 }
 
 pub fn ask_scale(value: f64) {
-    let value = if value.is_finite() { value.clamp(0.5, 1.5) as f32 } else { 1.0 };
+    let value = if value.is_finite() {
+        value.clamp(0.5, 1.5) as f32
+    } else {
+        1.0
+    };
     SCALE.store(value.to_bits(), Ordering::Relaxed);
 }
 
@@ -92,11 +99,17 @@ pub(crate) fn viewport(
     original: windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT,
     minimap: bool,
 ) -> Option<windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT> {
-    if !active() { return None; }
+    if !active() {
+        return None;
+    }
     let &(width, height) = larp_core::NATIVE_OUTPUT.get()?;
     let (stage_width, stage_height) = virtual_size((width, height), false, 1.0)?;
     let ratio = (height as f32 * stage_width as f32) / (width as f32 * stage_height as f32);
-    let scale = if minimap { f32::from_bits(SCALE.load(Ordering::Relaxed)) } else { 1.0 };
+    let scale = if minimap {
+        f32::from_bits(SCALE.load(Ordering::Relaxed))
+    } else {
+        1.0
+    };
     let edges = minimap && EDGES.load(Ordering::Relaxed);
     virtual_size((width, height), edges, scale)?;
     let left = if edges { 0.0 } else { 1920.0 * (1.0 - ratio) };
@@ -108,7 +121,6 @@ pub(crate) fn viewport(
         ..original
     })
 }
-
 
 #[cfg(test)]
 mod tests {

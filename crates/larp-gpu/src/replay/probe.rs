@@ -16,6 +16,11 @@
 //!   their frame into `dump/<frame>/` ([`super::card::DumpSink`]: `.bin`,
 //!   `.meta`, `.json` with the format), for heatmaps of a frame's
 //!   intermediate targets and to tell a piece's class.
+//! - `LARP_REPLAY_DUMP_EACH=<kind[:address],...>` (`texture,twin,placed`,
+//!   `*`): at each checkpoint, the pieces of those kinds whose bytes
+//!   changed since the checkpoint before are written raw into
+//!   `dump/<frame>/s<index>/`, so a frame's targets can be stepped through
+//!   submission by submission (the first checkpoint dumps every one).
 //! - `LARP_REPLAY_CUT=<seq>:<k>[,<seq>:<k>...]`: the list whose reset is
 //!   record `seq` plays only its first `k` work calls (draws, dispatches,
 //!   copies, clears, resolves, memory writes); after the first submission
@@ -112,19 +117,29 @@ fn is_list(t: u8) -> bool {
 }
 
 fn is_work(t: u8, slot: u16) -> bool {
-    WORK.iter().any(|&(old, newer)| slot == if t == rec::T_LIST { old } else { newer })
+    WORK.iter()
+        .any(|&(old, newer)| slot == if t == rec::T_LIST { old } else { newer })
 }
 
 fn is_reset(t: u8, slot: u16) -> bool {
-    matches!((t, slot), (rec::T_LIST, 10 | 137) | (rec::T_NEWER_LIST, 10 | 139))
+    matches!(
+        (t, slot),
+        (rec::T_LIST, 10 | 137) | (rec::T_NEWER_LIST, 10 | 139)
+    )
 }
 
 fn is_execute(t: u8, slot: u16) -> bool {
-    matches!((t, slot), (rec::T_QUEUE, 10 | 33) | (rec::T_NEWER_QUEUE, 12 | 35))
+    matches!(
+        (t, slot),
+        (rec::T_QUEUE, 10 | 33) | (rec::T_NEWER_QUEUE, 12 | 35)
+    )
 }
 
 fn this_of(r: &Record<'_>) -> u64 {
-    r.payload.get(..8).and_then(|b| b.try_into().ok()).map_or(0, u64::from_le_bytes)
+    r.payload
+        .get(..8)
+        .and_then(|b| b.try_into().ok())
+        .map_or(0, u64::from_le_bytes)
 }
 
 /// A recorded bytes argument as a slice (the copy `Rd` keeps lives as long
@@ -171,7 +186,11 @@ fn pix(r: &Record<'_>) -> Option<Option<String>> {
 pub(crate) fn parse_frames(text: &str) -> anyhow::Result<Vec<(u64, u64)>> {
     let mut out = Vec::new();
     for part in text.split(',').map(str::trim).filter(|p| !p.is_empty()) {
-        let n = |s: &str| s.trim().parse::<u64>().map_err(|_| anyhow::anyhow!("replay probe: bad frame {s:?}"));
+        let n = |s: &str| {
+            s.trim()
+                .parse::<u64>()
+                .map_err(|_| anyhow::anyhow!("replay probe: bad frame {s:?}"))
+        };
         out.push(match part.split_once(':') {
             Some((a, b)) => (n(a)?, n(b)?),
             None => {
@@ -187,9 +206,17 @@ pub(crate) fn parse_frames(text: &str) -> anyhow::Result<Vec<(u64, u64)>> {
 pub(crate) fn parse_cuts(text: &str) -> anyhow::Result<HashMap<u64, u32>> {
     let mut out = HashMap::new();
     for part in text.split(',').map(str::trim).filter(|p| !p.is_empty()) {
-        let (s, k) = part.split_once(':').ok_or_else(|| anyhow::anyhow!("replay probe: cut {part:?} is not seq:k"))?;
-        let s = s.trim().parse().map_err(|_| anyhow::anyhow!("replay probe: cut {part:?}: bad seq"))?;
-        let k = k.trim().parse().map_err(|_| anyhow::anyhow!("replay probe: cut {part:?}: bad count"))?;
+        let (s, k) = part
+            .split_once(':')
+            .ok_or_else(|| anyhow::anyhow!("replay probe: cut {part:?} is not seq:k"))?;
+        let s = s
+            .trim()
+            .parse()
+            .map_err(|_| anyhow::anyhow!("replay probe: cut {part:?}: bad seq"))?;
+        let k = k
+            .trim()
+            .parse()
+            .map_err(|_| anyhow::anyhow!("replay probe: cut {part:?}: bad count"))?;
         out.insert(s, k);
     }
     Ok(out)
@@ -205,7 +232,12 @@ pub(crate) fn parse_keys(text: &str) -> anyhow::Result<BTreeMap<u64, BTreeSet<Ke
         }
         let f: Vec<&str> = line.split('\t').collect();
         if f[0].parse::<u64>().is_err() {
-            anyhow::ensure!(i == 0, "replay probe: key line {}: bad frame {:?}", i + 1, f[0]);
+            anyhow::ensure!(
+                i == 0,
+                "replay probe: key line {}: bad frame {:?}",
+                i + 1,
+                f[0]
+            );
             continue;
         }
         let f: Vec<&str> = match f.len() {
@@ -221,7 +253,9 @@ pub(crate) fn parse_keys(text: &str) -> anyhow::Result<BTreeMap<u64, BTreeSet<Ke
             sub: f[3].parse().map_err(|_| bad())?,
             variant: hex(f[4]).map_err(|_| bad())?,
         };
-        out.entry(f[0].parse().map_err(|_| bad())?).or_default().insert(key);
+        out.entry(f[0].parse().map_err(|_| bad())?)
+            .or_default()
+            .insert(key);
     }
     Ok(out)
 }
@@ -241,7 +275,13 @@ impl Probe {
         dump: BTreeMap<u64, BTreeSet<Key>>,
         cuts: HashMap<u64, u32>,
     ) -> Probe {
-        Probe { checkpoints, keys, dump, cuts, ..Probe::default() }
+        Probe {
+            checkpoints,
+            keys,
+            dump,
+            cuts,
+            ..Probe::default()
+        }
     }
 
     fn on(&self) -> bool {
@@ -249,7 +289,9 @@ impl Probe {
     }
 
     fn checkpointed(&self, frame: u64) -> bool {
-        self.checkpoints.iter().any(|&(a, b)| (a..b).contains(&frame))
+        self.checkpoints
+            .iter()
+            .any(|&(a, b)| (a..b).contains(&frame))
     }
 
     /// A record about to play: `true` when it must not.
@@ -264,7 +306,14 @@ impl Probe {
             let this = this_of(r);
             if is_reset(r.table, r.slot) {
                 let cut = self.cuts.get(&r.seq).copied();
-                self.lists.insert(this, ListState { reset_seq: r.seq, cut, ..ListState::default() });
+                self.lists.insert(
+                    this,
+                    ListState {
+                        reset_seq: r.seq,
+                        cut,
+                        ..ListState::default()
+                    },
+                );
                 return false;
             }
             let list = self.lists.entry(this).or_default();
@@ -302,7 +351,11 @@ impl Probe {
                     (a, self.lists.get(&a).cloned().unwrap_or_default())
                 })
                 .collect();
-            self.pending = Some(Submission { seq: r.seq, queue, lists });
+            self.pending = Some(Submission {
+                seq: r.seq,
+                queue,
+                lists,
+            });
         }
         false
     }
@@ -310,7 +363,9 @@ impl Probe {
     /// The submission [`Probe::skip`] last saw has played in `frame`: its
     /// line for `submissions.tsv` (probed frames only) and what to take.
     pub(crate) fn after_submission(&mut self, frame: u64) -> (Option<String>, After) {
-        let Some(s) = self.pending.take() else { return (None, After::Nothing) };
+        let Some(s) = self.pending.take() else {
+            return (None, After::Nothing);
+        };
         let index = match self.at {
             Some((f, i)) if f == frame => i + 1,
             _ => 0,
@@ -326,12 +381,21 @@ impl Probe {
             .map(|(a, l)| {
                 let mut x = format!("{a:#x}@{}:{}:{}", l.reset_seq, l.work, l.passes.join("|"));
                 if let Some(k) = l.cut {
-                    x.push_str(&format!(" cut {k} skipped {} at {}", l.skipped, l.cut_at.as_deref().unwrap_or("-")));
+                    x.push_str(&format!(
+                        " cut {k} skipped {} at {}",
+                        l.skipped,
+                        l.cut_at.as_deref().unwrap_or("-")
+                    ));
                 }
                 x
             })
             .collect();
-        let line = format!("{frame}\t{index}\t{}\t{:#x}\t{}\n", s.seq, s.queue, lists.join(" ; "));
+        let line = format!(
+            "{frame}\t{index}\t{}\t{:#x}\t{}\n",
+            s.seq,
+            s.queue,
+            lists.join(" ; ")
+        );
         if cut {
             self.done = true;
             return (Some(line), After::Checkpoint(frame, "cut".into()));
@@ -351,7 +415,8 @@ impl Probe {
 
 /// Whether `keys` holds a piece of `key`'s resource (any subresource).
 fn same_resource(keys: &BTreeSet<Key>, key: &Key) -> bool {
-    keys.iter().any(|k| k.kind == key.kind && k.address == key.address && k.variant == key.variant)
+    keys.iter()
+        .any(|k| k.kind == key.kind && k.address == key.address && k.variant == key.variant)
 }
 
 /// A sink that reads and hashes only some pieces.
@@ -366,7 +431,11 @@ impl Sink for Only<'_> {
     }
 
     fn put(&mut self, key: &Key, meta: &[u8], bytes: &[u8]) -> anyhow::Result<()> {
-        if self.keys.is_none_or(|k| k.contains(key)) { self.inner.put(key, meta, bytes) } else { Ok(()) }
+        if self.keys.is_none_or(|k| k.contains(key)) {
+            self.inner.put(key, meta, bytes)
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -374,6 +443,11 @@ struct Active {
     probe: Probe,
     out: PathBuf,
     failed: bool,
+    /// `LARP_REPLAY_DUMP_EACH=<kind[:address],...>`: at each checkpoint,
+    /// the wanted pieces whose bytes changed since the checkpoint before.
+    each: Vec<super::card::Wanted>,
+    /// Each piece's data hash at the last checkpoint.
+    last: BTreeMap<Key, [u8; 32]>,
 }
 
 static ACTIVE: Mutex<Option<Active>> = Mutex::new(None);
@@ -383,17 +457,25 @@ fn active() -> std::sync::MutexGuard<'static, Option<Active>> {
 }
 
 fn read_keys(var: &str) -> anyhow::Result<Option<BTreeMap<u64, BTreeSet<Key>>>> {
-    let Some(p) = std::env::var_os(var) else { return Ok(None) };
-    let text = std::fs::read_to_string(&p).map_err(|e| anyhow::anyhow!("{var}={}: {e}", Path::new(&p).display()))?;
+    let Some(p) = std::env::var_os(var) else {
+        return Ok(None);
+    };
+    let text = std::fs::read_to_string(&p)
+        .map_err(|e| anyhow::anyhow!("{var}={}: {e}", Path::new(&p).display()))?;
     Ok(Some(parse_keys(&text)?))
 }
 
 /// Before the player runs: the probes the environment asks for, writing
 /// into `out` (the play's output folder).
 pub fn start(out: &Path) -> anyhow::Result<()> {
-    let checkpoints = std::env::var("LARP_REPLAY_CHECKPOINTS").map(|t| parse_frames(&t)).unwrap_or(Ok(Vec::new()))?;
-    let cuts = std::env::var("LARP_REPLAY_CUT").map(|t| parse_cuts(&t)).unwrap_or(Ok(HashMap::new()))?;
-    let keys = read_keys("LARP_REPLAY_CHECKPOINT_KEYS")?.map(|m| m.into_values().flatten().collect());
+    let checkpoints = std::env::var("LARP_REPLAY_CHECKPOINTS")
+        .map(|t| parse_frames(&t))
+        .unwrap_or(Ok(Vec::new()))?;
+    let cuts = std::env::var("LARP_REPLAY_CUT")
+        .map(|t| parse_cuts(&t))
+        .unwrap_or(Ok(HashMap::new()))?;
+    let keys =
+        read_keys("LARP_REPLAY_CHECKPOINT_KEYS")?.map(|m| m.into_values().flatten().collect());
     let dump = read_keys("LARP_REPLAY_DUMP")?.unwrap_or_default();
     let probe = Probe::new(checkpoints, keys, dump, cuts);
     if !probe.on() && probe.dump.is_empty() {
@@ -412,7 +494,17 @@ pub fn start(out: &Path) -> anyhow::Result<()> {
         dumps = probe.dump.values().map(BTreeSet::len).sum::<usize>(),
         "replay probe: on"
     );
-    *active() = Some(Active { probe, out: out.to_path_buf(), failed: false });
+    let each = match std::env::var("LARP_REPLAY_DUMP_EACH") {
+        Ok(t) => super::card::parse_wanted(&t)?,
+        Err(_) => Vec::new(),
+    };
+    *active() = Some(Active {
+        probe,
+        out: out.to_path_buf(),
+        failed: false,
+        each,
+        last: BTreeMap::new(),
+    });
     Ok(())
 }
 
@@ -422,7 +514,10 @@ pub(crate) fn skip(r: &Record<'_>) -> bool {
 }
 
 fn append(path: &Path, text: &str) -> anyhow::Result<()> {
-    let mut f = std::fs::OpenOptions::new().append(true).create(true).open(path)?;
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(path)?;
     f.write_all(text.as_bytes())?;
     Ok(())
 }
@@ -458,8 +553,39 @@ pub(crate) fn after_submission() {
         }
         if let After::Checkpoint(frame, checkpoint) = after {
             let mut hashes = HashSink::default();
-            super::card::snapshot(&mut Only { inner: &mut hashes, keys: a.probe.wanted_keys() })?;
-            append(&a.out.join("checkpoints.tsv"), &super::oracle::lines(&entries(&hashes, frame, &checkpoint)))?;
+            if a.each.is_empty() {
+                super::card::snapshot(&mut Only {
+                    inner: &mut hashes,
+                    keys: a.probe.wanted_keys(),
+                })?;
+            } else {
+                let mut changed = Changed {
+                    hashes: &mut hashes,
+                    last: &a.last,
+                    wanted: &a.each,
+                    folder: a.out.join("dump").join(frame.to_string()).join(&checkpoint),
+                    written: 0,
+                };
+                super::card::snapshot(&mut Only {
+                    inner: &mut changed,
+                    keys: a.probe.wanted_keys(),
+                })?;
+                tracing::info!(
+                    frame,
+                    checkpoint,
+                    changed = changed.written,
+                    "replay probe: changed pieces dumped"
+                );
+                a.last = hashes
+                    .hashes
+                    .iter()
+                    .map(|(k, (_, data, _))| (*k, *data))
+                    .collect();
+            }
+            append(
+                &a.out.join("checkpoints.tsv"),
+                &super::oracle::lines(&entries(&hashes, frame, &checkpoint)),
+            )?;
             if a.probe.done() {
                 tracing::info!(frame, "replay probe: the cut is taken; nothing more plays");
             }
@@ -477,16 +603,60 @@ pub(crate) fn after_submission() {
 pub(crate) fn presented(frame: u64) {
     let mut guard = active();
     let Some(a) = guard.as_mut() else { return };
-    let Some(keys) = a.probe.dump.remove(&frame) else { return };
+    let Some(keys) = a.probe.dump.remove(&frame) else {
+        return;
+    };
     let mut none = Discard;
     let mut dump = super::card::DumpSink {
         inner: &mut none,
         folder: a.out.join("dump").join(frame.to_string()),
-        wanted: vec![super::card::Wanted { kind: None, address: None }],
+        wanted: vec![super::card::Wanted {
+            kind: None,
+            address: None,
+        }],
     };
-    match super::card::snapshot(&mut DumpOnly { inner: &mut dump, keys: &keys }) {
+    match super::card::snapshot(&mut DumpOnly {
+        inner: &mut dump,
+        keys: &keys,
+    }) {
         Ok(()) => tracing::info!(frame, pieces = keys.len(), "replay probe: pieces dumped"),
-        Err(e) => tracing::warn!(frame, error = %e, "replay probe: the frame's pieces were not dumped"),
+        Err(e) => {
+            tracing::warn!(frame, error = %e, "replay probe: the frame's pieces were not dumped")
+        }
+    }
+}
+
+/// Hashes every piece into `hashes` and writes the wanted ones whose bytes
+/// differ from `last` raw into `folder` (as [`super::card::DumpSink`]).
+struct Changed<'a> {
+    hashes: &'a mut HashSink,
+    last: &'a BTreeMap<Key, [u8; 32]>,
+    wanted: &'a [super::card::Wanted],
+    folder: PathBuf,
+    written: usize,
+}
+
+impl Sink for Changed<'_> {
+    fn put(&mut self, key: &Key, meta: &[u8], bytes: &[u8]) -> anyhow::Result<()> {
+        self.hashes.put(key, meta, bytes)?;
+        let wanted = self.wanted.iter().any(|w| {
+            w.kind.is_none_or(|k| k == key.kind) && w.address.is_none_or(|a| a == key.address)
+        });
+        let now = self.hashes.hashes.get(key).map(|(_, data, _)| *data);
+        if wanted && self.last.get(key).copied() != now {
+            let mut none = Discard;
+            let mut dump = super::card::DumpSink {
+                inner: &mut none,
+                folder: self.folder.clone(),
+                wanted: vec![super::card::Wanted {
+                    kind: None,
+                    address: None,
+                }],
+            };
+            dump.put(key, meta, bytes)?;
+            self.written += 1;
+        }
+        Ok(())
     }
 }
 
@@ -511,7 +681,11 @@ impl Sink for DumpOnly<'_, '_> {
     }
 
     fn put(&mut self, key: &Key, meta: &[u8], bytes: &[u8]) -> anyhow::Result<()> {
-        if self.keys.contains(key) { self.inner.put(key, meta, bytes) } else { Ok(()) }
+        if self.keys.contains(key) {
+            self.inner.put(key, meta, bytes)
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -551,11 +725,21 @@ mod tests {
         p
     }
 
-    fn run(probe: &mut Probe, records: &[(u64, u8, u16, Vec<u8>)], frame: u64) -> (Vec<bool>, Vec<(Option<String>, After)>) {
+    fn run(
+        probe: &mut Probe,
+        records: &[(u64, u8, u16, Vec<u8>)],
+        frame: u64,
+    ) -> (Vec<bool>, Vec<(Option<String>, After)>) {
         let mut skips = Vec::new();
         let mut afters = Vec::new();
         for (seq, table, slot, payload) in records {
-            let r = Record { seq: *seq, thread: 0, table: *table, slot: *slot, payload };
+            let r = Record {
+                seq: *seq,
+                thread: 0,
+                table: *table,
+                slot: *slot,
+                payload,
+            };
             let s = probe.skip(&r);
             skips.push(s);
             if !s && is_execute(*table, *slot) {
@@ -585,21 +769,34 @@ mod tests {
 
     #[test]
     fn checkpoints_follow_each_submission_of_the_asked_frames() {
-        let mut p = Probe::new(parse_frames("5").unwrap(), None, BTreeMap::new(), HashMap::new());
+        let mut p = Probe::new(
+            parse_frames("5").unwrap(),
+            None,
+            BTreeMap::new(),
+            HashMap::new(),
+        );
         let (skips, afters) = run(&mut p, &frame_records(), 5);
         assert!(skips.iter().all(|s| !s));
         assert_eq!(afters.len(), 2);
         assert_eq!(afters[0].1, After::Checkpoint(5, "s0000".into()));
         assert_eq!(afters[1].1, After::Checkpoint(5, "s0001".into()));
         let line = afters[0].0.as_deref().unwrap();
-        assert!(line.starts_with("5\t0\t9\t0xc0\t0xa0@1:3:Shadows|\n"), "{line:?}");
+        assert!(
+            line.starts_with("5\t0\t9\t0xc0\t0xa0@1:3:Shadows|\n"),
+            "{line:?}"
+        );
         let line = afters[1].0.as_deref().unwrap();
         assert!(line.starts_with("5\t1\t12\t0xc0\t0xb0@10:1:\n"), "{line:?}");
     }
 
     #[test]
     fn other_frames_are_left_alone() {
-        let mut p = Probe::new(parse_frames("6:8").unwrap(), None, BTreeMap::new(), HashMap::new());
+        let mut p = Probe::new(
+            parse_frames("6:8").unwrap(),
+            None,
+            BTreeMap::new(),
+            HashMap::new(),
+        );
         let (_, afters) = run(&mut p, &frame_records(), 5);
         assert!(afters.iter().all(|a| *a == (None, After::Nothing)));
         let mut off = Probe::default();
@@ -609,13 +806,29 @@ mod tests {
 
     #[test]
     fn a_cut_plays_k_work_calls_then_stops_after_its_submission() {
-        let mut p = Probe::new(Vec::new(), None, BTreeMap::new(), parse_cuts("1:1").unwrap());
+        let mut p = Probe::new(
+            Vec::new(),
+            None,
+            BTreeMap::new(),
+            parse_cuts("1:1").unwrap(),
+        );
         let (skips, afters) = run(&mut p, &frame_records(), 5);
         // seq 3 plays (work 1), 4 and 6 are past the cut; state calls play.
-        assert_eq!(&skips[..8], &[false, false, false, true, false, true, false, false]);
+        assert_eq!(
+            &skips[..8],
+            &[false, false, false, true, false, true, false, false]
+        );
         assert_eq!(afters.len(), 1);
         assert_eq!(afters[0].1, After::Checkpoint(5, "cut".into()));
-        assert!(afters[0].0.as_deref().unwrap().contains("cut 1 skipped 2 at Shadows"), "{:?}", afters[0].0);
+        assert!(
+            afters[0]
+                .0
+                .as_deref()
+                .unwrap()
+                .contains("cut 1 skipped 2 at Shadows"),
+            "{:?}",
+            afters[0].0
+        );
         // Everything after the cut's submission is skipped.
         assert!(skips[9..].iter().all(|&s| s));
     }
@@ -624,11 +837,30 @@ mod tests {
     fn specs_parse() {
         assert_eq!(parse_frames("7, 9:11").unwrap(), vec![(7, 8), (9, 11)]);
         assert!(parse_frames("x").is_err());
-        assert_eq!(parse_cuts("10:0,12:5").unwrap(), HashMap::from([(10, 0), (12, 5)]));
+        assert_eq!(
+            parse_cuts("10:0,12:5").unwrap(),
+            HashMap::from([(10, 0), (12, 5)])
+        );
         assert!(parse_cuts("10").is_err());
         let keys = parse_keys("frame\tcheckpoint\tkind\taddress\tsub\tvariant\n8\ts0003\t1\t0x2000\t0\t0x1f\n9\t2\t0x40\t1\t0x0\n").unwrap();
-        assert_eq!(keys[&8].iter().next().unwrap(), &Key { kind: 1, address: 0x2000, sub: 0, variant: 0x1f });
-        assert_eq!(keys[&9].iter().next().unwrap(), &Key { kind: 2, address: 0x40, sub: 1, variant: 0 });
+        assert_eq!(
+            keys[&8].iter().next().unwrap(),
+            &Key {
+                kind: 1,
+                address: 0x2000,
+                sub: 0,
+                variant: 0x1f
+            }
+        );
+        assert_eq!(
+            keys[&9].iter().next().unwrap(),
+            &Key {
+                kind: 2,
+                address: 0x40,
+                sub: 1,
+                variant: 0
+            }
+        );
         assert!(parse_keys("8\t1\t0x2000\n").is_err());
     }
 }

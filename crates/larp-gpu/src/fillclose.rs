@@ -63,7 +63,13 @@ pub(crate) struct AtClose {
 impl AtClose {
     /// Whether a fill of `len` bytes from `src` (made by `from`) is held for
     /// the close, then held; else it stays a step of the submission.
-    pub(crate) fn hold(&mut self, dst: usize, src: usize, len: usize, from: crate::host::StepFrom) -> bool {
+    pub(crate) fn hold(
+        &mut self,
+        dst: usize,
+        src: usize,
+        len: usize,
+        from: crate::host::StepFrom,
+    ) -> bool {
         if from != crate::host::StepFrom::FillTable {
             return false;
         }
@@ -99,10 +105,17 @@ impl AtClose {
             {
                 let offset = self.kept.len();
                 self.kept.resize(offset + len, 0);
-                crate::host::copy_mapped(self.kept[offset..].as_mut_ptr(), src as *const u8, len, false);
+                crate::host::copy_mapped(
+                    self.kept[offset..].as_mut_ptr(),
+                    src as *const u8,
+                    len,
+                    false,
+                );
                 // SAFETY: `dst` is `len` bytes of the list's scratch memory,
                 // which it holds until its reset; `kept` is ours.
-                unsafe { std::ptr::copy_nonoverlapping(self.kept[offset..].as_ptr(), dst as *mut u8, len) };
+                unsafe {
+                    std::ptr::copy_nonoverlapping(self.kept[offset..].as_ptr(), dst as *mut u8, len)
+                };
                 self.copied.push((src, len, offset));
             }
             #[cfg(not(feature = "diagnostics"))]
@@ -111,7 +124,14 @@ impl AtClose {
             crate::safecopy::count_step(crate::host::StepFrom::FillTable, read.how(), len);
             drop(read);
             #[cfg(feature = "diagnostics")]
-            add(if closed { at::DONE_BYTES } else { at::LEFT_BYTES }, len as u64);
+            add(
+                if closed {
+                    at::DONE_BYTES
+                } else {
+                    at::LEFT_BYTES
+                },
+                len as u64,
+            );
         }
         #[cfg(feature = "diagnostics")]
         {

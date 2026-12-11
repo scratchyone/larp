@@ -54,10 +54,12 @@ use std::sync::{Arc, OnceLock, RwLock};
 
 use larp_shader::emit::sites::{RTAS_VIEWS, SLOT_RT_COUNTS, SLOT_RTAS, USER_RTAS, is_rtas_slot};
 use larp_shader::emit::{
-    HostShader, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, StaticSampler, USER_DATA_SPACE,
-    USER_GROUP_BASE, UserData,
+    HostShader, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES,
+    StaticSampler, USER_DATA_SPACE, USER_GROUP_BASE, UserData,
 };
-use larp_shader::{Container, DxilProgram, FourCC, HwStage, NativeProgram, ResourceType, RootType, ShaderKind};
+use larp_shader::{
+    Container, DxilProgram, FourCC, HwStage, NativeProgram, ResourceType, RootType, ShaderKind,
+};
 
 /// The stages a replacement can be for, as the layer names them.
 const STAGES: [(&str, ShaderKind); 4] = [
@@ -215,7 +217,9 @@ impl Snapshot {
         let Some(stage) = STAGES.iter().find(|s| s.0 == stage).map(|s| s.0) else {
             return 0;
         };
-        ReplacementHash::parse(hash).and_then(|h| self.changed.get(&(h, stage)).copied()).unwrap_or(0)
+        ReplacementHash::parse(hash)
+            .and_then(|h| self.changed.get(&(h, stage)).copied())
+            .unwrap_or(0)
     }
 
     fn entry(&self, hash: &str, stage: &str) -> Option<&'static File> {
@@ -237,7 +241,11 @@ impl Snapshot {
 pub(crate) fn raygen_path(hash: &str) -> Option<PathBuf> {
     let file = current().entry(hash, "compute")?;
     let dir = file.path.parent()?.join("ser");
-    let dir = if larp_shader::emit::view_heap_limit() == (1 << 21) - 1 { dir.join("heap-2097152") } else { dir };
+    let dir = if larp_shader::emit::view_heap_limit() == (1 << 21) - 1 {
+        dir.join("heap-2097152")
+    } else {
+        dir
+    };
     Some(dir.join(format!("{hash}.raygen.dxil")))
 }
 
@@ -310,13 +318,20 @@ fn folder_identity(dir: &Path) -> [u8; 32] {
     };
     part(dir.as_os_str().as_encoded_bytes());
     for sub in ["", "heap-2097152", "nvidia-od", "nvidia-od/heap-2097152"] {
-        let at = if sub.is_empty() { dir.to_path_buf() } else { dir.join(sub) };
+        let at = if sub.is_empty() {
+            dir.to_path_buf()
+        } else {
+            dir.join(sub)
+        };
         let Ok(entries) = std::fs::read_dir(&at) else {
             part(format!("{sub}: none").as_bytes());
             continue;
         };
-        let mut names: Vec<_> =
-            entries.flatten().filter(|e| e.path().is_file()).map(|e| e.file_name()).collect();
+        let mut names: Vec<_> = entries
+            .flatten()
+            .filter(|e| e.path().is_file())
+            .map(|e| e.file_name())
+            .collect();
         names.sort();
         part(format!("{sub}: {}", names.len()).as_bytes());
         for name in names {
@@ -401,7 +416,9 @@ fn switched_off() -> bool {
 /// for a folder of that name, and `larp run` stopped at the start.)
 fn off_value(value: &str) -> bool {
     let value = value.trim();
-    ["0", "off", "none"].iter().any(|off| value.eq_ignore_ascii_case(off))
+    ["0", "off", "none"]
+        .iter()
+        .any(|off| value.eq_ignore_ascii_case(off))
 }
 
 /// The folder a `LARP_SHADER_REPLACE` value names, the spaces around it
@@ -411,7 +428,9 @@ fn off_value(value: &str) -> bool {
 /// (the default folders are looked for, as when it is unset).
 fn named_folder(value: &std::ffi::OsStr) -> Option<PathBuf> {
     match value.to_str() {
-        Some(text) => Some(text.trim()).filter(|t| !t.is_empty()).map(PathBuf::from),
+        Some(text) => Some(text.trim())
+            .filter(|t| !t.is_empty())
+            .map(PathBuf::from),
         None => Some(PathBuf::from(value)),
     }
 }
@@ -489,21 +508,28 @@ pub(crate) fn fingerprint() -> [u8; 32] {
     })
 }
 
-
 /// Active replacements that cannot be used with the wide descriptor heap.
 pub(super) fn missing_wide_variants() -> usize {
-    current().files.values().filter(|file| file.wide.is_none()).count()
+    current()
+        .files
+        .values()
+        .filter(|file| file.wide.is_none())
+        .count()
 }
 
 /// The replacements' folder: `LARP_SHADER_REPLACE` when set (and not
 /// [`switched_off`]), else the
 /// first that exists of [`candidates`].
 fn folder() -> Result<PathBuf, String> {
-    if let Some(dir) = std::env::var_os("LARP_SHADER_REPLACE").as_deref().and_then(named_folder) {
+    if let Some(dir) = std::env::var_os("LARP_SHADER_REPLACE")
+        .as_deref()
+        .and_then(named_folder)
+    {
         return Ok(dir);
     }
-    let exe = std::env::current_exe()
-        .map_err(|e| format!("no replacement shaders: the executable's folder is not known ({e})"))?;
+    let exe = std::env::current_exe().map_err(|e| {
+        format!("no replacement shaders: the executable's folder is not known ({e})")
+    })?;
     let at = exe.parent().unwrap_or(Path::new("."));
     let looked = candidates(at);
     let taken = first_folder(&looked).ok_or_else(|| {
@@ -537,7 +563,10 @@ fn folder() -> Result<PathBuf, String> {
 /// `--target` it is `target\<target>`, and a stale `shader-replace` left
 /// there must not win over the real one.
 fn candidates(at: &Path) -> Vec<PathBuf> {
-    let up = at.parent().filter(|d| d.file_name().is_some_and(|n| n.eq_ignore_ascii_case("target")));
+    let up = at.parent().filter(|d| {
+        d.file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case("target"))
+    });
     [Some(at), up, at.parent().and_then(Path::parent)]
         .into_iter()
         .flatten()
@@ -557,8 +586,11 @@ fn first_folder(looked: &[PathBuf]) -> Option<PathBuf> {
 /// taken stays [`first_folder`]'s, so a distribution's install is never
 /// overridden by whichever checkout the shell happens to be in.
 fn other_sets(taken: &Path, looked: &[PathBuf], cwd: Option<&Path>) -> Vec<PathBuf> {
-    let mut others: Vec<PathBuf> =
-        looked.iter().filter(|dir| dir.as_path() != taken && dir.is_dir()).cloned().collect();
+    let mut others: Vec<PathBuf> = looked
+        .iter()
+        .filter(|dir| dir.as_path() != taken && dir.is_dir())
+        .cloned()
+        .collect();
     let built = cwd
         .and_then(checkout_build_output)
         .filter(|built| built != taken && !others.contains(built));
@@ -583,16 +615,26 @@ fn read(
 ) -> Result<HashMap<(String, &'static str), File>, String> {
     let mut files = HashMap::new();
     let mut refused = 0u64;
-    let entries = std::fs::read_dir(dir)
-        .map_err(|e| format!("the replacement shaders' folder {} cannot be read: {e}", dir.display()))?;
-    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
+    let entries = std::fs::read_dir(dir).map_err(|e| {
+        format!(
+            "the replacement shaders' folder {} cannot be read: {e}",
+            dir.display()
+        )
+    })?;
+    let mut paths: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file())
+        .collect();
     paths.sort();
     // The names as this pass saw them, for the warning below (no second listing).
     let names = file_names(&paths);
-    let (declarations, paths): (Vec<PathBuf>, Vec<PathBuf>) =
-        paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "views"));
-    let (interfaces, paths): (Vec<PathBuf>, Vec<PathBuf>) =
-        paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "interface"));
+    let (declarations, paths): (Vec<PathBuf>, Vec<PathBuf>) = paths
+        .into_iter()
+        .partition(|p| p.extension().is_some_and(|e| e == "views"));
+    let (interfaces, paths): (Vec<PathBuf>, Vec<PathBuf>) = paths
+        .into_iter()
+        .partition(|p| p.extension().is_some_and(|e| e == "interface"));
     for path in paths {
         match load(&path) {
             Ok((key, file)) => {
@@ -606,7 +648,10 @@ fn read(
         }
     }
     for path in declarations {
-        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
         let declared = key(name, ".views").ok_or_else(|| {
             "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>.views".to_owned()
         });
@@ -628,8 +673,13 @@ fn read(
                 }
                 Err(why) => {
                     // The container was written to trace these views: without them it is not used.
-                    let name = files.remove(&key).map(|f| f.path.display().to_string()).unwrap_or_default();
-                    Err(format!("{why}; the replacement {name} beside it is not used"))
+                    let name = files
+                        .remove(&key)
+                        .map(|f| f.path.display().to_string())
+                        .unwrap_or_default();
+                    Err(format!(
+                        "{why}; the replacement {name} beside it is not used"
+                    ))
                 }
             }
         });
@@ -640,13 +690,22 @@ fn read(
         }
     }
     for path in interfaces {
-        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
         let declared = key(name, ".interface")
-            .ok_or_else(|| "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>.interface".to_owned())
+            .ok_or_else(|| {
+                "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>.interface"
+                    .to_owned()
+            })
             .and_then(|(hash, stage, _)| {
                 let key = (hash, stage);
                 if !files.contains_key(&key) {
-                    return Err(format!("an interface with no usable {}.{}.dxil beside it", key.0, key.1));
+                    return Err(format!(
+                        "an interface with no usable {}.{}.dxil beside it",
+                        key.0, key.1
+                    ));
                 }
                 let interface = read_interface(&path)?;
                 files.get_mut(&key).expect("checked above").interface = Some(interface);
@@ -706,8 +765,7 @@ fn compact(
     files
         .into_iter()
         .map(|((hash, stage), file)| {
-            let hash =
-                ReplacementHash::parse(&hash).expect("key() validated the replacement hash");
+            let hash = ReplacementHash::parse(&hash).expect("key() validated the replacement hash");
             ((hash, stage), file)
         })
         .collect()
@@ -727,9 +785,21 @@ fn attach_variants(
             .file_name()
             .expect("loaded from the folder")
             .to_owned();
-        file.wide =
-            load_variant(&dir.join("heap-2097152").join(&fname), file, "wide", refused, refusals).map(Box::new);
-        if let Some(mut od) = load_variant(&dir.join("nvidia-od").join(&fname), file, "-Od", refused, refusals) {
+        file.wide = load_variant(
+            &dir.join("heap-2097152").join(&fname),
+            file,
+            "wide",
+            refused,
+            refusals,
+        )
+        .map(Box::new);
+        if let Some(mut od) = load_variant(
+            &dir.join("nvidia-od").join(&fname),
+            file,
+            "-Od",
+            refused,
+            refusals,
+        ) {
             od.wide = load_variant(
                 &dir.join("nvidia-od").join("heap-2097152").join(&fname),
                 file,
@@ -745,12 +815,17 @@ fn attach_variants(
 
 /// The file names of `paths` (those that are not valid Unicode left out).
 fn file_names(paths: &[PathBuf]) -> Vec<String> {
-    paths.iter().filter_map(|p| p.file_name()?.to_str().map(str::to_owned)).collect()
+    paths
+        .iter()
+        .filter_map(|p| p.file_name()?.to_str().map(str::to_owned))
+        .collect()
 }
 
 /// Whether `name` is an HLSL source, by its extension in any case.
 fn is_hlsl(name: &str) -> bool {
-    Path::new(name).extension().is_some_and(|e| e.eq_ignore_ascii_case("hlsl"))
+    Path::new(name)
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("hlsl"))
 }
 
 /// Why a folder that gave no usable replacement deserves a warning: every
@@ -783,29 +858,55 @@ fn nothing_usable(usable: usize, names: &[String]) -> Option<String> {
 #[test]
 fn a_folder_of_sources_or_of_nothing_is_warned_about_and_a_usable_one_is_not() {
     let names = |list: &[&str]| list.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
-    let sources = names(&["002e93a6cc2aa355.compute.hlsl", "002e93a6cc2aa355.compute.views"]);
-    assert!(nothing_usable(0, &sources).is_some_and(|w| w.contains("1 HLSL sources") && w.contains("target\\shader-replace")));
-    assert!(nothing_usable(0, &names(&[])).is_some_and(|w| w.contains("no usable replacement in the folder")));
+    let sources = names(&[
+        "002e93a6cc2aa355.compute.hlsl",
+        "002e93a6cc2aa355.compute.views",
+    ]);
+    assert!(
+        nothing_usable(0, &sources)
+            .is_some_and(|w| w.contains("1 HLSL sources") && w.contains("target\\shader-replace"))
+    );
+    assert!(
+        nothing_usable(0, &names(&[]))
+            .is_some_and(|w| w.contains("no usable replacement in the folder"))
+    );
     assert_eq!(nothing_usable(85, &sources), None);
     // Any case of the extension.
-    assert!(nothing_usable(0, &names(&["002E93A6CC2AA355.COMPUTE.HLSL"])).is_some_and(|w| w.contains("1 HLSL sources")));
+    assert!(
+        nothing_usable(0, &names(&["002E93A6CC2AA355.COMPUTE.HLSL"]))
+            .is_some_and(|w| w.contains("1 HLSL sources"))
+    );
 }
 
 #[cfg(test)]
 #[test]
 fn a_folder_of_hlsl_sources_reads_as_nothing_usable_and_its_names_give_the_hint() {
-    let dir = std::env::temp_dir().join(format!("larp-shader-replace-sources-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "larp-shader-replace-sources-{}",
+        std::process::id()
+    ));
     std::fs::create_dir_all(&dir).unwrap();
-    for name in ["002e93a6cc2aa355.compute.hlsl", "02737aba304c298a.compute.HLSL", "002e93a6cc2aa355.compute.views"] {
+    for name in [
+        "002e93a6cc2aa355.compute.hlsl",
+        "02737aba304c298a.compute.HLSL",
+        "002e93a6cc2aa355.compute.views",
+    ] {
         std::fs::write(dir.join(name), b"// source, not a container").unwrap();
     }
     let files = read(&dir, &mut Vec::new()).expect("a readable folder");
-    let mut paths: Vec<PathBuf> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).collect();
+    let mut paths: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .collect();
     paths.sort();
     let warning = nothing_usable(files.len(), &file_names(&paths));
     std::fs::remove_dir_all(&dir).unwrap();
     assert!(files.is_empty());
-    assert!(warning.is_some_and(|w| w.contains("2 HLSL sources") && w.contains("target\\shader-replace")));
+    assert!(
+        warning
+            .is_some_and(|w| w.contains("2 HLSL sources") && w.contains("target\\shader-replace"))
+    );
 }
 
 /// The (hash, stage name, stage) a file of the folder is for, by its name:
@@ -814,7 +915,12 @@ fn key(name: &str, suffix: &str) -> Option<(String, &'static str, ShaderKind)> {
     name.strip_suffix(suffix)
         .and_then(|stem| stem.split_once('.'))
         .filter(|(hash, _)| ReplacementHash::parse(hash).is_some())
-        .and_then(|(hash, stage)| STAGES.iter().find(|s| s.0 == stage).map(|s| (hash.to_owned(), s.0, s.1)))
+        .and_then(|(hash, stage)| {
+            STAGES
+                .iter()
+                .find(|s| s.0 == stage)
+                .map(|s| (hash.to_owned(), s.0, s.1))
+        })
 }
 
 /// The structure views a `.views` file declares: one per line, `<k> <root
@@ -836,8 +942,12 @@ fn views(path: &Path) -> Result<(Vec<View>, bool), String> {
             heap = true;
             continue;
         }
-        let bad =
-            |what: &str| format!("line {}: {what} (a line is `<k> <root parameter> <dword>` [positions])", n + 1);
+        let bad = |what: &str| {
+            format!(
+                "line {}: {what} (a line is `<k> <root parameter> <dword>` [positions])",
+                n + 1
+            )
+        };
         let mut words: Vec<&str> = line.split_whitespace().collect();
         let positions = words.len() == 4 && words[3] == "positions";
         if positions {
@@ -852,16 +962,25 @@ fn views(path: &Path) -> Result<(Vec<View>, bool), String> {
             return Err(bad("not three numbers"));
         };
         if k >= u32::from(RTAS_VIEWS) {
-            return Err(bad(&format!("structure view {k}: there are {RTAS_VIEWS} (t{SLOT_RTAS}..)")));
+            return Err(bad(&format!(
+                "structure view {k}: there are {RTAS_VIEWS} (t{SLOT_RTAS}..)"
+            )));
         }
         let slot = u8::try_from(slot).map_err(|_| bad(&format!("root parameter {slot}")))?;
         if dword % 8 != 0 {
-            return Err(bad(&format!("dword {dword} is not the start of a descriptor (a multiple of 8)")));
+            return Err(bad(&format!(
+                "dword {dword} is not the start of a descriptor (a multiple of 8)"
+            )));
         }
         if views.iter().any(|v| u32::from(v.k) == k) {
             return Err(bad(&format!("structure view {k} declared twice")));
         }
-        views.push(View { k: k as u8, slot, dword, positions });
+        views.push(View {
+            k: k as u8,
+            slot,
+            dword,
+            positions,
+        });
     }
     if views.is_empty() {
         return Err("it declares no structure view".to_owned());
@@ -882,21 +1001,30 @@ fn read_interface(path: &Path) -> Result<Interface, String> {
         let words: Vec<&str> = line.split_whitespace().collect();
         match words.as_slice() {
             ["user", index, "group-base"] => {
-                let index = index.parse().map_err(|_| bad("not a decimal user-data dword"))?;
+                let index = index
+                    .parse()
+                    .map_err(|_| bad("not a decimal user-data dword"))?;
                 if f.group_base.replace(index).is_some() {
                     return Err(bad("the group base declared twice"));
                 }
             }
             ["strides"] => f.strides = true,
             ["sampler", at, w @ ..] if (4..=5).contains(&w.len()) => {
-                let at: usize = at.parse().map_err(|_| bad("not a decimal sampler number"))?;
+                let at: usize = at
+                    .parse()
+                    .map_err(|_| bad("not a decimal sampler number"))?;
                 if at != f.samplers.len() {
-                    return Err(bad(&format!("sampler {at} where s{} comes next", f.samplers.len())));
+                    return Err(bad(&format!(
+                        "sampler {at} where s{} comes next",
+                        f.samplers.len()
+                    )));
                 }
                 let compare = match w.get(4) {
                     None => false,
                     Some(&"compare") => true,
-                    Some(_) => return Err(bad("the word after the sampler's four is not `compare`")),
+                    Some(_) => {
+                        return Err(bad("the word after the sampler's four is not `compare`"));
+                    }
                 };
                 let mut words = [0u32; 4];
                 for (k, word) in w[..4].iter().enumerate() {
@@ -918,7 +1046,10 @@ fn read_interface(path: &Path) -> Result<Interface, String> {
 /// A file of the folder: its key (hash, stage) and contents, or why it is
 /// refused.
 fn load(path: &Path) -> Result<((String, &'static str), File), String> {
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
     let Some((hash, stage, kind)) = key(name, ".dxil") else {
         return Err(
             "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>.dxil (or .views, a declaration)".to_owned()
@@ -929,13 +1060,19 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
     if c.size != bytes.len() {
         return Err(format!("{} bytes, its container {}", bytes.len(), c.size));
     }
-    let part = c.part(FourCC::DXIL).ok_or("a container without a DXIL part")?;
-    let program = DxilProgram::parse(part.data).map_err(|e| format!("its DXIL part does not parse: {e}"))?;
+    let part = c
+        .part(FourCC::DXIL)
+        .ok_or("a container without a DXIL part")?;
+    let program =
+        DxilProgram::parse(part.data).map_err(|e| format!("its DXIL part does not parse: {e}"))?;
     if program.kind != kind {
         return Err(format!("a {:?} program, named {stage}", program.kind));
     }
     if c.part(FourCC::RTS0).is_some() {
-        return Err("it has a root signature of its own (RTS0); the host's is made from the translation".to_owned());
+        return Err(
+            "it has a root signature of its own (RTS0); the host's is made from the translation"
+                .to_owned(),
+        );
     }
     let bindings = bindings(&c)?;
     let digest = larp_shader::emit::container_digest(&bytes);
@@ -962,7 +1099,10 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
 /// records, each starting type, space, lower and upper register, from
 /// version 1 (24-byte records) then the resource kind and flags).
 fn bindings(c: &Container) -> Result<Vec<Binding>, String> {
-    let psv = c.part(FourCC::PSV0).ok_or("no PSV0 part: its bindings cannot be checked")?.data;
+    let psv = c
+        .part(FourCC::PSV0)
+        .ok_or("no PSV0 part: its bindings cannot be checked")?
+        .data;
     let word = |at: usize| {
         psv.get(at..at + 4)
             .map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")))
@@ -999,10 +1139,13 @@ fn bindings(c: &Container) -> Result<Vec<Binding>, String> {
 /// at `s<n> space0`. A structure binds only at a host structure's slot
 /// (`t<SLOT_RTAS + k>`), and nothing else does.
 fn declared(host: &HostShader, b: &Binding, register: u32) -> bool {
-    let root = |slots: &[u8]| b.space == ROOT_CBV_SPACE && u8::try_from(register).is_ok_and(|r| slots.contains(&r));
+    let root = |slots: &[u8]| {
+        b.space == ROOT_CBV_SPACE && u8::try_from(register).is_ok_and(|r| slots.contains(&r))
+    };
     match b.kind {
         2 => {
-            (b.space == USER_DATA_SPACE && register == 0 && host.user_data_dwords() > 0) || root(&host.root_cbvs)
+            (b.space == USER_DATA_SPACE && register == 0 && host.user_data_dwords() > 0)
+                || root(&host.root_cbvs)
         }
         4 => root(&host.root_srvs) && u8::try_from(register).is_ok_and(is_rtas_slot) == b.structure,
         7 => root(&host.root_uavs),
@@ -1020,7 +1163,8 @@ fn interface(host: &HostShader) -> String {
         .map(|u| format!("{}:{}/{:?}/{}", u.index, u.slot, u.root, u.dword))
         .collect::<Vec<_>>()
         .join(" ");
-    let (structures, raw): (Vec<u8>, Vec<u8>) = host.root_srvs.iter().partition(|&&s| is_rtas_slot(s));
+    let (structures, raw): (Vec<u8>, Vec<u8>) =
+        host.root_srvs.iter().partition(|&&s| is_rtas_slot(s));
     format!(
         "user data b0 space0 {} dwords [dword:root parameter/type/dword {user}]; root CBVs b space1 [{}]; raw SRVs t \
          space1 [{}]; structures t space1 [{}]; raw UAVs u space1 [{}]; immediate samplers s0..s{} space0",
@@ -1041,14 +1185,26 @@ fn views_text(views: &[View]) -> String {
     }
     let positions = |v: &View| {
         if v.positions {
-            format!("+positions(u{},u{})", crate::rt::SLOT_INSTANCES + v.k, crate::rt::SLOT_POOL)
+            format!(
+                "+positions(u{},u{})",
+                crate::rt::SLOT_INSTANCES + v.k,
+                crate::rt::SLOT_POOL
+            )
         } else {
             String::new()
         }
     };
     views
         .iter()
-        .map(|v| format!("t{}={}/{}{}", SLOT_RTAS + v.k, v.slot, v.dword, positions(v)))
+        .map(|v| {
+            format!(
+                "t{}={}/{}{}",
+                SLOT_RTAS + v.k,
+                v.slot,
+                v.dword,
+                positions(v)
+            )
+        })
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -1056,14 +1212,18 @@ fn views_text(views: &[View]) -> String {
 /// Whether a container binds the positions' pool (`u<SLOT_POOL> space1`).
 fn reads_positions(file: &File) -> bool {
     file.bindings.iter().any(|b| {
-        b.kind == 7 && b.space == ROOT_CBV_SPACE && (b.lower..=b.upper).contains(&u32::from(crate::rt::SLOT_POOL))
+        b.kind == 7
+            && b.space == ROOT_CBV_SPACE
+            && (b.lower..=b.upper).contains(&u32::from(crate::rt::SLOT_POOL))
     })
 }
 
 /// vkd3d-proton's hash of a shader (`vkd3d_shader_hash`, FNV-1 over the
 /// bytes): the name of its dumps (`VKD3D_SHADER_DUMP_PATH`).
 fn fnv1(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| h.wrapping_mul(0x0000_0100_0000_01b3) ^ u64::from(b))
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
+        h.wrapping_mul(0x0000_0100_0000_01b3) ^ u64::from(b)
+    })
 }
 
 /// `host` with the structure views `views` declared as the translation of a
@@ -1085,15 +1245,29 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
                 ));
             }
         } else {
-            let index = with.user_data.iter().map(|u| u.index + 1).max().unwrap_or(0);
-            with.user_data.push(UserData { index, slot: v.slot, root, dword: v.dword });
+            let index = with
+                .user_data
+                .iter()
+                .map(|u| u.index + 1)
+                .max()
+                .unwrap_or(0);
+            with.user_data.push(UserData {
+                index,
+                slot: v.slot,
+                root,
+                dword: v.dword,
+            });
         }
         let slot = SLOT_RTAS + v.k;
         if !with.root_srvs.contains(&slot) {
             with.root_srvs.push(slot);
         }
         if v.positions {
-            for slot in [crate::rt::SLOT_INSTANCES + v.k, crate::rt::SLOT_POOL, SLOT_RT_COUNTS] {
+            for slot in [
+                crate::rt::SLOT_INSTANCES + v.k,
+                crate::rt::SLOT_POOL,
+                SLOT_RT_COUNTS,
+            ] {
                 if !with.root_uavs.contains(&slot) {
                     with.root_uavs.push(slot);
                 }
@@ -1128,7 +1302,10 @@ fn nvidia_shadow_policy(
     if stage != "compute" || hash != "191ecaed66eea3b1" {
         return NvidiaShadowPolicy::UseO3;
     }
-    match env_override.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+    match env_override
+        .map(|v| v.trim().to_ascii_lowercase())
+        .as_deref()
+    {
         Some("1" | "o3" | "on") => return NvidiaShadowPolicy::UseO3,
         Some("od") => {
             return if has_od {
@@ -1195,7 +1372,10 @@ fn b8f3f797_replace_policy(
     if stage != "compute" || hash != "b8f3f7979d6bbc50" {
         return B8f3f797ReplacePolicy::Use;
     }
-    match env_override.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+    match env_override
+        .map(|v| v.trim().to_ascii_lowercase())
+        .as_deref()
+    {
         Some("1" | "on" | "force" | "true") => return B8f3f797ReplacePolicy::Use,
         Some("0" | "off" | "skip" | "false") => return B8f3f797ReplacePolicy::SkipByOverride,
         _ => {}
@@ -1215,7 +1395,12 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
 }
 
 /// [`apply`] with the files of `snap`.
-pub(crate) fn apply_in(snap: &Snapshot, hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
+pub(crate) fn apply_in(
+    snap: &Snapshot,
+    hash: &str,
+    stage: &str,
+    host: &mut HostShader,
+) -> Option<&'static Path> {
     let base = snap.entry(hash, stage)?;
     let o3_variant = pick_heap_variant(base);
     let od_variant = base.od.as_deref().and_then(pick_heap_variant);
@@ -1224,9 +1409,19 @@ pub(crate) fn apply_in(snap: &Snapshot, hash: &str, stage: &str, host: &mut Host
         let (ver, blackwell) = initialized_nvidia_shadow_info(crate::host::host_cell(), |h| {
             (h.nvidia_driver_version(), h.is_nvidia_blackwell())
         });
-        match nvidia_shadow_policy(hash, stage, env.as_deref(), ver, blackwell, od_variant.is_some()) {
+        match nvidia_shadow_policy(
+            hash,
+            stage,
+            env.as_deref(),
+            ver,
+            blackwell,
+            od_variant.is_some(),
+        ) {
             NvidiaShadowPolicy::SkipByOverride => {
-                tracing::warn!(hash, "shader replacement skipped by LARP_NVIDIA_SHADOW_REPLACE override");
+                tracing::warn!(
+                    hash,
+                    "shader replacement skipped by LARP_NVIDIA_SHADOW_REPLACE override"
+                );
                 return None;
             }
             NvidiaShadowPolicy::SkipMissingOd => {
@@ -1237,12 +1432,18 @@ pub(crate) fn apply_in(snap: &Snapshot, hash: &str, stage: &str, host: &mut Host
                         "shader replacement skipped on NVIDIA Blackwell 616-620 driver (nvidia-od sidecar missing; set LARP_NVIDIA_SHADOW_REPLACE=1 to force)"
                     );
                 } else {
-                    tracing::warn!(hash, "shader replacement skipped (nvidia-od sidecar missing)");
+                    tracing::warn!(
+                        hash,
+                        "shader replacement skipped (nvidia-od sidecar missing)"
+                    );
                 }
                 return None;
             }
             NvidiaShadowPolicy::UseOd => {
-                let driver = ver.map_or_else(|| "override".to_owned(), |v| format!("{}.{:02}", v / 100, v % 100));
+                let driver = ver.map_or_else(
+                    || "override".to_owned(),
+                    |v| format!("{}.{:02}", v / 100, v % 100),
+                );
                 tracing::info!(
                     hash,
                     driver = %driver,
@@ -1308,7 +1509,10 @@ pub(crate) fn apply_in(snap: &Snapshot, hash: &str, stage: &str, host: &mut Host
     });
     if let Some(b) = undeclared {
         REFUSED.fetch_add(1, Relaxed);
-        note_refusal(format!("{}: binds {b}, which the host does not declare for this program", file_name(&file.path)));
+        note_refusal(format!(
+            "{}: binds {b}, which the host does not declare for this program",
+            file_name(&file.path)
+        ));
         tracing::warn!(
             hash,
             stage,
@@ -1423,7 +1627,9 @@ pub(crate) fn without_translation_in(
         None
     };
     if larp_shader::spill::is_spilled(native) {
-        return refuse("the program does not translate and has a spilled user-data table".to_owned());
+        return refuse(
+            "the program does not translate and has a spilled user-data table".to_owned(),
+        );
     }
     let mut host = HostShader {
         stage: native.stage,
@@ -1447,18 +1653,32 @@ pub(crate) fn without_translation_in(
                 for dword in 0..p.sgprs.max(1) {
                     let index = u32::from(p.user_data) + dword;
                     if !host.user_data.iter().any(|u| u.index == index) {
-                        host.user_data.push(UserData { index, slot: p.slot, root: p.root, dword });
+                        host.user_data.push(UserData {
+                            index,
+                            slot: p.slot,
+                            root: p.root,
+                            dword,
+                        });
                     }
                 }
             }
             RootType::Descriptor => {
-                let kinds: Vec<ResourceType> =
-                    native.used.iter().filter(|u| u.slot == p.slot && u.root == p.root).map(|u| u.kind).collect();
+                let kinds: Vec<ResourceType> = native
+                    .used
+                    .iter()
+                    .filter(|u| u.slot == p.slot && u.root == p.root)
+                    .map(|u| u.kind)
+                    .collect();
                 let list = match kinds.first() {
                     Some(ResourceType::Cbv) => &mut host.root_cbvs,
                     Some(ResourceType::Srv) => &mut host.root_srvs,
                     Some(ResourceType::Uav) => &mut host.root_uavs,
-                    _ => return refuse(format!("root descriptor parameter {} is read as {kinds:?}", p.slot)),
+                    _ => {
+                        return refuse(format!(
+                            "root descriptor parameter {} is read as {kinds:?}",
+                            p.slot
+                        ));
+                    }
                 };
                 if !list.contains(&p.slot) {
                     list.push(p.slot);
@@ -1468,8 +1688,10 @@ pub(crate) fn without_translation_in(
             RootType::Other(n) => return refuse(format!("a layout parameter of kind {n}")),
         }
     }
-    let views_in_tables =
-        native.used.iter().any(|u| u.root == RootType::Table && !matches!(u.kind, ResourceType::Sampler));
+    let views_in_tables = native
+        .used
+        .iter()
+        .any(|u| u.root == RootType::Table && !matches!(u.kind, ResourceType::Sampler));
     if views_in_tables {
         host.root_srvs.push(SLOT_TABLES);
     }
@@ -1484,9 +1706,16 @@ pub(crate) fn without_translation_in(
     }
     if let Some(index) = f.group_base {
         if host.user_data.iter().any(|u| u.index == index) {
-            return refuse(format!("user-data dword {index} is the layout's and the group base's"));
+            return refuse(format!(
+                "user-data dword {index} is the layout's and the group base's"
+            ));
         }
-        host.user_data.push(UserData { index, slot: 0, root: RootType::Other(USER_GROUP_BASE), dword: 0 });
+        host.user_data.push(UserData {
+            index,
+            slot: 0,
+            root: RootType::Other(USER_GROUP_BASE),
+            dword: 0,
+        });
     }
     for &(words, compare) in &f.samplers {
         let mut s = StaticSampler::from_words(words);
@@ -1536,7 +1765,10 @@ pub(crate) fn take_refusal() -> Option<String> {
 }
 
 fn file_name(path: &Path) -> String {
-    path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned())
+    path.file_name().map_or_else(
+        || path.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    )
 }
 
 /// What a reload found for one replacement.
@@ -1582,7 +1814,9 @@ pub(crate) fn rescan() -> Result<Rescan, String> {
     let dir = match FOLDER.get() {
         None => return Err("the replacements' folder was not opened".to_owned()),
         Some(Err(why)) => return Err(why.clone()),
-        Some(Ok(None)) => return Err("shader replacements are off (LARP_SHADER_REPLACE=0)".to_owned()),
+        Some(Ok(None)) => {
+            return Err("shader replacements are off (LARP_SHADER_REPLACE=0)".to_owned());
+        }
         Some(Ok(Some(dir))) => dir.clone(),
     };
     let mut refusals = Vec::new();
@@ -1676,8 +1910,15 @@ pub(crate) fn commit(changes: &[&Change], revert: bool) -> u64 {
 
 /// The snapshot after `now` with `changes` put in (or, with `revert`,
 /// taken back) at reload `generation`.
-fn committed(now: Option<&Snapshot>, changes: &[&Change], revert: bool, generation: u64) -> Snapshot {
-    let (mut files, mut changed) = now.map(|s| (s.files.clone(), s.changed.clone())).unwrap_or_default();
+fn committed(
+    now: Option<&Snapshot>,
+    changes: &[&Change],
+    revert: bool,
+    generation: u64,
+) -> Snapshot {
+    let (mut files, mut changed) = now
+        .map(|s| (s.files.clone(), s.changed.clone()))
+        .unwrap_or_default();
     for c in changes {
         match if revert { c.before } else { c.after } {
             Some(file) => files.insert(c.key, file),
@@ -1700,7 +1941,11 @@ pub(crate) fn stamp() -> Option<u64> {
 fn stamp_of(dir: &Path) -> u64 {
     let mut hash = blake3::Hasher::new();
     for sub in ["", "heap-2097152", "nvidia-od", "nvidia-od/heap-2097152"] {
-        let at = if sub.is_empty() { dir.to_path_buf() } else { dir.join(sub) };
+        let at = if sub.is_empty() {
+            dir.to_path_buf()
+        } else {
+            dir.join(sub)
+        };
         let Ok(entries) = std::fs::read_dir(&at) else {
             hash.update(format!("{sub}: none;").as_bytes());
             continue;
@@ -1733,7 +1978,11 @@ fn stamp_of(dir: &Path) -> u64 {
 /// Programs replaced, files refused and files for programs that do not
 /// translate (and have no interface of their own), since the start.
 pub fn counts() -> [u64; 3] {
-    [REPLACED.load(Relaxed), REFUSED.load(Relaxed), UNTRANSLATED.load(Relaxed)]
+    [
+        REPLACED.load(Relaxed),
+        REFUSED.load(Relaxed),
+        UNTRANSLATED.load(Relaxed),
+    ]
 }
 
 /// The diagnostics report's line.
@@ -1755,7 +2004,9 @@ pub(crate) fn report() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::{B8f3f797ReplacePolicy, NvidiaShadowPolicy, b8f3f797_replace_policy, nvidia_shadow_policy};
+    use super::{
+        B8f3f797ReplacePolicy, NvidiaShadowPolicy, b8f3f797_replace_policy, nvidia_shadow_policy,
+    };
 
     #[test]
     fn replacement_hash_uses_inline_u64_and_preserves_filename_format() {
@@ -1795,13 +2046,25 @@ mod tests {
         // two levels up, as before, and not target\<target>\shader-replace,
         // which the build never writes.
         let explicit = target.join("x86_64-pc-windows-msvc").join("release");
-        assert_eq!(super::candidates(&explicit), vec![explicit.join("shader-replace"), target.join("shader-replace")]);
+        assert_eq!(
+            super::candidates(&explicit),
+            vec![
+                explicit.join("shader-replace"),
+                target.join("shader-replace")
+            ]
+        );
     }
 
     #[test]
     fn a_stale_target_triple_shader_replace_does_not_win_over_the_build_output() {
-        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let repo = std::env::temp_dir().join(format!("larp-shader-replace-order-{}-{unique}", std::process::id()));
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let repo = std::env::temp_dir().join(format!(
+            "larp-shader-replace-order-{}-{unique}",
+            std::process::id()
+        ));
         let triple = repo.join("target").join("x86_64-pc-windows-msvc");
         let built = repo.join("target").join("shader-replace");
         std::fs::create_dir_all(triple.join("shader-replace")).unwrap();
@@ -1814,8 +2077,14 @@ mod tests {
 
     #[test]
     fn the_sets_that_lose_or_are_never_searched_are_named_and_the_taken_one_is_not() {
-        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let root = std::env::temp_dir().join(format!("larp-shader-replace-others-{}-{unique}", std::process::id()));
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "larp-shader-replace-others-{}-{unique}",
+            std::process::id()
+        ));
         let repo = root.join("repo");
         let package_bin = root.join("Larp").join("bin");
         let packaged = package_bin.join("shader-replace");
@@ -1833,7 +2102,8 @@ mod tests {
         let from_package = super::other_sets(&packaged, &looked, Some(&package_bin));
         // A build output that is already a candidate is not named twice.
         let candidate_copy = super::other_sets(&packaged, &looked, Some(&repo));
-        let deduplicated = super::other_sets(&built, &[packaged.clone(), built.clone()], Some(&repo));
+        let deduplicated =
+            super::other_sets(&built, &[packaged.clone(), built.clone()], Some(&repo));
         // Every set is the taken one: nothing to say.
         let alone = super::other_sets(&packaged, std::slice::from_ref(&packaged), None);
         std::fs::remove_dir_all(&root).unwrap();
@@ -1846,10 +2116,19 @@ mod tests {
 
     #[test]
     fn no_set_that_exists_is_reported_as_none() {
-        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let root = std::env::temp_dir().join(format!("larp-shader-replace-none-{}-{unique}", std::process::id()));
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "larp-shader-replace-none-{}-{unique}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&root).unwrap();
-        let looked = vec![root.join("bin").join("shader-replace"), root.join("target").join("shader-replace")];
+        let looked = vec![
+            root.join("bin").join("shader-replace"),
+            root.join("target").join("shader-replace"),
+        ];
         let taken = super::first_folder(&looked);
         let others = super::other_sets(&root, &looked, Some(&root));
         std::fs::remove_dir_all(&root).unwrap();
@@ -1860,28 +2139,74 @@ mod tests {
     #[test]
     fn nvidia_shadow_policy_scopes_oom_workaround_to_blackwell_and_selects_od() {
         const H: &str = "191ecaed66eea3b1";
-        assert_eq!(nvidia_shadow_policy(H, "compute", None, Some(61742), false, true), NvidiaShadowPolicy::UseO3);
-        assert_eq!(nvidia_shadow_policy(H, "compute", None, Some(61692), false, false), NvidiaShadowPolicy::UseO3);
+        assert_eq!(
+            nvidia_shadow_policy(H, "compute", None, Some(61742), false, true),
+            NvidiaShadowPolicy::UseO3
+        );
+        assert_eq!(
+            nvidia_shadow_policy(H, "compute", None, Some(61692), false, false),
+            NvidiaShadowPolicy::UseO3
+        );
 
         for drv in [61656, 61664, 61692, 61714] {
-            assert_eq!(nvidia_shadow_policy(H, "compute", None, Some(drv), true, true), NvidiaShadowPolicy::UseOd);
+            assert_eq!(
+                nvidia_shadow_policy(H, "compute", None, Some(drv), true, true),
+                NvidiaShadowPolicy::UseOd
+            );
             assert_eq!(
                 nvidia_shadow_policy(H, "compute", None, Some(drv), true, false),
                 NvidiaShadowPolicy::SkipMissingOd
             );
         }
 
-        assert_eq!(nvidia_shadow_policy(H, "compute", None, Some(62147), true, true), NvidiaShadowPolicy::UseO3);
-        assert_eq!(nvidia_shadow_policy(H, "compute", None, None, true, true), NvidiaShadowPolicy::UseO3);
+        assert_eq!(
+            nvidia_shadow_policy(H, "compute", None, Some(62147), true, true),
+            NvidiaShadowPolicy::UseO3
+        );
+        assert_eq!(
+            nvidia_shadow_policy(H, "compute", None, None, true, true),
+            NvidiaShadowPolicy::UseO3
+        );
 
-        assert_eq!(nvidia_shadow_policy(H, "compute", Some("1"), Some(61664), true, true), NvidiaShadowPolicy::UseO3);
-        assert_eq!(nvidia_shadow_policy(H, "compute", Some("o3"), Some(61664), true, true), NvidiaShadowPolicy::UseO3);
-        assert_eq!(nvidia_shadow_policy(H, "compute", Some("od"), Some(61742), false, true), NvidiaShadowPolicy::UseOd);
-        assert_eq!(nvidia_shadow_policy(H, "compute", Some("od"), Some(61742), false, false), NvidiaShadowPolicy::UseO3);
-        assert_eq!(nvidia_shadow_policy(H, "compute", Some("0"), Some(61742), false, true), NvidiaShadowPolicy::SkipByOverride);
-        assert_eq!(nvidia_shadow_policy(H, "compute", Some("off"), Some(62147), true, true), NvidiaShadowPolicy::SkipByOverride);
-        assert_eq!(nvidia_shadow_policy(H, "compute", Some("0"), Some(62147), true, true), NvidiaShadowPolicy::SkipByOverride);
-        assert_eq!(nvidia_shadow_policy("07c93bfb77fecebb", "compute", Some("0"), Some(61664), true, true), NvidiaShadowPolicy::UseO3);
+        assert_eq!(
+            nvidia_shadow_policy(H, "compute", Some("1"), Some(61664), true, true),
+            NvidiaShadowPolicy::UseO3
+        );
+        assert_eq!(
+            nvidia_shadow_policy(H, "compute", Some("o3"), Some(61664), true, true),
+            NvidiaShadowPolicy::UseO3
+        );
+        assert_eq!(
+            nvidia_shadow_policy(H, "compute", Some("od"), Some(61742), false, true),
+            NvidiaShadowPolicy::UseOd
+        );
+        assert_eq!(
+            nvidia_shadow_policy(H, "compute", Some("od"), Some(61742), false, false),
+            NvidiaShadowPolicy::UseO3
+        );
+        assert_eq!(
+            nvidia_shadow_policy(H, "compute", Some("0"), Some(61742), false, true),
+            NvidiaShadowPolicy::SkipByOverride
+        );
+        assert_eq!(
+            nvidia_shadow_policy(H, "compute", Some("off"), Some(62147), true, true),
+            NvidiaShadowPolicy::SkipByOverride
+        );
+        assert_eq!(
+            nvidia_shadow_policy(H, "compute", Some("0"), Some(62147), true, true),
+            NvidiaShadowPolicy::SkipByOverride
+        );
+        assert_eq!(
+            nvidia_shadow_policy(
+                "07c93bfb77fecebb",
+                "compute",
+                Some("0"),
+                Some(61664),
+                true,
+                true
+            ),
+            NvidiaShadowPolicy::UseO3
+        );
     }
 
     /// A container [`super::load`] takes: a DXIL part of program kind `kind`
@@ -1932,7 +2257,8 @@ mod tests {
 
     impl Folder {
         fn new(name: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!("larp-replace-{name}-{}", std::process::id()));
+            let dir =
+                std::env::temp_dir().join(format!("larp-replace-{name}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             Folder(dir)
@@ -1951,7 +2277,11 @@ mod tests {
         }
         /// The files as [`open`] keeps them.
         fn kept(&self) -> HashMap<Key, &'static File> {
-            self.read().0.into_iter().map(|(k, f)| (k, &*Box::leak(Box::new(f)))).collect()
+            self.read()
+                .0
+                .into_iter()
+                .map(|(k, f)| (k, &*Box::leak(Box::new(f))))
+                .collect()
         }
     }
 
@@ -1962,7 +2292,10 @@ mod tests {
     }
 
     fn kinds(r: &Rescan) -> Vec<(String, &'static str, ChangeKind)> {
-        r.changes.iter().map(|c| (c.hash.clone(), c.stage, c.kind)).collect()
+        r.changes
+            .iter()
+            .map(|c| (c.hash.clone(), c.stage, c.kind))
+            .collect()
     }
 
     fn empty_host(stage: larp_shader::HwStage) -> HostShader {
@@ -1996,7 +2329,10 @@ mod tests {
         // Nothing changed: nothing to do, even though every file is read again.
         let (read, refused) = f.read();
         let same = diff(&before, read, &refused, &[]);
-        assert!(same.changes.is_empty() && same.errors.is_empty(), "{same:?}");
+        assert!(
+            same.changes.is_empty() && same.errors.is_empty(),
+            "{same:?}"
+        );
 
         f.put(&format!("{A}.compute.dxil"), &container(5, 2, &[]));
         f.remove(&format!("{B}.pixel.dxil"));
@@ -2014,25 +2350,58 @@ mod tests {
                 (C.to_owned(), "mesh", ChangeKind::Added),
             ]
         );
-        let modified = r.changes.iter().find(|c| c.kind == ChangeKind::Modified).unwrap();
-        assert!(std::ptr::eq(modified.before.unwrap(), before[&modified.key]));
-        assert_ne!(modified.before.unwrap().bytes, modified.after.unwrap().bytes);
-        let removed = r.changes.iter().find(|c| c.kind == ChangeKind::Removed).unwrap();
+        let modified = r
+            .changes
+            .iter()
+            .find(|c| c.kind == ChangeKind::Modified)
+            .unwrap();
+        assert!(std::ptr::eq(
+            modified.before.unwrap(),
+            before[&modified.key]
+        ));
+        assert_ne!(
+            modified.before.unwrap().bytes,
+            modified.after.unwrap().bytes
+        );
+        let removed = r
+            .changes
+            .iter()
+            .find(|c| c.kind == ChangeKind::Removed)
+            .unwrap();
         assert!(removed.before.is_some() && removed.after.is_none());
 
         // Put in use: the unchanged replacement keeps the very file it had.
-        let now = Snapshot { files: before.clone(), changed: HashMap::new() };
+        let now = Snapshot {
+            files: before.clone(),
+            changed: HashMap::new(),
+        };
         let changes: Vec<&Change> = r.changes.iter().collect();
         let next = committed(Some(&now), &changes, false, 7);
-        assert!(std::ptr::eq(next.entry(D, "vertex").unwrap(), before[&(ReplacementHash::parse(D).unwrap(), "vertex")]));
+        assert!(std::ptr::eq(
+            next.entry(D, "vertex").unwrap(),
+            before[&(ReplacementHash::parse(D).unwrap(), "vertex")]
+        ));
         assert!(next.entry(B, "pixel").is_none());
-        assert_eq!(next.entry(A, "compute").unwrap().bytes, container_with_digest(container(5, 2, &[])));
+        assert_eq!(
+            next.entry(A, "compute").unwrap().bytes,
+            container_with_digest(container(5, 2, &[]))
+        );
         assert!(next.entry(C, "mesh").is_some());
-        assert_eq!((next.changed_at(A, "compute"), next.changed_at(B, "pixel"), next.changed_at(D, "vertex")), (7, 7, 0));
+        assert_eq!(
+            (
+                next.changed_at(A, "compute"),
+                next.changed_at(B, "pixel"),
+                next.changed_at(D, "vertex")
+            ),
+            (7, 7, 0)
+        );
 
         // Taken back: each replacement has what it had, marked changed again.
         let back = committed(Some(&next), &changes, true, 8);
-        assert!(std::ptr::eq(back.entry(A, "compute").unwrap(), before[&modified.key]));
+        assert!(std::ptr::eq(
+            back.entry(A, "compute").unwrap(),
+            before[&modified.key]
+        ));
         assert!(back.entry(B, "pixel").is_some());
         assert!(back.entry(C, "mesh").is_none());
         assert_eq!(back.changed_at(C, "mesh"), 8);
@@ -2061,11 +2430,27 @@ mod tests {
         f.put("README.txt", b"not a replacement");
         let (read, refused) = f.read();
         let r = diff(&before, read, &refused, &[]);
-        assert!(r.changes.is_empty(), "nothing is taken away or added: {:?}", kinds(&r));
+        assert!(
+            r.changes.is_empty(),
+            "nothing is taken away or added: {:?}",
+            kinds(&r)
+        );
         assert_eq!(r.errors.len(), 3, "{:?}", r.errors);
-        assert!(r.errors.iter().any(|e| e.starts_with(&format!("{A}.compute.dxil: "))));
-        assert!(r.errors.iter().any(|e| e.starts_with(&format!("{B}.pixel.views: "))));
-        assert!(r.errors.iter().any(|e| e.starts_with(&format!("{C}.vertex.dxil: a Compute program"))));
+        assert!(
+            r.errors
+                .iter()
+                .any(|e| e.starts_with(&format!("{A}.compute.dxil: ")))
+        );
+        assert!(
+            r.errors
+                .iter()
+                .any(|e| e.starts_with(&format!("{B}.pixel.views: ")))
+        );
+        assert!(
+            r.errors
+                .iter()
+                .any(|e| e.starts_with(&format!("{C}.vertex.dxil: a Compute program")))
+        );
 
         // The next reload with the same files: still held, not said again.
         let (read, again) = f.read();
@@ -2082,7 +2467,10 @@ mod tests {
         got.sort();
         assert_eq!(
             got,
-            vec![(A.to_owned(), "compute", ChangeKind::Modified), (B.to_owned(), "pixel", ChangeKind::Modified)]
+            vec![
+                (A.to_owned(), "compute", ChangeKind::Modified),
+                (B.to_owned(), "pixel", ChangeKind::Modified)
+            ]
         );
     }
 
@@ -2091,7 +2479,10 @@ mod tests {
         let f = Folder::new("restore");
         let bytes = container(5, 3, &[]);
         f.put(&format!("{A}.compute.dxil"), &bytes);
-        let with = Snapshot { files: f.kept(), changed: HashMap::new() };
+        let with = Snapshot {
+            files: f.kept(),
+            changed: HashMap::new(),
+        };
         let mut host = empty_host(larp_shader::HwStage::Cs);
         assert!(apply_in(&with, A, "compute", &mut host).is_some());
         assert_eq!(host.dxil, container_with_digest(bytes));
@@ -2099,7 +2490,10 @@ mod tests {
         f.remove(&format!("{A}.compute.dxil"));
         let (read, refused) = f.read();
         let r = diff(&with.files, read, &refused, &[]);
-        assert_eq!(kinds(&r), vec![(A.to_owned(), "compute", ChangeKind::Removed)]);
+        assert_eq!(
+            kinds(&r),
+            vec![(A.to_owned(), "compute", ChangeKind::Removed)]
+        );
         let without = committed(Some(&with), &r.changes.iter().collect::<Vec<_>>(), false, 1);
         let mut host = empty_host(larp_shader::HwStage::Cs);
         assert!(apply_in(&without, A, "compute", &mut host).is_none());
@@ -2111,8 +2505,14 @@ mod tests {
     fn a_replacement_the_host_does_not_declare_for_is_refused_and_said() {
         let f = Folder::new("bindings");
         // A constant buffer at b5 space1: a root CBV the translation does not have.
-        f.put(&format!("{A}.compute.dxil"), &container(5, 1, &[(2, 1, 5, 5)]));
-        let snap = Snapshot { files: f.kept(), changed: HashMap::new() };
+        f.put(
+            &format!("{A}.compute.dxil"),
+            &container(5, 1, &[(2, 1, 5, 5)]),
+        );
+        let snap = Snapshot {
+            files: f.kept(),
+            changed: HashMap::new(),
+        };
         let mut host = empty_host(larp_shader::HwStage::Cs);
         let _ = take_refusal();
         assert!(apply_in(&snap, A, "compute", &mut host).is_none());
@@ -2132,20 +2532,35 @@ mod tests {
         f.put(&format!("{A}.compute.dxil"), &container(5, 1, &[]));
         let first = stamp_of(&f.0);
         assert_eq!(stamp_of(&f.0), first);
-        f.put(&format!("{A}.compute.dxil"), &container(5, 1, &[(2, 1, 5, 5)]));
+        f.put(
+            &format!("{A}.compute.dxil"),
+            &container(5, 1, &[(2, 1, 5, 5)]),
+        );
         let grown = stamp_of(&f.0);
         assert_ne!(grown, first);
         std::fs::create_dir_all(f.0.join("heap-2097152")).unwrap();
-        f.put(&format!("heap-2097152/{A}.compute.dxil"), &container(5, 1, &[]));
+        f.put(
+            &format!("heap-2097152/{A}.compute.dxil"),
+            &container(5, 1, &[]),
+        );
         assert_ne!(stamp_of(&f.0), grown);
     }
 
     #[test]
     fn a_files_replacement_is_known_by_its_name_whatever_its_suffix() {
         let a = ReplacementHash::parse(A).unwrap();
-        assert_eq!(key_of(Path::new(&format!("/x/{A}.compute.dxil"))), Some((a, "compute")));
-        assert_eq!(key_of(Path::new(&format!("/x/nvidia-od/{A}.pixel.views"))), Some((a, "pixel")));
-        assert_eq!(key_of(Path::new(&format!("{A}.mesh.interface"))), Some((a, "mesh")));
+        assert_eq!(
+            key_of(Path::new(&format!("/x/{A}.compute.dxil"))),
+            Some((a, "compute"))
+        );
+        assert_eq!(
+            key_of(Path::new(&format!("/x/nvidia-od/{A}.pixel.views"))),
+            Some((a, "pixel"))
+        );
+        assert_eq!(
+            key_of(Path::new(&format!("{A}.mesh.interface"))),
+            Some((a, "mesh"))
+        );
         assert_eq!(key_of(Path::new(&format!("{A}.hull.dxil"))), None);
         assert_eq!(key_of(Path::new("README.txt")), None);
     }
@@ -2159,25 +2574,52 @@ mod tests {
     fn b8f3f797_replace_policy_gates_to_verified_wave32_nvidia_by_default() {
         const H: &str = "b8f3f7979d6bbc50";
         // Default: enabled only on verified Wave32 discrete NVIDIA hosts.
-        assert_eq!(b8f3f797_replace_policy(H, "compute", None, true, true), B8f3f797ReplacePolicy::Use);
-        assert_eq!(b8f3f797_replace_policy(H, "compute", None, false, false), B8f3f797ReplacePolicy::SkipUnverifiedHost);
-        assert_eq!(b8f3f797_replace_policy(H, "compute", None, false, true), B8f3f797ReplacePolicy::SkipUnverifiedHost);
-        assert_eq!(b8f3f797_replace_policy(H, "compute", None, true, false), B8f3f797ReplacePolicy::SkipUnverifiedHost);
+        assert_eq!(
+            b8f3f797_replace_policy(H, "compute", None, true, true),
+            B8f3f797ReplacePolicy::Use
+        );
+        assert_eq!(
+            b8f3f797_replace_policy(H, "compute", None, false, false),
+            B8f3f797ReplacePolicy::SkipUnverifiedHost
+        );
+        assert_eq!(
+            b8f3f797_replace_policy(H, "compute", None, false, true),
+            B8f3f797ReplacePolicy::SkipUnverifiedHost
+        );
+        assert_eq!(
+            b8f3f797_replace_policy(H, "compute", None, true, false),
+            B8f3f797ReplacePolicy::SkipUnverifiedHost
+        );
 
         // Explicit opt-in for AMD Wave64 / other wave-size validation runs.
         for on in ["1", "on", "ON", "force", " true ", " 1 "] {
-            assert_eq!(b8f3f797_replace_policy(H, "compute", Some(on), false, false), B8f3f797ReplacePolicy::Use);
-            assert_eq!(b8f3f797_replace_policy(H, "compute", Some(on), false, true), B8f3f797ReplacePolicy::Use);
+            assert_eq!(
+                b8f3f797_replace_policy(H, "compute", Some(on), false, false),
+                B8f3f797ReplacePolicy::Use
+            );
+            assert_eq!(
+                b8f3f797_replace_policy(H, "compute", Some(on), false, true),
+                B8f3f797ReplacePolicy::Use
+            );
         }
 
         // Explicit opt-out on verified NVIDIA Wave32 hosts (for A/B testing).
         for off in ["0", "off", "OFF", "skip", " false ", " 0 "] {
-            assert_eq!(b8f3f797_replace_policy(H, "compute", Some(off), true, true), B8f3f797ReplacePolicy::SkipByOverride);
+            assert_eq!(
+                b8f3f797_replace_policy(H, "compute", Some(off), true, true),
+                B8f3f797ReplacePolicy::SkipByOverride
+            );
         }
 
         // Non-matching shaders and stages are unaffected.
-        assert_eq!(b8f3f797_replace_policy("07c93bfb77fecebb", "compute", None, false, false), B8f3f797ReplacePolicy::Use);
-        assert_eq!(b8f3f797_replace_policy(H, "pixel", None, false, false), B8f3f797ReplacePolicy::Use);
+        assert_eq!(
+            b8f3f797_replace_policy("07c93bfb77fecebb", "compute", None, false, false),
+            B8f3f797ReplacePolicy::Use
+        );
+        assert_eq!(
+            b8f3f797_replace_policy(H, "pixel", None, false, false),
+            B8f3f797ReplacePolicy::Use
+        );
     }
 
     #[test]
@@ -2205,7 +2647,8 @@ mod tests {
 
         let initialized: OnceLock<Option<(Option<u32>, bool)>> = OnceLock::new();
         let _ = initialized.set(Some((Some(61714), true)));
-        let (ver, blackwell) = super::initialized_nvidia_shadow_info(&initialized, |&(v, b)| (v, b));
+        let (ver, blackwell) =
+            super::initialized_nvidia_shadow_info(&initialized, |&(v, b)| (v, b));
         assert_eq!((ver, blackwell), (Some(61714), true));
         assert_eq!(
             nvidia_shadow_policy(H, "compute", None, ver, blackwell, true),
@@ -2234,8 +2677,14 @@ mod env_tests {
     fn a_named_folder_is_taken_without_the_spaces_around_it() {
         // `set LARP_SHADER_REPLACE=D:\x && larp ...` in cmd keeps the space
         // before `&&`; Windows names never end in a space.
-        assert_eq!(named_folder(OsStr::new(r"D:\larp\shader-replace ")), Some(PathBuf::from(r"D:\larp\shader-replace")));
-        assert_eq!(named_folder(OsStr::new(r"D:\larp\shader-replace")), Some(PathBuf::from(r"D:\larp\shader-replace")));
+        assert_eq!(
+            named_folder(OsStr::new(r"D:\larp\shader-replace ")),
+            Some(PathBuf::from(r"D:\larp\shader-replace"))
+        );
+        assert_eq!(
+            named_folder(OsStr::new(r"D:\larp\shader-replace")),
+            Some(PathBuf::from(r"D:\larp\shader-replace"))
+        );
         // Only spaces: as if unset, the default folders are looked for.
         assert_eq!(named_folder(OsStr::new("  ")), None);
     }

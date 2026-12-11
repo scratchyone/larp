@@ -130,7 +130,9 @@ pub(crate) fn hand_out(range: &crate::mips::Range, got: u64) {
             .v(range.size)
             .v(u8::from(range.cpu_read))
             .v(u8::from(range.shifted))
-            .v(range.content.map_or([u32::MAX; 3], |c| [1, c.path, c.index]))
+            .v(range
+                .content
+                .map_or([u32::MAX; 3], |c| [1, c.path, c.index]))
             .v(got);
         r.finish();
     }
@@ -138,7 +140,11 @@ pub(crate) fn hand_out(range: &crate::mips::Range, got: u64) {
 
 pub(crate) fn hand_out_loaded(l: &crate::mips::Loaded, got: u64) {
     if let Some(mut r) = rec(Side::MipsHandOutLoaded) {
-        r.v(l.texture as u64).v(l.desc).v(l.memory as u64).v(l.size).v(l.row_prefix_len as u64);
+        r.v(l.texture as u64)
+            .v(l.desc)
+            .v(l.memory as u64)
+            .v(l.size)
+            .v(l.row_prefix_len as u64);
         r.bytes(l.memory as *const u8, l.size as usize);
         r.v(got);
         r.finish();
@@ -205,7 +211,8 @@ pub(crate) fn journal_flush() {
     if journal.0.is_empty() {
         return;
     }
-    static LAST: std::sync::Mutex<Option<std::collections::HashMap<u64, u64>>> = std::sync::Mutex::new(None);
+    static LAST: std::sync::Mutex<Option<std::collections::HashMap<u64, u64>>> =
+        std::sync::Mutex::new(None);
     let fresh: Vec<(u64, Vec<u8>)> = {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
         let last = last.get_or_insert_default();
@@ -213,7 +220,11 @@ pub(crate) fn journal_flush() {
             .0
             .into_iter()
             .filter(|(at, b)| {
-                let h = u64::from_le_bytes(blake3::hash(b).as_bytes()[..8].try_into().unwrap_or_default());
+                let h = u64::from_le_bytes(
+                    blake3::hash(b).as_bytes()[..8]
+                        .try_into()
+                        .unwrap_or_default(),
+                );
                 last.insert(*at, h) != Some(h)
             })
             .collect()
@@ -335,7 +346,12 @@ pub(crate) fn rt_call(side: Side, list: usize, a: u64, b: u64, c: u64) {
 
 pub(crate) fn item_block(resource: usize, level: u32, slice: u32, pitch: u32, size: u32, got: u64) {
     if let Some(mut r) = rec(Side::ItemBlock) {
-        r.v(resource as u64).v(level).v(slice).v(pitch).v(size).v(got);
+        r.v(resource as u64)
+            .v(level)
+            .v(slice)
+            .v(pitch)
+            .v(size)
+            .v(got);
         r.finish();
     }
 }
@@ -371,7 +387,9 @@ fn object_of(run: u64) -> Result<usize, String> {
         Some(o) if !o.is_null() || run == 0 => Ok(o as usize),
         _ => {
             super::play::missing_object(run);
-            Err(format!("an object of the run the player has not made ({run:#x})"))
+            Err(format!(
+                "an object of the run the player has not made ({run:#x})"
+            ))
         }
     }
 }
@@ -392,7 +410,10 @@ fn play_rt(side: u16, rd: &mut Rd<'_>) -> Result<(), String> {
             let (kind, at, answer): (u8, u64, u64) = (rd.v(), rd.v(), rd.v());
             crate::bvh::replay_answer(kind, at, answer);
         }
-        s if s == Side::RtBuild as u16 || s == Side::RtRehydrate as u16 || s == Side::RtCopy as u16 => {
+        s if s == Side::RtBuild as u16
+            || s == Side::RtRehydrate as u16
+            || s == Side::RtCopy as u16 =>
+        {
             let (list, a, b, c): (u64, u64, u64, u64) = (rd.v(), rd.v(), rd.v(), rd.v());
             Journal::play(rd);
             let list = object_of(list)?;
@@ -406,10 +427,14 @@ fn play_rt(side: u16, rd: &mut Rd<'_>) -> Result<(), String> {
         }
         s if s == Side::ItemBlock as u16 => {
             let resource = object_of(rd.v())?;
-            let (level, slice, pitch, size, run): (u32, u32, u32, u32, u64) = (rd.v(), rd.v(), rd.v(), rd.v(), rd.v());
+            let (level, slice, pitch, size, run): (u32, u32, u32, u32, u64) =
+                (rd.v(), rd.v(), rd.v(), rd.v(), rd.v());
             match crate::copyback::buffers::item_block(resource, level, slice, pitch, size) {
                 Ok(ours) => {
-                    ITEM_BLOCKS.lock().unwrap_or_else(|e| e.into_inner()).insert(run, ours as u64);
+                    ITEM_BLOCKS
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(run, ours as u64);
                 }
                 Err(why) if run != 0 => return Err(format!("an item block the run had: {why}")),
                 Err(_) => {}
@@ -418,7 +443,11 @@ fn play_rt(side: u16, rd: &mut Rd<'_>) -> Result<(), String> {
         s if s == Side::ItemCopy as u16 => {
             let list = object_of(rd.v())?;
             let run: u64 = rd.v();
-            let ours = ITEM_BLOCKS.lock().unwrap_or_else(|e| e.into_inner()).get(&run).copied();
+            let ours = ITEM_BLOCKS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&run)
+                .copied();
             let Some(ours) = ours else {
                 return Err("an item copy into a block the player has not made".into());
             };
@@ -426,7 +455,10 @@ fn play_rt(side: u16, rd: &mut Rd<'_>) -> Result<(), String> {
         }
         s if s == Side::ItemFree as u16 => {
             let run: u64 = rd.v();
-            let ours = ITEM_BLOCKS.lock().unwrap_or_else(|e| e.into_inner()).remove(&run);
+            let ours = ITEM_BLOCKS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&run);
             if let Some(ours) = ours {
                 crate::copyback::buffers::item_free(ours as usize);
             }
@@ -434,7 +466,8 @@ fn play_rt(side: u16, rd: &mut Rd<'_>) -> Result<(), String> {
         s if s == Side::TextureBuffer as u16 => {
             let resource = object_of(rd.v())?;
             let (case, _run): (u8, u64) = (rd.v(), rd.v());
-            let case = crate::copyback::buffers::Case::from_u8(case).ok_or("an unknown read-back case")?;
+            let case =
+                crate::copyback::buffers::Case::from_u8(case).ok_or("an unknown read-back case")?;
             let _ = crate::copyback::buffers::texture_buffer(resource, case);
         }
         _ => return Err(format!("unknown side call {side}")),
@@ -463,7 +496,11 @@ pub(crate) fn play(rd: &mut Rd<'_>, buffers: &mut Buffers) -> Result<(), String>
             let texinfo: u64 = rd.v();
             let content: [u32; 3];
             let range = crate::mips::Range {
-                kind: if in_place != 0 { crate::mips::Kind::InPlace } else { crate::mips::Kind::Whole },
+                kind: if in_place != 0 {
+                    crate::mips::Kind::InPlace
+                } else {
+                    crate::mips::Kind::Whole
+                },
                 texinfo: texinfo as usize,
                 class: rd.v(),
                 desc: rd.v(),
@@ -473,7 +510,10 @@ pub(crate) fn play(rd: &mut Rd<'_>, buffers: &mut Buffers) -> Result<(), String>
                 shifted: rd.v::<u8>() != 0,
                 content: {
                     content = rd.v();
-                    (content[0] == 1).then_some(crate::mips::Content { path: content[1], index: content[2] })
+                    (content[0] == 1).then_some(crate::mips::Content {
+                        path: content[1],
+                        index: content[2],
+                    })
                 },
             };
             let was: u64 = rd.v();
@@ -538,10 +578,18 @@ pub(crate) fn play(rd: &mut Rd<'_>, buffers: &mut Buffers) -> Result<(), String>
             crate::pieces::classes(a as usize, b as usize);
         }
         s if s == Side::PiecesMake as u16 => {
-            let (object, vtable, system, len, bind): (u64, u64, u64, u64, u64) = (rd.v(), rd.v(), rd.v(), rd.v(), rd.v());
+            let (object, vtable, system, len, bind): (u64, u64, u64, u64, u64) =
+                (rd.v(), rd.v(), rd.v(), rd.v(), rd.v());
             put_bytes(system, rd);
             let was: u64 = rd.v();
-            let got = crate::pieces::make(object as usize, vtable as usize, system as usize, len as usize, bind as u16).unwrap_or(0);
+            let got = crate::pieces::make(
+                object as usize,
+                vtable as usize,
+                system as usize,
+                len as usize,
+                bind as u16,
+            )
+            .unwrap_or(0);
             super::play::returned(super::rec::T_EVENT, Ev::Side as u16, was, got);
         }
         s if s == Side::PiecesUnmade as u16 => crate::pieces::unmade(rd.v()),
@@ -564,7 +612,9 @@ pub(crate) fn play(rd: &mut Rd<'_>, buffers: &mut Buffers) -> Result<(), String>
         s if s == Side::TablesPersistent as u16 => {
             let count: u64 = rd.v();
             let n: u32 = rd.v();
-            let tables: Vec<(u64, u64, u32)> = (0..n / 3).map(|_| (rd.v::<u64>(), rd.v::<u64>(), rd.v::<u64>() as u32)).collect();
+            let tables: Vec<(u64, u64, u32)> = (0..n / 3)
+                .map(|_| (rd.v::<u64>(), rd.v::<u64>(), rd.v::<u64>() as u32))
+                .collect();
             let nl: u32 = rd.v();
             let mut layouts = Vec::with_capacity(nl as usize);
             for _ in 0..nl {
@@ -611,7 +661,9 @@ pub(crate) fn regions(named: &[crate::heapfeed::Region]) {
 fn play_heap(s: u16, rd: &mut Rd<'_>) -> Result<(), String> {
     let read_pairs = |rd: &mut Rd<'_>| {
         let n: u32 = rd.v();
-        (0..n).map(|_| (rd.v::<u64>() as usize, rd.v::<u64>() as usize)).collect::<Vec<_>>()
+        (0..n)
+            .map(|_| (rd.v::<u64>() as usize, rd.v::<u64>() as usize))
+            .collect::<Vec<_>>()
     };
     match s {
         s if s == Side::HeapHooked as u16 => crate::heapfeed::hooked(),
@@ -623,7 +675,11 @@ fn play_heap(s: u16, rd: &mut Rd<'_>) -> Result<(), String> {
             let (address, len, event): (u64, u64, u64) = (rd.v(), rd.v(), rd.v());
             put_bytes(address, rd);
             let _: u64 = rd.v();
-            crate::heapfeed::written(address as usize, len as usize, crate::heapfeed::Event::from_index(event as u8));
+            crate::heapfeed::written(
+                address as usize,
+                len as usize,
+                crate::heapfeed::Event::from_index(event as u8),
+            );
         }
         s if s == Side::HeapCardsOwn as u16 => crate::heapfeed::cards_own(&read_pairs(rd)),
         s if s == Side::HeapRegions as u16 => {
@@ -636,22 +692,41 @@ fn play_heap(s: u16, rd: &mut Rd<'_>) -> Result<(), String> {
                     ""
                 } else {
                     // SAFETY: the copy holds `len` bytes of the run's name.
-                    let s = String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(p, len) }).into_owned();
+                    let s = String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(p, len) })
+                        .into_owned();
                     Box::leak(s.into_boxed_str())
                 };
-                named.push(crate::heapfeed::Region { name, from: from as usize, to: to as usize });
+                named.push(crate::heapfeed::Region {
+                    name,
+                    from: from as usize,
+                    to: to as usize,
+                });
             }
             crate::heapfeed::regions(&named);
         }
         s if s == Side::HeapFlipped as u16 => crate::heapfeed::flipped(),
         s if s == Side::TitleView as u16 => {
             let (at, len, section, offset): (u64, u64, u64, u64) = (rd.v(), rd.v(), rd.v(), rd.v());
-            crate::titleviews::title_memory_view(at as usize, len as usize, section as usize, offset);
+            crate::titleviews::title_memory_view(
+                at as usize,
+                len as usize,
+                section as usize,
+                offset,
+            );
         }
         s if s == Side::StreamedReleased as u16 => {
-            let (cpu, size, gpu, title, len, how): (u64, u64, u64, u64, u64, u64) = (rd.v(), rd.v(), rd.v(), rd.v(), rd.v(), rd.v());
-            let windows = crate::streamed::Windows { cpu: cpu as usize, size: size as usize, gpu: gpu as usize };
-            let how = if how == 0 { crate::streamed::Release::Chunk } else { crate::streamed::Release::InMap };
+            let (cpu, size, gpu, title, len, how): (u64, u64, u64, u64, u64, u64) =
+                (rd.v(), rd.v(), rd.v(), rd.v(), rd.v(), rd.v());
+            let windows = crate::streamed::Windows {
+                cpu: cpu as usize,
+                size: size as usize,
+                gpu: gpu as usize,
+            };
+            let how = if how == 0 {
+                crate::streamed::Release::Chunk
+            } else {
+                crate::streamed::Release::InMap
+            };
             crate::streamed::released(windows, title as usize, len as usize, how);
         }
         s if s == Side::WcReserved as u16 => {
@@ -659,8 +734,14 @@ fn play_heap(s: u16, rd: &mut Rd<'_>) -> Result<(), String> {
             crate::wcdemand::reserved(base as usize, len as usize, protect as u32);
         }
         s if s == Side::WcBorrowed as u16 => {
-            let (mem_flags, bind, memory, len): (u64, u64, u64, u64) = (rd.v(), rd.v(), rd.v(), rd.v());
-            crate::wcheap::created_borrowed(crate::wcheap::Resource { mem_flags: mem_flags as u16, bind: bind as u16, memory: memory as usize, len: len as usize });
+            let (mem_flags, bind, memory, len): (u64, u64, u64, u64) =
+                (rd.v(), rd.v(), rd.v(), rd.v());
+            crate::wcheap::created_borrowed(crate::wcheap::Resource {
+                mem_flags: mem_flags as u16,
+                bind: bind as u16,
+                memory: memory as usize,
+                len: len as usize,
+            });
         }
         _ => return Err(format!("unknown heap side call {s}")),
     }

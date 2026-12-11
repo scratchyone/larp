@@ -100,14 +100,24 @@ thread_local! {
 /// `calls.pack` beside it instead).
 pub fn open(path: &std::path::Path) -> std::io::Result<()> {
     let sink = if larp_core::switch::on("LARP_REPLAY_PACK") {
-        let file = std::io::BufWriter::with_capacity(8 << 20, std::fs::File::create(path.with_file_name("calls.pack"))?);
-        Sink::Pack(super::pack::Background::new(file, &super::pack::Options::default())?)
+        let file = std::io::BufWriter::with_capacity(
+            8 << 20,
+            std::fs::File::create(path.with_file_name("calls.pack"))?,
+        );
+        Sink::Pack(super::pack::Background::new(
+            file,
+            &super::pack::Options::default(),
+        )?)
     } else {
         let mut file = std::io::BufWriter::with_capacity(8 << 20, std::fs::File::create(path)?);
         file.write_all(MAGIC)?;
         Sink::File(file)
     };
-    *OUT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Out { sink, seq: 0, bytes: 8 });
+    *OUT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Out {
+        sink,
+        seq: 0,
+        bytes: 8,
+    });
     Ok(())
 }
 
@@ -115,11 +125,19 @@ pub fn open(path: &std::path::Path) -> std::io::Result<()> {
 pub fn close() -> u64 {
     let mut out = OUT.lock().unwrap_or_else(|e| e.into_inner());
     match out.take() {
-        Some(Out { sink: Sink::File(mut f), bytes, .. }) => {
+        Some(Out {
+            sink: Sink::File(mut f),
+            bytes,
+            ..
+        }) => {
             let _ = f.flush();
             bytes
         }
-        Some(Out { sink: Sink::Pack(p), bytes, .. }) => {
+        Some(Out {
+            sink: Sink::Pack(p),
+            bytes,
+            ..
+        }) => {
             match p.finish() {
                 Ok(stats) => tracing::info!(stats = %stats.text(), "replay capture: packed"),
                 Err(e) => tracing::error!(%e, "replay capture: calls.pack could not be finished"),
@@ -132,7 +150,10 @@ pub fn close() -> u64 {
 
 /// Bytes written so far.
 pub fn written() -> u64 {
-    OUT.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |o| o.bytes)
+    OUT.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map_or(0, |o| o.bytes)
 }
 
 /// A record being built.
@@ -158,7 +179,8 @@ impl Rec {
     #[inline]
     pub fn v<T: Copy>(&mut self, x: T) -> &mut Self {
         // SAFETY: plain data read as bytes.
-        let bytes = unsafe { std::slice::from_raw_parts((&raw const x).cast::<u8>(), size_of::<T>()) };
+        let bytes =
+            unsafe { std::slice::from_raw_parts((&raw const x).cast::<u8>(), size_of::<T>()) };
         self.buf.extend_from_slice(bytes);
         self
     }
@@ -179,7 +201,8 @@ impl Rec {
         self.buf.push(1);
         self.buf.extend_from_slice(&(n as u32).to_le_bytes());
         // SAFETY: the caller's pointer holds `n` bytes.
-        self.buf.extend_from_slice(unsafe { std::slice::from_raw_parts(p, n) });
+        self.buf
+            .extend_from_slice(unsafe { std::slice::from_raw_parts(p, n) });
         self
     }
 
@@ -227,7 +250,10 @@ pub struct Record<'a> {
 
 /// The records of a stream in memory, in order.
 pub fn records(stream: &[u8]) -> anyhow::Result<Vec<Record<'_>>> {
-    anyhow::ensure!(stream.len() >= 8 && &stream[..8] == MAGIC, "not a replay capture stream");
+    anyhow::ensure!(
+        stream.len() >= 8 && &stream[..8] == MAGIC,
+        "not a replay capture stream"
+    );
     let mut out = Vec::new();
     records_from(stream, 8, &mut out)?;
     Ok(out)
@@ -235,11 +261,20 @@ pub fn records(stream: &[u8]) -> anyhow::Result<Vec<Record<'_>>> {
 
 /// The records of `stream` from byte `at` on (whole records to its end),
 /// added to `out`.
-pub fn records_from<'a>(stream: &'a [u8], mut at: usize, out: &mut Vec<Record<'a>>) -> anyhow::Result<()> {
+pub fn records_from<'a>(
+    stream: &'a [u8],
+    mut at: usize,
+    out: &mut Vec<Record<'a>>,
+) -> anyhow::Result<()> {
     while at + 4 <= stream.len() {
         let len = u32::from_le_bytes(stream[at..at + 4].try_into()?) as usize;
-        let body = stream.get(at + 4..at + 4 + len).ok_or_else(|| anyhow::anyhow!("a record runs past the end at {at}"))?;
-        anyhow::ensure!(body.len() >= HEADER, "a record shorter than its header at {at}");
+        let body = stream
+            .get(at + 4..at + 4 + len)
+            .ok_or_else(|| anyhow::anyhow!("a record runs past the end at {at}"))?;
+        anyhow::ensure!(
+            body.len() >= HEADER,
+            "a record shorter than its header at {at}"
+        );
         out.push(Record {
             seq: u64::from_le_bytes(body[..8].try_into()?),
             thread: u32::from_le_bytes(body[8..12].try_into()?),
@@ -263,7 +298,11 @@ pub struct Rd<'a> {
 
 impl<'a> Rd<'a> {
     pub fn new(b: &'a [u8]) -> Rd<'a> {
-        Rd { b, at: 0, keep: Vec::new() }
+        Rd {
+            b,
+            at: 0,
+            keep: Vec::new(),
+        }
     }
 
     pub fn left(&self) -> &'a [u8] {
@@ -301,7 +340,9 @@ impl<'a> Rd<'a> {
             Some(o) => Ok(o),
             None => {
                 super::play::missing_object(run);
-                Err(format!("an object of the run the player has not made ({run:#x})"))
+                Err(format!(
+                    "an object of the run the player has not made ({run:#x})"
+                ))
             }
         }
     }

@@ -141,7 +141,9 @@ fn without_a_geometry_stage_a_refusal_is_not_retried() {
 
 mod under {
     use windows::Win32::Graphics::Direct3D12::*;
-    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R16_FLOAT};
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R16_FLOAT,
+    };
 
     use super::super::{GraphicsState, under_blend};
     use super::state_with;
@@ -149,7 +151,12 @@ mod under {
     /// What D3D12's output merger makes of one target's blend: `src`
     /// (the pixel shader's first output), `src1` (its second) over
     /// `dest`, colour channels.
-    fn merged(rt: &D3D12_RENDER_TARGET_BLEND_DESC, src: [f32; 4], src1: [f32; 4], dest: [f32; 3]) -> [f32; 3] {
+    fn merged(
+        rt: &D3D12_RENDER_TARGET_BLEND_DESC,
+        src: [f32; 4],
+        src1: [f32; 4],
+        dest: [f32; 3],
+    ) -> [f32; 3] {
         let factor = |f: D3D12_BLEND, c: usize| match f {
             D3D12_BLEND_ZERO => 0.0,
             D3D12_BLEND_ONE => 1.0,
@@ -163,7 +170,10 @@ mod under {
             other => panic!("factor {other:?} not modelled"),
         };
         [0, 1, 2].map(|c| {
-            let (s, d) = (src[c] * factor(rt.SrcBlend, c), dest[c] * factor(rt.DestBlend, c));
+            let (s, d) = (
+                src[c] * factor(rt.SrcBlend, c),
+                dest[c] * factor(rt.DestBlend, c),
+            );
             match rt.BlendOp {
                 D3D12_BLEND_OP_ADD => s + d,
                 D3D12_BLEND_OP_SUBTRACT => s - d,
@@ -185,7 +195,10 @@ mod under {
             RenderTargetWriteMask: D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8,
             ..Default::default()
         };
-        D3D12_BLEND_DESC { RenderTarget: [rt; 8], ..Default::default() }
+        D3D12_BLEND_DESC {
+            RenderTarget: [rt; 8],
+            ..Default::default()
+        }
     }
 
     const SOURCES: [[f32; 4]; 6] = [
@@ -203,23 +216,46 @@ mod under {
     #[test]
     fn one_replay_over_one_is_the_replays_over_white_less_over_black() {
         let blends = [
-            (D3D12_BLEND_ONE, D3D12_BLEND_INV_SRC_ALPHA, D3D12_BLEND_OP_ADD),
-            (D3D12_BLEND_SRC_ALPHA, D3D12_BLEND_INV_SRC_ALPHA, D3D12_BLEND_OP_ADD),
-            (D3D12_BLEND_ONE, D3D12_BLEND_INV_SRC1_ALPHA, D3D12_BLEND_OP_ADD),
+            (
+                D3D12_BLEND_ONE,
+                D3D12_BLEND_INV_SRC_ALPHA,
+                D3D12_BLEND_OP_ADD,
+            ),
+            (
+                D3D12_BLEND_SRC_ALPHA,
+                D3D12_BLEND_INV_SRC_ALPHA,
+                D3D12_BLEND_OP_ADD,
+            ),
+            (
+                D3D12_BLEND_ONE,
+                D3D12_BLEND_INV_SRC1_ALPHA,
+                D3D12_BLEND_OP_ADD,
+            ),
             (D3D12_BLEND_ONE, D3D12_BLEND_ONE, D3D12_BLEND_OP_ADD),
-            (D3D12_BLEND_SRC_ALPHA, D3D12_BLEND_SRC_ALPHA, D3D12_BLEND_OP_REV_SUBTRACT),
+            (
+                D3D12_BLEND_SRC_ALPHA,
+                D3D12_BLEND_SRC_ALPHA,
+                D3D12_BLEND_OP_REV_SUBTRACT,
+            ),
         ];
         for (src, dest, op) in blends {
             let blend = title(src, dest, op);
-            let ours = under_blend(&blend, 1).unwrap_or_else(|| panic!("{src:?} {dest:?} {op:?} is taken"));
-            assert_eq!(ours.RenderTarget[0].RenderTargetWriteMask, D3D12_COLOR_WRITE_ENABLE_RED.0 as u8);
+            let ours = under_blend(&blend, 1)
+                .unwrap_or_else(|| panic!("{src:?} {dest:?} {op:?} is taken"));
+            assert_eq!(
+                ours.RenderTarget[0].RenderTargetWriteMask,
+                D3D12_COLOR_WRITE_ENABLE_RED.0 as u8
+            );
             for s in SOURCES {
                 let s1 = [s[3], s[2], s[1], 1.0 - s[0].min(1.0)];
                 let white = merged(&blend.RenderTarget[0], s, s1, [1.0; 3]);
                 let black = merged(&blend.RenderTarget[0], s, s1, [0.0; 3]);
                 let under = merged(&ours.RenderTarget[0], s, s1, [1.0; 3])[0];
                 for c in 0..3 {
-                    assert!((white[c] - black[c] - under).abs() < 1e-6, "{src:?} {dest:?} {op:?} {s:?} channel {c}");
+                    assert!(
+                        (white[c] - black[c] - under).abs() < 1e-6,
+                        "{src:?} {dest:?} {op:?} {s:?} channel {c}"
+                    );
                 }
             }
         }
@@ -231,8 +267,28 @@ mod under {
         assert!(under_blend(&title(D3D12_BLEND_ONE, D3D12_BLEND_DEST_COLOR, add), 1).is_none());
         assert!(under_blend(&title(D3D12_BLEND_ONE, D3D12_BLEND_INV_DEST_ALPHA, add), 1).is_none());
         assert!(under_blend(&title(D3D12_BLEND_ONE, D3D12_BLEND_INV_SRC_COLOR, add), 1).is_none());
-        assert!(under_blend(&title(D3D12_BLEND_ONE, D3D12_BLEND_INV_SRC_ALPHA, D3D12_BLEND_OP_SUBTRACT), 1).is_none());
-        assert!(under_blend(&title(D3D12_BLEND_ONE, D3D12_BLEND_INV_SRC_ALPHA, D3D12_BLEND_OP_MAX), 1).is_none());
+        assert!(
+            under_blend(
+                &title(
+                    D3D12_BLEND_ONE,
+                    D3D12_BLEND_INV_SRC_ALPHA,
+                    D3D12_BLEND_OP_SUBTRACT
+                ),
+                1
+            )
+            .is_none()
+        );
+        assert!(
+            under_blend(
+                &title(
+                    D3D12_BLEND_ONE,
+                    D3D12_BLEND_INV_SRC_ALPHA,
+                    D3D12_BLEND_OP_MAX
+                ),
+                1
+            )
+            .is_none()
+        );
         assert!(under_blend(&title(D3D12_BLEND_ONE, D3D12_BLEND_INV_SRC_ALPHA, add), 2).is_none());
         let mut off = title(D3D12_BLEND_ONE, D3D12_BLEND_INV_SRC_ALPHA, add);
         off.RenderTarget[0].BlendEnable = false.into();
@@ -245,23 +301,38 @@ mod under {
     #[test]
     fn the_variant_changes_only_its_blend_and_target() {
         let mut graphics = state_with(&[[0, 41, 0, 16, 0, 0]]);
-        graphics.blend = title(D3D12_BLEND_ONE, D3D12_BLEND_INV_SRC_ALPHA, D3D12_BLEND_OP_ADD);
+        graphics.blend = title(
+            D3D12_BLEND_ONE,
+            D3D12_BLEND_INV_SRC_ALPHA,
+            D3D12_BLEND_OP_ADD,
+        );
         graphics.targets.NumRenderTargets = 1;
         graphics.targets.RTFormats[0] = DXGI_FORMAT_R11G11B10_FLOAT;
         graphics.depth.DepthEnable = false.into();
-        let ours: GraphicsState = graphics.under_variant(DXGI_FORMAT_R16_FLOAT).expect("taken");
+        let ours: GraphicsState = graphics
+            .under_variant(DXGI_FORMAT_R16_FLOAT)
+            .expect("taken");
         assert_eq!(ours.targets.NumRenderTargets, 1);
         assert_eq!(ours.targets.RTFormats[0], DXGI_FORMAT_R16_FLOAT);
         assert_eq!(ours.blend.RenderTarget[0].SrcBlend, D3D12_BLEND_ZERO);
-        assert_eq!(ours.blend.RenderTarget[0].DestBlend, D3D12_BLEND_INV_SRC_ALPHA);
+        assert_eq!(
+            ours.blend.RenderTarget[0].DestBlend,
+            D3D12_BLEND_INV_SRC_ALPHA
+        );
         assert_eq!(ours.depth.DepthEnable, graphics.depth.DepthEnable);
         assert_eq!(ours.rasterizer.CullMode, graphics.rasterizer.CullMode);
         assert_eq!(ours.topology, graphics.topology);
         assert_eq!(ours.inputs.len(), 1);
         // Its input names are its own, not the base's.
-        assert_ne!(ours.inputs[0].SemanticName.0, graphics.inputs[0].SemanticName.0);
+        assert_ne!(
+            ours.inputs[0].SemanticName.0,
+            graphics.inputs[0].SemanticName.0
+        );
         // SAFETY: the name points into `ours.names`, alive here.
-        assert_eq!(unsafe { ours.inputs[0].SemanticName.to_string() }.unwrap(), "SEM0");
+        assert_eq!(
+            unsafe { ours.inputs[0].SemanticName.to_string() }.unwrap(),
+            "SEM0"
+        );
         assert_ne!(ours.describe(), graphics.describe());
         let mut many = graphics;
         many.samples.Count = 4;

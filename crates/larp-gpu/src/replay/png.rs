@@ -25,7 +25,9 @@ impl Image {
         if n == 0 {
             return 0.0;
         }
-        let black = (0..n).filter(|i| self.pixels[i * self.channels..i * self.channels + 3] == [0, 0, 0]).count();
+        let black = (0..n)
+            .filter(|i| self.pixels[i * self.channels..i * self.channels + 3] == [0, 0, 0])
+            .count();
         1.0 - black as f64 / n as f64
     }
 
@@ -63,7 +65,11 @@ impl Image {
 
 fn paeth(a: u8, b: u8, c: u8) -> u8 {
     let p = i16::from(a) + i16::from(b) - i16::from(c);
-    let (pa, pb, pc) = ((p - i16::from(a)).abs(), (p - i16::from(b)).abs(), (p - i16::from(c)).abs());
+    let (pa, pb, pc) = (
+        (p - i16::from(a)).abs(),
+        (p - i16::from(b)).abs(),
+        (p - i16::from(c)).abs(),
+    );
     if pa <= pb && pa <= pc {
         a
     } else if pb <= pc {
@@ -106,25 +112,38 @@ pub fn decode(png: &[u8]) -> anyhow::Result<Image> {
         }
         at += 12 + len;
     }
-    let Some((width, height, channels)) = header else { bail!("a PNG with no header") };
+    let Some((width, height, channels)) = header else {
+        bail!("a PNG with no header")
+    };
     let stride = width as usize * channels;
     let want = (stride + 1) * height as usize;
     let mut raw = vec![0u8; want];
     let (got, rc) = zlib_rs::decompress_slice(&mut raw, &idat, zlib_rs::InflateConfig::default());
     let got = got.len();
-    ensure!(rc == zlib_rs::ReturnCode::Ok, "the PNG's data does not inflate ({rc:?})");
+    ensure!(
+        rc == zlib_rs::ReturnCode::Ok,
+        "the PNG's data does not inflate ({rc:?})"
+    );
     ensure!(got == want, "the PNG's data is {got} bytes, not {want}");
     let mut pixels = vec![0u8; stride * height as usize];
     for y in 0..height as usize {
         let filter = raw[y * (stride + 1)];
         let line = &raw[y * (stride + 1) + 1..(y + 1) * (stride + 1)];
         let (done, rest) = pixels.split_at_mut(y * stride);
-        let up = if y == 0 { None } else { Some(&done[(y - 1) * stride..]) };
+        let up = if y == 0 {
+            None
+        } else {
+            Some(&done[(y - 1) * stride..])
+        };
         let row = &mut rest[..stride];
         for x in 0..stride {
             let a = if x >= channels { row[x - channels] } else { 0 };
             let b = up.map_or(0, |u| u[x]);
-            let c = if x >= channels { up.map_or(0, |u| u[x - channels]) } else { 0 };
+            let c = if x >= channels {
+                up.map_or(0, |u| u[x - channels])
+            } else {
+                0
+            };
             let add = match filter {
                 0 => 0,
                 1 => a,
@@ -136,7 +155,12 @@ pub fn decode(png: &[u8]) -> anyhow::Result<Image> {
             row[x] = line[x].wrapping_add(add);
         }
     }
-    Ok(Image { width, height, channels, pixels })
+    Ok(Image {
+        width,
+        height,
+        channels,
+        pixels,
+    })
 }
 
 /// The blake3 of a PNG's size and RGB pixels, in hex: equal for the same
@@ -182,9 +206,15 @@ mod tests {
         assert_eq!((image.width, image.height, image.channels), (w, h, 3));
         assert_eq!(image.pixels, rgb);
         assert_eq!(image.rgb(1, 1), [7, 3, 200]);
-        assert_eq!(pixels_hash(&png).unwrap(), pixels_hash(&crate::screenshot::encode_png(w, h, &rgb)).unwrap());
+        assert_eq!(
+            pixels_hash(&png).unwrap(),
+            pixels_hash(&crate::screenshot::encode_png(w, h, &rgb)).unwrap()
+        );
         rgb[5] ^= 1;
-        assert_ne!(pixels_hash(&png).unwrap(), pixels_hash(&crate::screenshot::encode_png(w, h, &rgb)).unwrap());
+        assert_ne!(
+            pixels_hash(&png).unwrap(),
+            pixels_hash(&crate::screenshot::encode_png(w, h, &rgb)).unwrap()
+        );
     }
 
     #[test]
@@ -201,7 +231,12 @@ mod trivial_tests {
     use super::Image;
 
     fn img(px: &[[u8; 3]]) -> Image {
-        Image { width: px.len() as u32, height: 1, channels: 3, pixels: px.iter().flatten().copied().collect() }
+        Image {
+            width: px.len() as u32,
+            height: 1,
+            channels: 3,
+            pixels: px.iter().flatten().copied().collect(),
+        }
     }
 
     #[test]
@@ -210,7 +245,10 @@ mod trivial_tests {
         let mut mostly = vec![[0u8, 0, 0]; 100];
         mostly[0] = [255, 255, 255];
         assert!(img(&mostly).trivial().is_some(), "99% black");
-        assert!(img(&[[1, 1, 1]; 100]).trivial().is_some(), "dark: mean luminance 1");
+        assert!(
+            img(&[[1, 1, 1]; 100]).trivial().is_some(),
+            "dark: mean luminance 1"
+        );
         let real: Vec<[u8; 3]> = (0..100u8).map(|i| [i, i.wrapping_mul(2), 200]).collect();
         assert!(img(&real).trivial().is_none());
     }

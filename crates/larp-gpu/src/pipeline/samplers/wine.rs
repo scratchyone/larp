@@ -127,7 +127,11 @@ pub(crate) fn listed_at(root: &std::path::Path) -> bool {
 /// warm manifest (`super::manifest`): the list's order (append-only, so a
 /// blob made under it stays valid) or the order pipelines happen to be made.
 pub(crate) fn identity() -> &'static [u8] {
-    if on() { b"sampler list order" } else { b"unordered" }
+    if on() {
+        b"sampler list order"
+    } else {
+        b"unordered"
+    }
 }
 
 fn path() -> Option<PathBuf> {
@@ -181,7 +185,11 @@ pub(crate) fn know_desc(device: &ID3D12Device, d: &D3D12_STATIC_SAMPLER_DESC) {
         device,
         &[StaticSampler {
             filter: d.Filter.0 as u32,
-            address: [d.AddressU.0 as u32, d.AddressV.0 as u32, d.AddressW.0 as u32],
+            address: [
+                d.AddressU.0 as u32,
+                d.AddressV.0 as u32,
+                d.AddressW.0 as u32,
+            ],
             mip_lod_bias: d.MipLODBias,
             max_anisotropy: d.MaxAnisotropy,
             comparison: d.ComparisonFunc.0 as u32,

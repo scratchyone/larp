@@ -98,7 +98,11 @@ pub fn set_cap(fps: u32) {
 
 /// A new interval starts from now, after the last tick handed out.
 fn restart(c: &mut Clock, interval: Duration) {
-    c.first = LAST.iter().map(|t| t.load(Ordering::Relaxed)).max().unwrap_or(0);
+    c.first = LAST
+        .iter()
+        .map(|t| t.load(Ordering::Relaxed))
+        .max()
+        .unwrap_or(0);
     c.start = Instant::now();
     c.interval = interval;
 }
@@ -286,8 +290,8 @@ fn sleep_precise(dur: Duration) {
 fn sleep_high_res_timer(dur: Duration) -> bool {
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::System::Threading::{
-        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, INFINITE,
-        SetWaitableTimer, WaitForSingleObject,
+        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, INFINITE, SetWaitableTimer,
+        WaitForSingleObject,
     };
 
     struct HighResTimer(HANDLE);
@@ -327,9 +331,7 @@ fn sleep_high_res_timer(dur: Duration) -> bool {
             return false;
         }
         // SAFETY: live thread-local waitable timer handle and valid `due_time` pointer.
-        let ok = unsafe {
-            SetWaitableTimer(t.0, &due_time, 0, None, std::ptr::null(), 0) != 0
-        };
+        let ok = unsafe { SetWaitableTimer(t.0, &due_time, 0, None, std::ptr::null(), 0) != 0 };
         if !ok {
             return false;
         }

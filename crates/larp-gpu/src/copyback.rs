@@ -42,9 +42,9 @@
 //! triangle collection's seed) goes up whole to the card.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 #[cfg(feature = "diagnostics")]
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -320,10 +320,19 @@ pub mod check {
         }
         // SAFETY: the title's query object, which the sampler reads.
         unsafe {
-            let count = (query as *const u8).add(12).cast::<u32>().read_unaligned().min(3) as usize;
+            let count = (query as *const u8)
+                .add(12)
+                .cast::<u32>()
+                .read_unaligned()
+                .min(3) as usize;
             for k in 0..count {
                 for at in [24 + 32 * k, 120 + 32 * k] {
-                    buffers::judge_read((query as *const u8).add(at).cast::<usize>().read_unaligned());
+                    buffers::judge_read(
+                        (query as *const u8)
+                            .add(at)
+                            .cast::<usize>()
+                            .read_unaligned(),
+                    );
                 }
             }
         }
@@ -400,7 +409,6 @@ pub(crate) fn report(frames: f64) {
         ever[WATER_READS],
     );
 }
-
 
 #[cfg(test)]
 mod source_dedup_tests {

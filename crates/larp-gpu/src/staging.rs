@@ -74,7 +74,8 @@ impl Usage {
     }
 
     fn expired(&mut self, finished: u64, now: u64) -> bool {
-        self.reusable(finished) && now.saturating_sub(*self.idle_since.get_or_insert(now)) >= IDLE_MS
+        self.reusable(finished)
+            && now.saturating_sub(*self.idle_since.get_or_insert(now)) >= IDLE_MS
     }
 }
 
@@ -131,7 +132,12 @@ impl Staging {
     /// No arenas yet. `name`: what its arenas are called on the host;
     /// `made`: told of each upload buffer made (whether an arena, bytes).
     pub(crate) const fn new(name: &'static str, made: fn(bool, u64)) -> Staging {
-        Staging { arenas: Vec::new(), current: None, name, made }
+        Staging {
+            arenas: Vec::new(),
+            current: None,
+            name,
+            made,
+        }
     }
 
     /// Upload memory for `len` bytes: from an arena, or a buffer of its own
@@ -140,7 +146,12 @@ impl Staging {
     /// lock let go and cuts from with [`Staging::cut_with`].
     pub(crate) fn cut(&mut self, len: u64) -> Result<Piece, Want> {
         let (name, made) = (self.name, self.made);
-        let want = |own| Want { len, own, name, made };
+        let want = |own| Want {
+            len,
+            own,
+            name,
+            made,
+        };
         if len > ARENA_PIECE_MOST {
             return Err(want(true));
         }
@@ -173,13 +184,27 @@ impl Staging {
             if made.len < len {
                 return Err(made);
             }
-            return Ok(Piece { buffer: made.buffer, offset: 0, data: made.data, arena: None });
+            return Ok(Piece {
+                buffer: made.buffer,
+                offset: 0,
+                data: made.data,
+                arena: None,
+            });
         }
         if len > ARENA_PIECE_MOST {
             return Err(made);
         }
-        let arena = Some(Arena { buffer: made.buffer, data: made.data, used: 0, usage: Usage::default() });
-        let i = self.arenas.iter().position(Option::is_none).unwrap_or(self.arenas.len());
+        let arena = Some(Arena {
+            buffer: made.buffer,
+            data: made.data,
+            used: 0,
+            usage: Usage::default(),
+        });
+        let i = self
+            .arenas
+            .iter()
+            .position(Option::is_none)
+            .unwrap_or(self.arenas.len());
         if i == self.arenas.len() {
             self.arenas.push(arena);
         } else {
@@ -207,7 +232,8 @@ impl Staging {
     }
 
     fn has_room(&self, piece: u64) -> bool {
-        self.current.is_some_and(|i| self.arenas[i].as_ref().unwrap().used + piece <= ARENA)
+        self.current
+            .is_some_and(|i| self.arenas[i].as_ref().unwrap().used + piece <= ARENA)
     }
 
     /// A piece of `piece` bytes (on 16) from the current arena, which has
@@ -220,7 +246,12 @@ impl Staging {
         a.usage.waiting += 1;
         a.usage.idle_since = None;
         // SAFETY: inside the arena's mapping (`ARENA` bytes).
-        Piece { buffer: a.buffer.clone(), offset: at, data: unsafe { a.data.add(at as usize) }, arena: Some(i) }
+        Piece {
+            buffer: a.buffer.clone(),
+            offset: at,
+            data: unsafe { a.data.add(at as usize) },
+            arena: Some(i),
+        }
     }
 
     /// A piece cut from arena `arena` (a [`Piece`]'s) is taken by
@@ -233,7 +264,6 @@ impl Staging {
             usage.sent_in = usage.sent_in.max(number);
         }
     }
-
 }
 
 /// Upload memory a [`Staging::cut`] wants made: an arena, or a buffer of
@@ -257,7 +287,12 @@ impl Want {
             crate::host::name(&buffer, || name.into());
         }
         (self.made)(!self.own, bytes);
-        Some(Made { buffer, data, own: self.own, len: bytes })
+        Some(Made {
+            buffer,
+            data,
+            own: self.own,
+            len: bytes,
+        })
     }
 }
 
@@ -275,7 +310,11 @@ mod tests {
 
     #[test]
     fn a_spare_waits_for_every_piece_and_its_last_submission() {
-        let mut usage = Usage { waiting: 1, sent_in: 12, idle_since: None };
+        let mut usage = Usage {
+            waiting: 1,
+            sent_in: 12,
+            idle_since: None,
+        };
         assert!(!usage.expired(12, 0));
         assert!(!usage.expired(12, IDLE_MS));
         usage.waiting = 0;
@@ -291,7 +330,16 @@ mod tests {
     #[ignore = "requires D3D12 upload buffers"]
     fn trimming_a_spare_preserves_the_indices_of_queued_uploads() {
         let mut staging = Staging::new("test upload", |_, _| {});
-        let make = || Want { len: ARENA_PIECE_MOST, own: false, name: "test upload", made: |_, _| {} }.make().unwrap();
+        let make = || {
+            Want {
+                len: ARENA_PIECE_MOST,
+                own: false,
+                name: "test upload",
+                made: |_, _| {},
+            }
+            .make()
+            .unwrap()
+        };
         let first = staging.cut_with(ARENA_PIECE_MOST, make()).ok().unwrap();
         for _ in 1..ARENA / ARENA_PIECE_MOST {
             let piece = staging.cut(ARENA_PIECE_MOST).ok().unwrap();
@@ -329,7 +377,8 @@ mod tests {
         impl Drop for TrackedBuffer {
             fn drop(&mut self) {
                 if self.lock_held.load(Ordering::Acquire) {
-                    self.observed_lock_held_on_drop.store(true, Ordering::Release);
+                    self.observed_lock_held_on_drop
+                        .store(true, Ordering::Release);
                 }
                 self.drops.fetch_add(1, Ordering::Relaxed);
             }
@@ -349,7 +398,11 @@ mod tests {
                 },
                 data: std::ptr::null_mut(),
                 used: ARENA,
-                usage: Usage { waiting: 0, sent_in, idle_since: None },
+                usage: Usage {
+                    waiting: 0,
+                    sent_in,
+                    idle_since: None,
+                },
             })
         };
 
@@ -388,7 +441,11 @@ mod tests {
                 buffer: id,
                 data: std::ptr::null_mut(),
                 used: ARENA,
-                usage: Usage { waiting, sent_in, idle_since },
+                usage: Usage {
+                    waiting,
+                    sent_in,
+                    idle_since,
+                },
             })
         };
 

@@ -206,7 +206,11 @@ pub(crate) fn bound(compute: bool, uav: bool, slot: u32, address: u64) -> Option
 fn tally_bind(compute: bool, uav: bool, slot: u32, address: u64, size: Option<u64>) {
     let by_address = address != 0 && size.is_none() && size_of_view(address).is_some();
     let mut tally = TALLY.lock().unwrap_or_else(|e| e.into_inner());
-    let binds = tally.get_or_insert_with(Tally::default).binds.entry((compute, uav, slot)).or_default();
+    let binds = tally
+        .get_or_insert_with(Tally::default)
+        .binds
+        .entry((compute, uav, slot))
+        .or_default();
     match (address, size) {
         (0, _) => binds.null += 1,
         (_, Some(_)) => binds.sized += 1,
@@ -270,8 +274,16 @@ pub(crate) fn report(frames: f64) {
     if !HOOKED.load(Relaxed) {
         return;
     }
-    let held = SIZES.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, HashMap::len);
-    let tally = TALLY.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+    let held = SIZES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map_or(0, HashMap::len);
+    let tally = TALLY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+        .unwrap_or_default();
     tracing::debug!(
         "  root view sizes: used, sized views by size; {:.0} a frame stored by the engine's setters, {:.1} a frame \
          stored over before a bind took them; {held} addresses seen",

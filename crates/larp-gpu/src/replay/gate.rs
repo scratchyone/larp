@@ -50,13 +50,18 @@ pub(crate) fn closed<R>(read: impl FnOnce() -> R) -> (R, bool) {
         match GATE.try_write() {
             Ok(g) => break Some(g),
             Err(TryLockError::Poisoned(p)) => break Some(p.into_inner()),
-            Err(TryLockError::WouldBlock) if Instant::now() < until => std::thread::sleep(Duration::from_micros(200)),
+            Err(TryLockError::WouldBlock) if Instant::now() < until => {
+                std::thread::sleep(Duration::from_micros(200))
+            }
             Err(TryLockError::WouldBlock) => break None,
         }
     };
     if guard.is_none() {
         let n = OPENED_WITHOUT.fetch_add(1, Ordering::Relaxed) + 1;
-        tracing::warn!(times = n, "replay capture: a title submission stayed under way; the card's state is read without the gate");
+        tracing::warn!(
+            times = n,
+            "replay capture: a title submission stayed under way; the card's state is read without the gate"
+        );
         CLOSING.store(false, Ordering::Release);
     }
     let had = guard.is_some();

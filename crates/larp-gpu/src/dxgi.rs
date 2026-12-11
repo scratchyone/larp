@@ -245,7 +245,12 @@ extern "system" fn modes(
     let (width, height) = larp_core::NATIVE_OUTPUT
         .get()
         .copied()
-        .filter(|size| !matches!(size, (1280, 720) | (1664, 936) | (1920, 1080) | (2560, 1440) | (3840, 2160)))
+        .filter(|size| {
+            !matches!(
+                size,
+                (1280, 720) | (1664, 936) | (1920, 1080) | (2560, 1440) | (3840, 2160)
+            )
+        })
         .unwrap_or((3840, 2160));
     let mode = Mode {
         width,

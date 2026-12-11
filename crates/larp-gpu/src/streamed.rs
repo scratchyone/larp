@@ -67,7 +67,11 @@ impl Windows {
     /// The address the GPU is given for title address `at`: moved from
     /// window A to window B, as `gctx_set_root_srv` does; else itself.
     pub(crate) fn bound(&self, at: usize) -> usize {
-        if at >= self.cpu && at - self.cpu < self.size { at - self.cpu + self.gpu } else { at }
+        if at >= self.cpu && at - self.cpu < self.size {
+            at - self.cpu + self.gpu
+        } else {
+            at
+        }
     }
 }
 
@@ -76,12 +80,19 @@ impl Windows {
 static WINDOWS: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
 
 fn windows() -> Option<Windows> {
-    let w = Windows { cpu: WINDOWS[0].load(Relaxed), size: WINDOWS[1].load(Relaxed), gpu: WINDOWS[2].load(Relaxed) };
+    let w = Windows {
+        cpu: WINDOWS[0].load(Relaxed),
+        size: WINDOWS[1].load(Relaxed),
+        gpu: WINDOWS[2].load(Relaxed),
+    };
     (w.size != 0).then_some(w)
 }
 
 fn note_windows(w: Windows) {
-    if WINDOWS[1].load(Relaxed) == w.size && WINDOWS[0].load(Relaxed) == w.cpu && WINDOWS[2].load(Relaxed) == w.gpu {
+    if WINDOWS[1].load(Relaxed) == w.size
+        && WINDOWS[0].load(Relaxed) == w.cpu
+        && WINDOWS[2].load(Relaxed) == w.gpu
+    {
         return;
     }
     WINDOWS[0].store(w.cpu, Relaxed);
@@ -105,7 +116,8 @@ pub(crate) fn alias(at: usize) -> Option<usize> {
 
 /// Diagnostics: placements and releases told.
 #[cfg(feature = "diagnostics")]
-static TOLD: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+static TOLD: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// The title placed a resource whose physical chunks are `chunks`
 /// (address in window A as its map names it, bytes): each is final from
@@ -132,13 +144,19 @@ pub fn placed(windows: Windows, chunks: &[(usize, usize)]) {
     note_windows(windows);
     #[cfg(feature = "diagnostics")]
     TOLD[0].fetch_add(1, Relaxed);
-    let chunks: Vec<(usize, usize)> = chunks.iter().copied().filter(|&(title, size)| title != 0 && size != 0).collect();
+    let chunks: Vec<(usize, usize)> = chunks
+        .iter()
+        .copied()
+        .filter(|&(title, size)| title != 0 && size != 0)
+        .collect();
     // In window A, where the title's memory is.
     let given = crate::mips::placed_pages(&chunks);
     crate::mips::placed_arena_textures(&chunks);
     for &(title, size) in &chunks {
         let start = windows.bound(title);
-        let Some(end) = start.checked_add(size) else { continue };
+        let Some(end) = start.checked_add(size) else {
+            continue;
+        };
         crate::finals::make(Class::Streamed, start, end, title, "a placement");
     }
     give_up(&given);
@@ -152,7 +170,9 @@ pub fn placed(windows: Windows, chunks: &[(usize, usize)]) {
 /// and a later read finds zeros). What each did is counted
 /// (`crate::mips::given_up`).
 fn give_up(pages: &[(usize, usize)]) {
-    use windows_sys::Win32::System::Memory::{DiscardVirtualMemory, MEM_RESET, PAGE_NOACCESS, VirtualAlloc};
+    use windows_sys::Win32::System::Memory::{
+        DiscardVirtualMemory, MEM_RESET, PAGE_NOACCESS, VirtualAlloc,
+    };
     if pages.is_empty() {
         return;
     }
@@ -207,7 +227,17 @@ pub enum Release {
 /// back to the pager: what is final there stops being so. Called before
 /// the title's function runs, so before the range can be handed out again.
 pub fn released(windows: Windows, title: usize, size: usize, how: Release) {
-    crate::replay::side::words(crate::replay::side::Side::StreamedReleased, &[windows.cpu as u64, windows.size as u64, windows.gpu as u64, title as u64, size as u64, u64::from(matches!(how, Release::InMap))]);
+    crate::replay::side::words(
+        crate::replay::side::Side::StreamedReleased,
+        &[
+            windows.cpu as u64,
+            windows.size as u64,
+            windows.gpu as u64,
+            title as u64,
+            size as u64,
+            u64::from(matches!(how, Release::InMap)),
+        ],
+    );
     let _zone = larp_tracy::zone_fine!("streamed: released");
     // Textures the title placed there leave `crate::texevents`.
     crate::texevents::released(windows.bound(title), size.max(1));
@@ -278,7 +308,12 @@ pub(crate) fn report(frames: f64) {
     tracing::debug!(
         "  streamed chunks per frame, read from title memory inside final ranges: {}; once per generation {:.2} MB; \
          by the check {:.2} MB",
-        readers.iter().enumerate().map(|(i, w)| format!("{w} {:.2} MB", mb(READ_INSIDE + i))).collect::<Vec<_>>().join(", "),
+        readers
+            .iter()
+            .enumerate()
+            .map(|(i, w)| format!("{w} {:.2} MB", mb(READ_INSIDE + i)))
+            .collect::<Vec<_>>()
+            .join(", "),
         mb(READ_INSIDE + Reader::Once as usize),
         mb(READ_INSIDE + Reader::Check as usize),
     );

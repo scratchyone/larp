@@ -55,7 +55,11 @@ pub(crate) fn show(heap: &crate::descriptor::host::HostHeap, first_dynamic: u32)
     }
     let slot = larp_shader::emit::loop_report_slot();
     if first_dynamic + 1 != slot {
-        tracing::warn!(first_dynamic, slot, "loop report: not shown in a view heap whose slots lie elsewhere");
+        tracing::warn!(
+            first_dynamic,
+            slot,
+            "loop report: not shown in a view heap whose slots lie elsewhere"
+        );
         return;
     }
     if let Some(made) = made() {
@@ -77,7 +81,8 @@ pub(crate) fn report() {
         // SAFETY: the mapping of DWORDS dwords. Shaders store into it while it is read and
         // cleared: an entry read or cleared in the middle of a store is told by its mark, and
         // its loop stores again on its next stop.
-        let d: [u32; 4] = std::array::from_fn(|i| unsafe { data.add(entry * 4 + i).read_volatile() });
+        let d: [u32; 4] =
+            std::array::from_fn(|i| unsafe { data.add(entry * 4 + i).read_volatile() });
         if d == [0; 4] {
             continue;
         }
@@ -101,7 +106,11 @@ pub(crate) fn report() {
             again += 1;
         }
     }
-    let programs = found.keys().map(|k| k.0).collect::<std::collections::BTreeSet<_>>().len();
+    let programs = found
+        .keys()
+        .map(|k| k.0)
+        .collect::<std::collections::BTreeSet<_>>()
+        .len();
     tracing::debug!(
         loops = found.len(),
         programs,

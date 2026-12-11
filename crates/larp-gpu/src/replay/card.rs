@@ -184,8 +184,20 @@ pub mod kind {
 
     /// Every kind.
     pub const ALL: [u16; 14] = [
-        TEXTURE, TWIN, TWIN_PLANE, PLACED, VIEW_ENTRY, MIP_HANDLE, KEPT, BUFFER, WINDOW, PIECES, READBACK_BUFFER,
-        QUERY_ANSWERS, RT_STRUCTURE, PRESENTED,
+        TEXTURE,
+        TWIN,
+        TWIN_PLANE,
+        PLACED,
+        VIEW_ENTRY,
+        MIP_HANDLE,
+        KEPT,
+        BUFFER,
+        WINDOW,
+        PIECES,
+        READBACK_BUFFER,
+        QUERY_ANSWERS,
+        RT_STRUCTURE,
+        PRESENTED,
     ];
 
     /// A short name for file names and lines.
@@ -264,7 +276,12 @@ impl Tally {
         for k in kind::ALL {
             let i = usize::from(k).min(15);
             if self.pieces[i] != 0 {
-                out += &format!("{} {} ({:.1} MiB) ", kind::name(k), self.pieces[i], self.bytes[i] as f64 / 1048576.0);
+                out += &format!(
+                    "{} {} ({:.1} MiB) ",
+                    kind::name(k),
+                    self.pieces[i],
+                    self.bytes[i] as f64 / 1048576.0
+                );
             }
         }
         let mut why = std::collections::BTreeMap::<&str, u64>::new();
@@ -396,7 +413,10 @@ impl Meta {
         let mut r = Reader(bytes);
         anyhow::ensure!(r.take(4)? == META_MAGIC, "card meta: not a meta record");
         let version = u16::from_le_bytes(r.array()?);
-        anyhow::ensure!(version == META_VERSION, "card meta: version {version}, this build reads {META_VERSION}");
+        anyhow::ensure!(
+            version == META_VERSION,
+            "card meta: version {version}, this build reads {META_VERSION}"
+        );
         let meta = match r.take(1)?[0] {
             1 => {
                 let mut t = TextureMeta::default();
@@ -406,7 +426,13 @@ impl Meta {
                 for w in &mut t.title {
                     *w = u32::from_le_bytes(r.array()?);
                 }
-                for w in [&mut t.layout, &mut t.row_bytes, &mut t.rows, &mut t.depth, &mut t.flags] {
+                for w in [
+                    &mut t.layout,
+                    &mut t.row_bytes,
+                    &mut t.rows,
+                    &mut t.depth,
+                    &mut t.flags,
+                ] {
                     *w = u32::from_le_bytes(r.array()?);
                 }
                 Meta::Texture(t)
@@ -418,13 +444,25 @@ impl Meta {
                 let flags = u32::from_le_bytes(r.array()?);
                 let pages = u32::from_le_bytes(r.array()?) as usize;
                 let bits = r.take(pages.div_ceil(8))?;
-                let stale = (0..pages).map(|i| bits[i / 8] >> (i % 8) & 1 == 1).collect();
-                Meta::Buffer(BufferMeta { start, len, placement, flags, stale })
+                let stale = (0..pages)
+                    .map(|i| bits[i / 8] >> (i % 8) & 1 == 1)
+                    .collect();
+                Meta::Buffer(BufferMeta {
+                    start,
+                    len,
+                    placement,
+                    flags,
+                    stale,
+                })
             }
             3 => return Ok(Meta::Other(r.0.to_vec())),
             other => anyhow::bail!("card meta: unknown record {other}"),
         };
-        anyhow::ensure!(r.0.is_empty(), "card meta: {} bytes past the record", r.0.len());
+        anyhow::ensure!(
+            r.0.is_empty(),
+            "card meta: {} bytes past the record",
+            r.0.len()
+        );
         Ok(meta)
     }
 }
@@ -462,7 +500,13 @@ pub fn variant_of(words: &[u64]) -> u64 {
 /// laid out with `row_pitch` between rows (and `rows * row_pitch` between
 /// slices, as `GetCopyableFootprints` lays a subresource out) into packed
 /// rows. `None` if `pitched` is too short.
-pub fn pack_rows(pitched: &[u8], row_pitch: usize, row_bytes: usize, rows: usize, depth: usize) -> Option<Vec<u8>> {
+pub fn pack_rows(
+    pitched: &[u8],
+    row_pitch: usize,
+    row_bytes: usize,
+    rows: usize,
+    depth: usize,
+) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(row_bytes * rows * depth);
     for z in 0..depth {
         for y in 0..rows {
@@ -476,12 +520,22 @@ pub fn pack_rows(pitched: &[u8], row_pitch: usize, row_bytes: usize, rows: usize
 /// The reverse of [`pack_rows`]: packed rows into a buffer with
 /// `row_pitch` between rows. `None` if `packed` is not the size the
 /// footprint says.
-pub fn unpack_rows(packed: &[u8], row_pitch: usize, row_bytes: usize, rows: usize, depth: usize) -> Option<Vec<u8>> {
+pub fn unpack_rows(
+    packed: &[u8],
+    row_pitch: usize,
+    row_bytes: usize,
+    rows: usize,
+    depth: usize,
+) -> Option<Vec<u8>> {
     if packed.len() != row_bytes * rows * depth || row_pitch < row_bytes {
         return None;
     }
     let mut out = vec![0u8; row_pitch * rows * depth];
-    for (i, row) in packed.chunks(row_bytes.max(1)).enumerate().take(rows * depth) {
+    for (i, row) in packed
+        .chunks(row_bytes.max(1))
+        .enumerate()
+        .take(rows * depth)
+    {
         out[i * row_pitch..i * row_pitch + row_bytes].copy_from_slice(row);
     }
     Some(out)
@@ -513,7 +567,11 @@ pub fn page_stale(copied: u64, written: u64) -> bool {
 /// The asking number [`restored_stamps`] needs, made non-zero by an asking
 /// with nothing in it when the journal has none yet.
 pub fn stamp_now(asked: u64) -> (u64, bool) {
-    if asked == 0 { (1, true) } else { (asked, false) }
+    if asked == 0 {
+        (1, true)
+    } else {
+        (asked, false)
+    }
 }
 
 /// The order [`seed`] writes pieces in: by address and variant, so one
@@ -538,9 +596,18 @@ pub struct HashSink {
 
 impl Sink for HashSink {
     fn put(&mut self, key: &Key, meta: &[u8], bytes: &[u8]) -> anyhow::Result<()> {
-        anyhow::ensure!(!self.hashes.contains_key(key), "card oracle: two pieces under one key {key:?}");
-        self.hashes
-            .insert(*key, (bytes.len() as u64, *blake3::hash(bytes).as_bytes(), *blake3::hash(meta).as_bytes()));
+        anyhow::ensure!(
+            !self.hashes.contains_key(key),
+            "card oracle: two pieces under one key {key:?}"
+        );
+        self.hashes.insert(
+            *key,
+            (
+                bytes.len() as u64,
+                *blake3::hash(bytes).as_bytes(),
+                *blake3::hash(meta).as_bytes(),
+            ),
+        );
         Ok(())
     }
 }
@@ -601,7 +668,9 @@ pub struct Wanted {
 pub fn parse_wanted(text: &str) -> anyhow::Result<Vec<Wanted>> {
     let mut out = Vec::new();
     for part in text.split(',').map(str::trim).filter(|p| !p.is_empty()) {
-        let (k, a) = part.split_once(':').map_or((part, None), |(k, a)| (k, Some(a)));
+        let (k, a) = part
+            .split_once(':')
+            .map_or((part, None), |(k, a)| (k, Some(a)));
         let kind = match k {
             "*" => None,
             k => Some(kind::parse(k).ok_or_else(|| anyhow::anyhow!("card dump: no kind {k:?}"))?),
@@ -609,7 +678,8 @@ pub fn parse_wanted(text: &str) -> anyhow::Result<Vec<Wanted>> {
         let address = a
             .map(|a| {
                 let a = a.trim_start_matches("0x");
-                u64::from_str_radix(a, 16).map_err(|e| anyhow::anyhow!("card dump: address {a:?}: {e}"))
+                u64::from_str_radix(a, 16)
+                    .map_err(|e| anyhow::anyhow!("card dump: address {a:?}: {e}"))
             })
             .transpose()?;
         out.push(Wanted { kind, address });
@@ -629,13 +699,19 @@ pub struct DumpSink<'a> {
 impl DumpSink<'_> {
     /// The file name a key is dumped under (without extension).
     pub fn name(key: &Key) -> String {
-        format!("{}-{:x}-{}-{:016x}", kind::name(key.kind), key.address, key.sub, key.variant)
+        format!(
+            "{}-{:x}-{}-{:016x}",
+            kind::name(key.kind),
+            key.address,
+            key.sub,
+            key.variant
+        )
     }
 
     fn wants(&self, key: &Key) -> bool {
-        self.wanted
-            .iter()
-            .any(|w| w.kind.is_none_or(|k| k == key.kind) && w.address.is_none_or(|a| a == key.address))
+        self.wanted.iter().any(|w| {
+            w.kind.is_none_or(|k| k == key.kind) && w.address.is_none_or(|a| a == key.address)
+        })
     }
 }
 
@@ -661,7 +737,9 @@ impl Sink for DumpSink<'_> {
 /// target holds (the reader assumes, or is told). `None` for pieces that
 /// are not texture bytes.
 pub fn dump_json(key: &Key, meta: &[u8], bytes: &[u8]) -> Option<String> {
-    let Ok(Meta::Texture(t)) = Meta::decode(meta) else { return None };
+    let Ok(Meta::Texture(t)) = Meta::decode(meta) else {
+        return None;
+    };
     if bytes.is_empty() {
         return None;
     }
@@ -701,9 +779,18 @@ const HEADER: usize = 2 + 8 + 4 + 8 + 4 + 8;
 impl Pack {
     /// A new pack at `path` (made, or emptied).
     pub fn create(path: &Path) -> anyhow::Result<Pack> {
-        let mut file = std::fs::File::options().read(true).write(true).create(true).truncate(true).open(path)?;
+        let mut file = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(path)?;
         file.write_all(PACK_MAGIC)?;
-        Ok(Pack { path: path.to_owned(), file, index: Default::default() })
+        Ok(Pack {
+            path: path.to_owned(),
+            file,
+            index: Default::default(),
+        })
     }
 
     /// The pack at `path`, its index read.
@@ -728,19 +815,35 @@ impl Pack {
             let meta = u32::from_le_bytes(r.array()?);
             let bytes = u64::from_le_bytes(r.array()?);
             let body = at + HEADER as u64;
-            anyhow::ensure!(body + u64::from(meta) + bytes <= len, "{}: record at {at} cut short", path.display());
-            anyhow::ensure!(index.insert(key, (body, meta, bytes)).is_none(), "{}: {key:?} twice", path.display());
+            anyhow::ensure!(
+                body + u64::from(meta) + bytes <= len,
+                "{}: record at {at} cut short",
+                path.display()
+            );
+            anyhow::ensure!(
+                index.insert(key, (body, meta, bytes)).is_none(),
+                "{}: {key:?} twice",
+                path.display()
+            );
             at = body + u64::from(meta) + bytes;
             file.seek(SeekFrom::Start(at))?;
         }
-        Ok(Pack { path: path.to_owned(), file, index })
+        Ok(Pack {
+            path: path.to_owned(),
+            file,
+            index,
+        })
     }
 }
 
 impl Sink for Pack {
     fn put(&mut self, key: &Key, meta: &[u8], bytes: &[u8]) -> anyhow::Result<()> {
         let at = self.file.seek(SeekFrom::End(0))?;
-        anyhow::ensure!(!self.index.contains_key(key), "{}: {key:?} put twice", self.path.display());
+        anyhow::ensure!(
+            !self.index.contains_key(key),
+            "{}: {key:?} put twice",
+            self.path.display()
+        );
         let mut h = Vec::with_capacity(HEADER);
         h.extend_from_slice(&key.kind.to_le_bytes());
         h.extend_from_slice(&key.address.to_le_bytes());
@@ -751,7 +854,10 @@ impl Sink for Pack {
         self.file.write_all(&h)?;
         self.file.write_all(meta)?;
         self.file.write_all(bytes)?;
-        self.index.insert(*key, (at + HEADER as u64, meta.len() as u32, bytes.len() as u64));
+        self.index.insert(
+            *key,
+            (at + HEADER as u64, meta.len() as u32, bytes.len() as u64),
+        );
         Ok(())
     }
 }
@@ -762,8 +868,10 @@ impl Source for Pack {
     }
 
     fn get(&self, key: &Key) -> anyhow::Result<(Vec<u8>, Vec<u8>)> {
-        let &(at, meta, bytes) =
-            self.index.get(key).ok_or_else(|| anyhow::anyhow!("{}: no {key:?}", self.path.display()))?;
+        let &(at, meta, bytes) = self
+            .index
+            .get(key)
+            .ok_or_else(|| anyhow::anyhow!("{}: no {key:?}", self.path.display()))?;
         let mut file = &self.file;
         file.seek(SeekFrom::Start(at))?;
         let mut m = vec![0u8; meta as usize];
@@ -820,7 +928,12 @@ mod tests {
     use super::*;
 
     fn key(kind: u16, address: u64, sub: u32, variant: u64) -> Key {
-        Key { kind, address, sub, variant }
+        Key {
+            kind,
+            address,
+            sub,
+            variant,
+        }
     }
 
     #[test]
@@ -842,7 +955,13 @@ mod tests {
     fn buffer_meta_round_trips_odd_page_counts() {
         for pages in [0usize, 1, 7, 8, 9, 65] {
             let stale = (0..pages).map(|i| i % 3 == 1).collect();
-            let m = Meta::Buffer(BufferMeta { start: 0x20_0000_0000, len: 65536 * pages as u64, placement: 4, flags: flag::CARD_ONLY, stale });
+            let m = Meta::Buffer(BufferMeta {
+                start: 0x20_0000_0000,
+                len: 65536 * pages as u64,
+                placement: 4,
+                flags: flag::CARD_ONLY,
+                stale,
+            });
             assert_eq!(Meta::decode(&m.encode()).unwrap(), m, "{pages} pages");
         }
     }
@@ -865,7 +984,10 @@ mod tests {
         assert_eq!(a, variant_of(&[3, 256, 256, 1, 9, 28]));
         assert_ne!(a, variant_of(&[3, 256, 256, 1, 9, 29]));
         // Pinned: a capture made by one build is read by another.
-        assert_eq!(variant_of(&[]), u64::from_le_bytes(blake3::hash(b"").as_bytes()[..8].try_into().unwrap()));
+        assert_eq!(
+            variant_of(&[]),
+            u64::from_le_bytes(blake3::hash(b"").as_bytes()[..8].try_into().unwrap())
+        );
     }
 
     #[test]
@@ -896,7 +1018,11 @@ mod tests {
     fn stamps_restore_what_the_run_would_refresh() {
         let copied = [4u64, 0, 6, 6];
         let written = [5u64, 0, 6, 7];
-        let stale: Vec<bool> = copied.iter().zip(written).map(|(&c, w)| page_stale(c, w)).collect();
+        let stale: Vec<bool> = copied
+            .iter()
+            .zip(written)
+            .map(|(&c, w)| page_stale(c, w))
+            .collect();
         assert_eq!(stale, [true, true, false, true]);
 
         // The player: memory restored, write watch reset; its journal is at
@@ -930,10 +1056,19 @@ mod tests {
         b.put(&key(kind::PRESENTED, 0, 0, 0), b"", b"p").unwrap();
         assert!(a.put(&t, b"", b"").is_err(), "one key twice");
         let d = a.differ(&b);
-        assert_eq!(d, vec![(w, "bytes differ"), (key(kind::PRESENTED, 0, 0, 0), "only in the second")]);
+        assert_eq!(
+            d,
+            vec![
+                (w, "bytes differ"),
+                (key(kind::PRESENTED, 0, 0, 0), "only in the second")
+            ]
+        );
         let lines = a.lines();
         assert_eq!(lines.lines().count(), 2);
-        assert!(lines.starts_with("texture 0x002000000000 0 0000000000001234 6 "), "{lines}");
+        assert!(
+            lines.starts_with("texture 0x002000000000 0 0000000000001234 6 "),
+            "{lines}"
+        );
         assert!(lines.contains(&hex(blake3::hash(b"pixels").as_bytes())));
     }
 
@@ -943,14 +1078,22 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let mut hashes = HashSink::default();
         {
-            let mut d = DumpSink { inner: &mut hashes, folder: dir.clone(), wanted: parse_wanted("texture:0x10, buffer").unwrap() };
-            d.put(&key(kind::TEXTURE, 0x10, 2, 5), b"meta", b"abc").unwrap();
-            d.put(&key(kind::TEXTURE, 0x20, 0, 5), b"meta", b"def").unwrap();
+            let mut d = DumpSink {
+                inner: &mut hashes,
+                folder: dir.clone(),
+                wanted: parse_wanted("texture:0x10, buffer").unwrap(),
+            };
+            d.put(&key(kind::TEXTURE, 0x10, 2, 5), b"meta", b"abc")
+                .unwrap();
+            d.put(&key(kind::TEXTURE, 0x20, 0, 5), b"meta", b"def")
+                .unwrap();
             d.put(&key(kind::BUFFER, 0x99, 0, 0), b"", b"ghi").unwrap();
         }
         assert_eq!(hashes.hashes.len(), 3);
-        let mut files: Vec<String> =
-            std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        let mut files: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
         files.sort();
         assert_eq!(
             files,
@@ -961,15 +1104,41 @@ mod tests {
                 "texture-10-2-0000000000000005.meta"
             ]
         );
-        assert_eq!(std::fs::read(dir.join("texture-10-2-0000000000000005.bin")).unwrap(), b"abc");
-        let tm = TextureMeta { host: [3, 1920, 1080, 1, 4, 10, 1, 4], row_bytes: 3840, rows: 540, depth: 1, layout: 6, ..Default::default() };
-        let json = dump_json(&key(kind::TEXTURE, 0x20, 5, 1), &Meta::Texture(tm).encode(), b"x").unwrap();
-        assert!(json.starts_with("{\"format\": 10, \"width\": 960, \"height\": 540, \"row_pitch\": 3840,"), "{json}");
+        assert_eq!(
+            std::fs::read(dir.join("texture-10-2-0000000000000005.bin")).unwrap(),
+            b"abc"
+        );
+        let tm = TextureMeta {
+            host: [3, 1920, 1080, 1, 4, 10, 1, 4],
+            row_bytes: 3840,
+            rows: 540,
+            depth: 1,
+            layout: 6,
+            ..Default::default()
+        };
+        let json = dump_json(
+            &key(kind::TEXTURE, 0x20, 5, 1),
+            &Meta::Texture(tm).encode(),
+            b"x",
+        )
+        .unwrap();
+        assert!(
+            json.starts_with(
+                "{\"format\": 10, \"width\": 960, \"height\": 540, \"row_pitch\": 3840,"
+            ),
+            "{json}"
+        );
         assert!(json.contains("\"subresource\": 5"));
         assert!(dump_json(&key(kind::BUFFER, 0, 0, 0), b"", b"x").is_none());
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(parse_wanted("nothing:1").is_err());
-        assert_eq!(parse_wanted("*").unwrap(), vec![Wanted { kind: None, address: None }]);
+        assert_eq!(
+            parse_wanted("*").unwrap(),
+            vec![Wanted {
+                kind: None,
+                address: None
+            }]
+        );
     }
 
     #[test]
@@ -991,7 +1160,12 @@ mod tests {
         assert!(p.get(&key(1, 1, 1, 1)).is_err());
         // Cut short: refused, not misread.
         let len = std::fs::metadata(&path).unwrap().len();
-        std::fs::File::options().write(true).open(&path).unwrap().set_len(len - 1).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(len - 1)
+            .unwrap();
         assert!(Pack::open(&path).is_err());
         std::fs::remove_file(&path).unwrap();
     }

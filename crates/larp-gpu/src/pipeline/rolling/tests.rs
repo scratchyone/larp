@@ -23,8 +23,10 @@ impl Scratch {
             .unwrap()
             .as_nanos();
         let seq = NONCE.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir()
-            .join(format!("larp-rolling-{tag}-{}-{stamp}-{seq}", std::process::id()));
+        let path = std::env::temp_dir().join(format!(
+            "larp-rolling-{tag}-{}-{stamp}-{seq}",
+            std::process::id()
+        ));
         fs::create_dir_all(&path).unwrap();
         Self(path)
     }
@@ -191,16 +193,15 @@ impl RollingHarness {
                 FallbackLookup::Missing => {
                     // First-jump legacy 95bc573 O(1) shader cache lookup.
                     if let Some((container, build_95bc573, rules)) = legacy_95bc573_probe
-                        && let Some((old_hs, old_key)) =
-                            crate::shader_cache::lookup_with_build_in(
-                                &self.shader_cache,
-                                "shader.dxil",
-                                &build_95bc573,
-                                false,
-                                false,
-                                &rules,
-                                container,
-                            )
+                        && let Some((old_hs, old_key)) = crate::shader_cache::lookup_with_build_in(
+                            &self.shader_cache,
+                            "shader.dxil",
+                            &build_95bc573,
+                            false,
+                            false,
+                            &rules,
+                            container,
+                        )
                     {
                         let old_abi = compute_pipeline_abi_hash(
                             kind,
@@ -379,8 +380,14 @@ fn layer1_content_addressed_hit_across_translator_version_change_with_zero_recom
         true,
         None,
     );
-    assert!(!stale2, "identical emitted DXIL must not enter rolling upgrade");
-    assert_eq!(h.recompiles, 1, "Layer 1 content-addressed hit must trigger 0 recompiles");
+    assert!(
+        !stale2,
+        "identical emitted DXIL must not enter rolling upgrade"
+    );
+    assert_eq!(
+        h.recompiles, 1,
+        "Layer 1 content-addressed hit must trigger 0 recompiles"
+    );
     assert_eq!(h.content_hits, 1);
     assert_eq!(pso2.plib_name, pso1.plib_name);
 }
@@ -464,7 +471,10 @@ fn layer2_rolling_upgrade_serves_old_gen_immediately_then_atomically_swaps_live_
         None,
     );
     assert!(stale_tail && stale_drawn);
-    assert_eq!(h.recompiles, 2, "startup must perform 0 blocking recompiles");
+    assert_eq!(
+        h.recompiles, 2,
+        "startup must perform 0 blocking recompiles"
+    );
     assert_eq!(h.fallback_hits, 2);
     assert_eq!(served_drawn.gen_tag, "v1");
 
@@ -530,7 +540,11 @@ fn first_jump_imports_legacy_95bc573_cache_without_prior_fallback_index() {
             gen_tag: "95bc573",
         },
     );
-    assert_eq!(h.fallback.len(), 0, "no rolling-fallback.bin before first jump");
+    assert_eq!(
+        h.fallback.len(),
+        0,
+        "no rolling-fallback.bin before first jump"
+    );
 
     // Now boot Stage 2 (new DXIL from HOME-2577 bloat grinder, same per-pipeline abi_hash).
     let stage2_hs = sample_host_shader(HwStage::Ps, b"DXBC_STAGE2_BLOAT_GRINDER", &[]);
@@ -550,9 +564,15 @@ fn first_jump_imports_legacy_95bc573_cache_without_prior_fallback_index() {
         Some((container, build_95bc573, rules)),
     );
 
-    assert!(used_old_gen, "Stage 2 must boot off existing 95bc573 .plib PSO");
+    assert!(
+        used_old_gen,
+        "Stage 2 must boot off existing 95bc573 .plib PSO"
+    );
     assert_eq!(served.gen_tag, "95bc573");
-    assert_eq!(h.recompiles, 0, "first jump from 95bc573 must perform 0 blocking recompiles");
+    assert_eq!(
+        h.recompiles, 0,
+        "first jump from 95bc573 must perform 0 blocking recompiles"
+    );
     assert_eq!(h.legacy_95bc573_hits, 1);
     assert_eq!(
         h.fallback.len(),
@@ -626,10 +646,16 @@ fn per_pipeline_abi_hash_refuses_only_affected_pipelines_and_keeps_others_cached
         true,
         None,
     );
-    assert!(!cs_stale, "ABI-changed compute pipeline must NOT serve old-gen PSO");
+    assert!(
+        !cs_stale,
+        "ABI-changed compute pipeline must NOT serve old-gen PSO"
+    );
     assert_eq!(cs_served.gen_tag, "v2");
     assert_eq!(h.abi_refused, 1);
-    assert_eq!(h.recompiles, 3, "only ABI-changed pipeline recompiles synchronously");
+    assert_eq!(
+        h.recompiles, 3,
+        "only ABI-changed pipeline recompiles synchronously"
+    );
 
     // Graphics pipeline's own abi_hash did NOT change -> STILL boots off old-gen PSO with 0 recompile!
     let (ps_served, ps_stale) = h.build_or_fallback(
@@ -646,9 +672,15 @@ fn per_pipeline_abi_hash_refuses_only_affected_pipelines_and_keeps_others_cached
         true,
         None,
     );
-    assert!(ps_stale, "untouched graphics pipeline keeps rolling fallback");
+    assert!(
+        ps_stale,
+        "untouched graphics pipeline keeps rolling fallback"
+    );
     assert_eq!(ps_served.gen_tag, "v1");
-    assert_eq!(h.recompiles, 3, "untouched graphics pipeline must NOT recompile synchronously");
+    assert_eq!(
+        h.recompiles, 3,
+        "untouched graphics pipeline must NOT recompile synchronously"
+    );
 }
 
 #[test]
@@ -694,7 +726,10 @@ fn kill_switch_zero_restores_strict_synchronous_compilation() {
         true,
         None,
     );
-    assert!(!stale, "LARP_ROLLING_SHADERS=0 must never serve stale old-gen PSO");
+    assert!(
+        !stale,
+        "LARP_ROLLING_SHADERS=0 must never serve stale old-gen PSO"
+    );
     assert_eq!(served.gen_tag, "v2");
     assert_eq!(h.recompiles, 2);
     assert_eq!(h.fallback_hits, 0);
@@ -787,11 +822,15 @@ fn plib_compaction_keeps_disk_bounded_and_never_drops_live_psos() {
 
 #[test]
 fn legacy_probe_hits_diagnostics_and_zero_rules_fallbacks() {
-    let dir = std::env::temp_dir().join(format!("larp-legacy-probe-fallbacks-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "larp-legacy-probe-fallbacks-{}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let shader_cache = Cache::open(dir.join("shaders")).unwrap();
-    let build = crate::shader_cache::legacy_95bc573_build_for_test(10_000, 999_999, 900_000, true, 127);
+    let build =
+        crate::shader_cache::legacy_95bc573_build_for_test(10_000, 999_999, 900_000, true, 127);
 
     // Case 1: Entry written by a `--features diagnostics` build (diagnostics=true) is found
     // even when probed unconditionally from any build.
@@ -859,9 +898,8 @@ fn startup_old_gen_plib_hit_invokes_zero_new_gen_translations() {
     std::fs::create_dir_all(&dir).unwrap();
     let shader_cache = Cache::open(dir.join("shaders")).unwrap();
 
-    let old_build = crate::shader_cache::legacy_95bc573_build_for_test(
-        10_000, 999_999, 900_000, true, 127,
-    );
+    let old_build =
+        crate::shader_cache::legacy_95bc573_build_for_test(10_000, 999_999, 900_000, true, 127);
     let new_build = [0xEEu8; 32];
     let rules = [0u8; 32];
     let container = b"test-container-zero-translate-startup";
@@ -921,7 +959,10 @@ fn startup_old_gen_plib_hit_invokes_zero_new_gen_translations() {
         new_gen_translate_calls.fetch_add(1, Ordering::Relaxed);
     }
 
-    assert!(served_from_plib, "must serve old-gen PSO from .plib on startup");
+    assert!(
+        served_from_plib,
+        "must serve old-gen PSO from .plib on startup"
+    );
     assert_eq!(
         new_gen_translate_calls.load(Ordering::Relaxed),
         0,
@@ -933,7 +974,10 @@ fn startup_old_gen_plib_hit_invokes_zero_new_gen_translations() {
 
 #[test]
 fn rolling_concurrency_and_pace_defaults_and_clamping() {
-    assert_eq!(parse_rolling_concurrency(None, 32), DEFAULT_ROLLING_CONCURRENCY);
+    assert_eq!(
+        parse_rolling_concurrency(None, 32),
+        DEFAULT_ROLLING_CONCURRENCY
+    );
     assert_eq!(DEFAULT_ROLLING_CONCURRENCY, 2);
     assert_eq!(parse_rolling_concurrency(None, 16), 2);
     assert_eq!(parse_rolling_concurrency(None, 6), 2);

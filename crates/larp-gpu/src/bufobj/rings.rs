@@ -74,7 +74,9 @@ fn read<T: Copy>(at: usize) -> Option<T> {
 }
 
 fn state() -> State {
-    let Some(w) = WATCH.get() else { return State::default() };
+    let Some(w) = WATCH.get() else {
+        return State::default();
+    };
     let flags = w.tls_index.and_then(|index| {
         let array = tls_array();
         if array == 0 {
@@ -88,7 +90,11 @@ fn state() -> State {
     });
     let live = read::<u32>(w.live_counter);
     let snapshot = read::<usize>(w.snapshot_counter).and_then(read::<u32>);
-    State { flags, live, snapshot }
+    State {
+        flags,
+        live,
+        snapshot,
+    }
 }
 
 /// This thread's TLS array (`TEB.ThreadLocalStoragePointer`).
@@ -96,7 +102,9 @@ fn state() -> State {
 fn tls_array() -> usize {
     let array: usize;
     // SAFETY: reads the TEB field of the calling thread.
-    unsafe { std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags)) };
+    unsafe {
+        std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags))
+    };
     array
 }
 
@@ -118,7 +126,10 @@ fn number(n: Option<u32>) -> String {
 
 /// The ring's own counter: the count, and the frame it advanced at.
 fn counter_words(counter: Option<u64>) -> String {
-    counter.map_or_else(|| "?".to_owned(), |c| format!("{} (advanced at frame {})", c as u32, c >> 32))
+    counter.map_or_else(
+        || "?".to_owned(),
+        |c| format!("{} (advanced at frame {})", c as u32, c >> 32),
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -159,7 +170,14 @@ fn ring_words(name: usize) -> String {
 /// opened on this thread: `ring` the ring object, `member` the index of
 /// the member locked (`None`: not one of `members`), `members` the memory
 /// of its `count` members, `counter` its counter after the lock.
-pub(crate) fn opened(name: usize, ring: usize, member: Option<u8>, members: [usize; 3], count: u8, counter: u64) {
+pub(crate) fn opened(
+    name: usize,
+    ring: usize,
+    member: Option<u8>,
+    members: [usize; 3],
+    count: u8,
+    counter: u64,
+) {
     let state = state();
     let same = state.live.is_some() && state.live == state.snapshot;
     {
@@ -167,7 +185,13 @@ pub(crate) fn opened(name: usize, ring: usize, member: Option<u8>, members: [usi
         let at = match rings.iter().position(|r| r.name == name) {
             Some(at) => at,
             None => {
-                rings.push(Ring { name, ring, members, count, opens: [None; 3] });
+                rings.push(Ring {
+                    name,
+                    ring,
+                    members,
+                    count,
+                    opens: [None; 3],
+                });
                 rings.len() - 1
             }
         };
@@ -182,7 +206,10 @@ pub(crate) fn opened(name: usize, ring: usize, member: Option<u8>, members: [usi
     }
     let times = {
         let mut opens = OPENS.lock().unwrap_or_else(|e| e.into_inner());
-        let n = opens.get_or_insert_with(HashMap::new).entry((name, state.flags, same)).or_default();
+        let n = opens
+            .get_or_insert_with(HashMap::new)
+            .entry((name, state.flags, same))
+            .or_default();
         *n += 1;
         *n
     };
@@ -216,14 +243,19 @@ pub(crate) fn used(object: &Object, address: u64, asked: u64, kept: u64, who: &s
                 .map(|m| (r.name, r.ring, m, r.opens[m]))
         })
     };
-    let Some((name, ring, member, open)) = found else { return };
+    let Some((name, ring, member, open)) = found else {
+        return;
+    };
     let state = state();
     let chain = title_chain_within::<48>();
     let title = in_title(chain[0]).unwrap_or(false);
     let times = {
         let mut uses = USES.lock().unwrap_or_else(|e| e.into_inner());
         let key = (name, open.map(|o| o.state.flags), state.flags, title);
-        let n = uses.get_or_insert_with(HashMap::new).entry(key).or_default();
+        let n = uses
+            .get_or_insert_with(HashMap::new)
+            .entry(key)
+            .or_default();
         *n += 1;
         *n
     };
@@ -235,7 +267,8 @@ pub(crate) fn used(object: &Object, address: u64, asked: u64, kept: u64, who: &s
     tracing::debug!(
         ring = ring_words(name),
         member,
-        opened_thread = open.map_or_else(|| "no open seen".to_owned(), |o| flags_words(o.state.flags)),
+        opened_thread =
+            open.map_or_else(|| "no open seen".to_owned(), |o| flags_words(o.state.flags)),
         opened_live = number(open.and_then(|o| o.state.live)),
         opened_snapshot = number(open.and_then(|o| o.state.snapshot)),
         opened_ring_counter = counter_words(open.map(|o| o.counter)),
@@ -285,7 +318,11 @@ pub(crate) fn report() {
                     ring_words(*name),
                     opened.map_or_else(|| "(no open seen)".to_owned(), flags_words),
                     flags_words(*used),
-                    if *title { "" } else { " (nearest frame not the title's)" }
+                    if *title {
+                        ""
+                    } else {
+                        " (nearest frame not the title's)"
+                    }
                 )
             })
             .collect()
@@ -294,7 +331,15 @@ pub(crate) fn report() {
         "  buffer objects, the watched rings since the start: write locks opened by (ring, thread flags, live == \
          snapshot): {}; lists' first uses of a member under its open write lock by (ring, thread flags at the open, at \
          the use, said when the nearest frame at the use is not the title's): {}",
-        if opens.is_empty() { "none".to_owned() } else { opens.join(", ") },
-        if uses.is_empty() { "none".to_owned() } else { uses.join(", ") },
+        if opens.is_empty() {
+            "none".to_owned()
+        } else {
+            opens.join(", ")
+        },
+        if uses.is_empty() {
+            "none".to_owned()
+        } else {
+            uses.join(", ")
+        },
     );
 }

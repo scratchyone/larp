@@ -79,7 +79,11 @@ static FALLBACKS: AtomicU64 = AtomicU64::new(0);
 
 /// Returns `[dispatches, gpu_bytes, fallbacks]`.
 pub(crate) fn stats() -> [u64; 3] {
-    [DISPATCHES.load(Relaxed), GPU_BYTES.load(Relaxed), FALLBACKS.load(Relaxed)]
+    [
+        DISPATCHES.load(Relaxed),
+        GPU_BYTES.load(Relaxed),
+        FALLBACKS.load(Relaxed),
+    ]
 }
 
 pub(crate) fn note_fallback() {
@@ -89,9 +93,12 @@ pub(crate) fn note_fallback() {
 /// Parses an opt-in boolean env var (`1`, `true`, `on`, `yes`). Unset or
 /// anything else returns `false`.
 pub(crate) fn parse_opt_in(value: Option<&str>) -> bool {
-    value
-        .map(str::trim)
-        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("yes"))
+    value.map(str::trim).is_some_and(|v| {
+        v == "1"
+            || v.eq_ignore_ascii_case("true")
+            || v.eq_ignore_ascii_case("on")
+            || v.eq_ignore_ascii_case("yes")
+    })
 }
 
 /// Parses `LARP_GPU_DETILE_MIN_BYTES`, falling back to [`DEFAULT_MIN_BYTES`].
@@ -108,7 +115,10 @@ pub(crate) fn is_enabled() -> bool {
     *ON.get_or_init(|| {
         let on = parse_opt_in(std::env::var("LARP_GPU_DETILE").ok().as_deref());
         if on {
-            tracing::info!(min_bytes = min_bytes(), "gpu_detile: RDNA2 GPU compute texture detiling enabled (LARP_GPU_DETILE=1)");
+            tracing::info!(
+                min_bytes = min_bytes(),
+                "gpu_detile: RDNA2 GPU compute texture detiling enabled (LARP_GPU_DETILE=1)"
+            );
         }
         on
     })
@@ -212,7 +222,10 @@ pub(crate) fn plan_dispatch(
     if row_pitch < min_row_bytes {
         return None;
     }
-    if elem >= 4 && (!g.base_offset.is_multiple_of(u64::from(elem)) || !g.slice_size.is_multiple_of(u64::from(elem))) {
+    if elem >= 4
+        && (!g.base_offset.is_multiple_of(u64::from(elem))
+            || !g.slice_size.is_multiple_of(u64::from(elem)))
+    {
         return None;
     }
     if src_len < layout.bytes_from(mip) || src_len > u64::from(u32::MAX) {
@@ -222,7 +235,8 @@ pub(crate) fn plan_dispatch(
     let src_slice_size = u32::try_from(g.slice_size).ok()?;
     let dst_base = u32::try_from(dst_offset).ok()?;
     let dst_depth_pitch = row_pitch.checked_mul(rows)?;
-    let dst_end = dst_offset.checked_add(u64::from(dst_depth_pitch).checked_mul(u64::from(g.depth))?)?;
+    let dst_end =
+        dst_offset.checked_add(u64::from(dst_depth_pitch).checked_mul(u64::from(g.depth))?)?;
     if dst_end > u64::from(u32::MAX) {
         return None;
     }
@@ -242,7 +256,13 @@ pub(crate) fn plan_dispatch(
     let groups_x = linear_words_x.div_ceil(8);
     let groups_y = g.height.div_ceil(8);
     let groups_z = g.depth;
-    if groups_x == 0 || groups_y == 0 || groups_z == 0 || groups_x > MAX_GROUPS || groups_y > MAX_GROUPS || groups_z > MAX_GROUPS {
+    if groups_x == 0
+        || groups_y == 0
+        || groups_z == 0
+        || groups_x > MAX_GROUPS
+        || groups_y > MAX_GROUPS
+        || groups_z > MAX_GROUPS
+    {
         return None;
     }
     let constants = DetileConstants {
@@ -263,7 +283,10 @@ pub(crate) fn plan_dispatch(
         z_bits: g.z_bits,
         linear_words_x,
     };
-    Some(Dispatch { constants, groups: [groups_x, groups_y, groups_z] })
+    Some(Dispatch {
+        constants,
+        groups: [groups_x, groups_y, groups_z],
+    })
 }
 
 /// Allocates a card-local UAV scratch buffer of at least `bytes` bytes for
@@ -281,14 +304,20 @@ pub(crate) fn alloc_scratch(device: &ID3D12Device, bytes: u64) -> Option<ID3D12R
     ) {
         return Some(buf);
     }
-    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+    let heap = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_DEFAULT,
+        ..Default::default()
+    };
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
         Width: size,
         Height: 1,
         DepthOrArraySize: 1,
         MipLevels: 1,
-        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
         Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
         Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
         ..Default::default()
@@ -352,12 +381,20 @@ mod tests {
         let c = &dispatch.constants;
 
         let load_u32 = |off: u32| -> u32 {
-            assert_eq!(off & 3, 0, "ByteAddressBuffer::Load requires 4-byte alignment (got {off})");
+            assert_eq!(
+                off & 3,
+                0,
+                "ByteAddressBuffer::Load requires 4-byte alignment (got {off})"
+            );
             let i = off as usize;
             u32::from_le_bytes(src[i..i + 4].try_into().unwrap())
         };
         let store_u32 = |buf: &mut [u8], off: u32, val: u32| {
-            assert_eq!(off & 3, 0, "RWByteAddressBuffer::Store requires 4-byte alignment (got {off})");
+            assert_eq!(
+                off & 3,
+                0,
+                "RWByteAddressBuffer::Store requires 4-byte alignment (got {off})"
+            );
             let i = off as usize;
             buf[i..i + 4].copy_from_slice(&val.to_le_bytes());
         };
@@ -379,7 +416,11 @@ mod tests {
             let tail_y = c.tail_xy >> 16;
 
             let slab = if thick != 0 { z >> bd_log2 } else { z };
-            let inner_z = if thick != 0 { z & ((1u32 << bd_log2) - 1) } else { 0 };
+            let inner_z = if thick != 0 {
+                z & ((1u32 << bd_log2) - 1)
+            } else {
+                0
+            };
             let tx = x + tail_x;
             let ty = y + tail_y;
             let bx = tx >> bw_log2;
@@ -466,7 +507,11 @@ mod tests {
         let layout = Layout::new(&desc).expect("valid layout");
         let raw_len = (layout.size as usize).next_multiple_of(4);
         let tiled = fill_pattern(raw_len, seed);
-        let slices = if desc.dimension == Dimension::Tex3d { 1 } else { layout.slices };
+        let slices = if desc.dimension == Dimension::Tex3d {
+            1
+        } else {
+            layout.slices
+        };
         for mip in 0..desc.mips {
             let m = &layout.mips[mip as usize];
             let row_bytes = m.width * desc.element_bytes;
@@ -489,8 +534,16 @@ mod tests {
                     )
                     .expect("CPU detile must succeed");
 
-                let dispatch = plan_dispatch(&layout, mip, slice, dst_offset, row_pitch, rows, raw_len as u64)
-                    .expect("GPU detile dispatch must plan cleanly");
+                let dispatch = plan_dispatch(
+                    &layout,
+                    mip,
+                    slice,
+                    dst_offset,
+                    row_pitch,
+                    rows,
+                    raw_len as u64,
+                )
+                .expect("GPU detile dispatch must plan cleanly");
                 let mut gpu_out = vec![0x55u8; dst_offset as usize + total_bytes];
                 simulate_shader(&dispatch, &tiled, &mut gpu_out);
 
@@ -524,14 +577,21 @@ mod tests {
         let res = crate::host::compile(SHADER_SOURCE, s!("main"), s!("cs_5_1"));
         match res {
             Ok(bytecode) => {
-                assert!(bytecode.len() > 64, "compiled DXBC bytecode unexpectedly small: {} bytes", bytecode.len());
+                assert!(
+                    bytecode.len() > 64,
+                    "compiled DXBC bytecode unexpectedly small: {} bytes",
+                    bytecode.len()
+                );
                 assert_eq!(&bytecode[..4], b"DXBC", "expected DXBC container header");
             }
             // Ubuntu's stock Wine 9.0 d3dcompiler_47 (vkd3d 1.10) returns E_NOTIMPL
             // for every cs_5_1 shader; any actual syntax/compile error returns E_FAIL
             // and still fails this test. Native Windows / DXC validates cs_5_1/cs_6_0.
-            Err(e) if crate::host::on_wine() && e.code() == windows::Win32::Foundation::E_NOTIMPL => {}
-            Err(e) => panic!("RDNA2 GPU detile HLSL compute shader failed to compile via D3DCompile: {e:?}"),
+            Err(e)
+                if crate::host::on_wine() && e.code() == windows::Win32::Foundation::E_NOTIMPL => {}
+            Err(e) => panic!(
+                "RDNA2 GPU detile HLSL compute shader failed to compile via D3DCompile: {e:?}"
+            ),
         }
     }
 
@@ -693,8 +753,15 @@ mod tests {
         let depth_pitch = row_pitch as usize * m0.height as usize;
 
         let mut cpu_out = vec![0u8; depth_pitch];
-        full.detile(&full_tiled, 0, 1, &mut cpu_out, row_pitch as usize, depth_pitch)
-            .expect("full CPU detile");
+        full.detile(
+            &full_tiled,
+            0,
+            1,
+            &mut cpu_out,
+            row_pitch as usize,
+            depth_pitch,
+        )
+        .expect("full CPU detile");
 
         let dispatch = plan_dispatch(&relocated, 0, 0, 0, row_pitch, m0.height, mip0_len)
             .expect("relocated GPU dispatch");
@@ -703,7 +770,10 @@ mod tests {
 
         for y in 0..m0.height as usize {
             let s = y * row_pitch as usize;
-            assert_eq!(&gpu_out[s..s + row_bytes as usize], &cpu_out[s..s + row_bytes as usize]);
+            assert_eq!(
+                &gpu_out[s..s + row_bytes as usize],
+                &cpu_out[s..s + row_bytes as usize]
+            );
         }
     }
 

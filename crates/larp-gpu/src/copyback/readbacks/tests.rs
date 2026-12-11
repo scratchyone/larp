@@ -461,7 +461,11 @@ fn seqlock_detects_cpu_write_and_rejects_mid_check_landing() {
     let hash_cpu = *blake3::hash(&next_buf).as_bytes();
     assert_eq!(
         rb.compare_seqlocked(|| Some(hash_cpu)),
-        Compared::Different { now: hash_cpu, seq: 4, had_hash: true }
+        Compared::Different {
+            now: hash_cpu,
+            seq: 4,
+            had_hash: true
+        }
     );
 }
 
@@ -470,8 +474,11 @@ fn seqlock_concurrent_land_and_upload_never_produce_false_different() {
     use std::sync::atomic::{AtomicBool, AtomicUsize};
 
     const LEN: usize = 256;
-    let storage: Arc<Vec<std::sync::atomic::AtomicU8>> =
-        Arc::new((0..LEN).map(|_| std::sync::atomic::AtomicU8::new(0)).collect());
+    let storage: Arc<Vec<std::sync::atomic::AtomicU8>> = Arc::new(
+        (0..LEN)
+            .map(|_| std::sync::atomic::AtomicU8::new(0))
+            .collect(),
+    );
     let init = vec![0u8; LEN];
     let rb = test_readback(&init);
     let done = Arc::new(AtomicBool::new(false));

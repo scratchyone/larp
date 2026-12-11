@@ -200,7 +200,9 @@ unsafe impl Sync for Context {}
 
 impl Drop for Context {
     fn drop(&mut self) {
-        let Some(api) = ffx::api(self.library) else { return };
+        let Some(api) = ffx::api(self.library) else {
+            return;
+        };
         // Every list of ours that named the context has run (as for NGX's
         // feature, `crate::dlssfg`). The SDK's shutdown configures the
         // context off first to flush its replacement swap chain's work,
@@ -208,7 +210,11 @@ impl Drop for Context {
         // SAFETY: a context the runtime made.
         let result = unsafe { (api.destroy)(&mut self.handle, std::ptr::null()) };
         if result != OK {
-            tracing::warn!(result, generator = self.library.name(), "frame generation: the context could not be destroyed");
+            tracing::warn!(
+                result,
+                generator = self.library.name(),
+                "frame generation: the context could not be destroyed"
+            );
         }
     }
 }
@@ -265,10 +271,18 @@ impl Context {
     ) -> Result<Context, String> {
         let api = ffx::api(library).ok_or("no FidelityFX runtime")?;
         let mut backend = ffx::backend().ok_or("no host device")?;
-        let mut version =
-            CreateVersion { header: Header { kind: ffx::CREATE_FRAMEGENERATION_VERSION, next: &mut backend.header }, version: HEADERS_VERSION };
+        let mut version = CreateVersion {
+            header: Header {
+                kind: ffx::CREATE_FRAMEGENERATION_VERSION,
+                next: &mut backend.header,
+            },
+            version: HEADERS_VERSION,
+        };
         let mut desc = CreateDesc {
-            header: Header { kind: ffx::CREATE_FRAMEGENERATION, next: &mut version.header },
+            header: Header {
+                kind: ffx::CREATE_FRAMEGENERATION,
+                next: &mut version.header,
+            },
             flags,
             display: size,
             max_render: render,
@@ -279,7 +293,9 @@ impl Context {
         // no allocation callbacks.
         let result = unsafe { (api.create)(&mut handle, &mut desc.header, std::ptr::null()) };
         if result != OK || handle.is_null() {
-            return Err(format!("the context could not be made (FidelityFX {result})"));
+            return Err(format!(
+                "the context could not be made (FidelityFX {result})"
+            ));
         }
         // (DittoSR's own context answers no version query.)
         let provider = ffx::provider(library, &mut handle).unwrap_or_else(|| match library {
@@ -287,15 +303,32 @@ impl Context {
             ffx::Library::Ditto => "DittoSR".to_owned(),
         });
         let mut usage = MemoryUsage::default();
-        let mut query = MemoryQuery { header: Header::new(ffx::QUERY_FRAMEGENERATION_GPU_MEMORY_USAGE), usage: &mut usage };
+        let mut query = MemoryQuery {
+            header: Header::new(ffx::QUERY_FRAMEGENERATION_GPU_MEMORY_USAGE),
+            usage: &mut usage,
+        };
         // SAFETY: a context the runtime made; it writes the usage.
-        let memory = if unsafe { (api.query)(&mut handle, &mut query.header) } == OK { usage.total } else { 0 };
-        Ok(Context { library, handle, next: AtomicU64::new(0), provider, memory })
+        let memory = if unsafe { (api.query)(&mut handle, &mut query.header) } == OK {
+            usage.total
+        } else {
+            0
+        };
+        Ok(Context {
+            library,
+            handle,
+            next: AtomicU64::new(0),
+            provider,
+            memory,
+        })
     }
 
     /// Records the generation of the frame before `f`'s picture on `list`;
     /// Err: the call that failed and its code.
-    pub(crate) fn generate(&self, list: &ID3D12GraphicsCommandList, f: &Frame) -> Result<(), String> {
+    pub(crate) fn generate(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        f: &Frame,
+    ) -> Result<(), String> {
         let api = ffx::api(self.library).ok_or("no FidelityFX runtime")?;
         let frame = self.next.fetch_add(1, Relaxed);
         let rect = [0, 0, f.size[0] as i32, f.size[1] as i32];
@@ -309,7 +342,9 @@ impl Context {
             generation_callback_context: std::ptr::null_mut(),
             enabled: true,
             allow_async: false,
-            hudless: f.hudless.map_or(Resource::NONE, |t| ffx::resource(t, ffx::STATE_COMPUTE_READ)),
+            hudless: f.hudless.map_or(Resource::NONE, |t| {
+                ffx::resource(t, ffx::STATE_COMPUTE_READ)
+            }),
             flags: NO_SWAP_CHAIN,
             only_generated: false,
             rect,

@@ -169,7 +169,8 @@ mod stats {
     pub(super) static MAPPINGS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
     /// Return addresses of the title's direct `XMemMapPhysicalPages`
     /// calls counted apart, claimed in turn (0 free); the title's image.
-    pub(super) static CALLERS: [AtomicUsize; super::CALLERS] = [const { AtomicUsize::new(0) }; super::CALLERS];
+    pub(super) static CALLERS: [AtomicUsize; super::CALLERS] =
+        [const { AtomicUsize::new(0) }; super::CALLERS];
     pub(super) static IMAGE: AtomicUsize = AtomicUsize::new(0);
     /// Changes of mapping by origin (`crate::mapping_change`): scattered
     /// mappings, the title's direct calls from each of `CALLERS`, from
@@ -237,7 +238,10 @@ pub(crate) fn remapped(len: usize) -> impl Drop {
     struct Counted(std::time::Instant);
     impl Drop for Counted {
         fn drop(&mut self) {
-            stats::REMAPPED[2].fetch_add(self.0.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+            stats::REMAPPED[2].fetch_add(
+                self.0.elapsed().as_micros() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
         }
     }
     use std::sync::atomic::Ordering::Relaxed;
@@ -270,9 +274,11 @@ pub(crate) fn mapping_change(origin: crate::MappingOrigin, map: bool, pages: u64
             // The first `CALLERS` addresses seen keep a slot each.
             let slot = (at != 0)
                 .then(|| {
-                    stats::CALLERS.iter().position(|c| match c.compare_exchange(0, at, Relaxed, Relaxed) {
-                        Ok(_) => true,
-                        Err(held) => held == at,
+                    stats::CALLERS.iter().position(|c| {
+                        match c.compare_exchange(0, at, Relaxed, Relaxed) {
+                            Ok(_) => true,
+                            Err(held) => held == at,
+                        }
                     })
                 })
                 .flatten();
@@ -357,7 +363,8 @@ pub(crate) fn report(frames: f64) {
         let mut text = Vec::new();
         let mut inside = 0;
         for (k, kind) in KIND_NAMES.iter().enumerate() {
-            let [n, us, slow, slow_us] = [0, 1, 2, 3].map(|i| stats::CALLS[p][k][i].swap(0, Relaxed));
+            let [n, us, slow, slow_us] =
+                [0, 1, 2, 3].map(|i| stats::CALLS[p][k][i].swap(0, Relaxed));
             if n == 0 {
                 continue;
             }
@@ -374,16 +381,27 @@ pub(crate) fn report(frames: f64) {
             ));
         }
         if spared > 0 {
-            text.push(format!("write-watch askings spared as known views {:.0}", per(spared)));
+            text.push(format!(
+                "write-watch askings spared as known views {:.0}",
+                per(spared)
+            ));
         }
         if wall == 0 && text.is_empty() {
             continue;
         }
         tracing::debug!(
             "  memory-map calls per frame, {name}: {} {:.1} ms in the calls; {}",
-            if p == 0 { "(no wall time counted),".to_owned() } else { format!("{:.1} ms on the submitting thread,", per(wall) / 1e3) },
+            if p == 0 {
+                "(no wall time counted),".to_owned()
+            } else {
+                format!("{:.1} ms on the submitting thread,", per(wall) / 1e3)
+            },
             per(inside) / 1e3,
-            if text.is_empty() { "none".to_owned() } else { text.join(", ") }
+            if text.is_empty() {
+                "none".to_owned()
+            } else {
+                text.join(", ")
+            }
         );
     }
     let [views, bytes, us] = [0, 1, 2].map(|i| stats::REMAPPED[i].swap(0, Relaxed));
@@ -421,13 +439,21 @@ pub(crate) fn report(frames: f64) {
             continue;
         }
         let from = match o {
-            0 => "XMemMapPhysicalPages called by XMemMapPhysicalPagesScatter (one call per page)".to_owned(),
+            0 => "XMemMapPhysicalPages called by XMemMapPhysicalPagesScatter (one call per page)"
+                .to_owned(),
             _ => match callers.get(o - 1) {
                 Some(&at) if image != 0 && at >= image => {
-                    format!("XMemMapPhysicalPages called by the title, returning to title+{:#x}", at - image)
+                    format!(
+                        "XMemMapPhysicalPages called by the title, returning to title+{:#x}",
+                        at - image
+                    )
                 }
-                Some(&at) => format!("XMemMapPhysicalPages called by the title, returning to {at:#x}"),
-                None => format!("XMemMapPhysicalPages called by the title from other places (past the first {CALLERS})"),
+                Some(&at) => {
+                    format!("XMemMapPhysicalPages called by the title, returning to {at:#x}")
+                }
+                None => format!(
+                    "XMemMapPhysicalPages called by the title from other places (past the first {CALLERS})"
+                ),
             },
         };
         tracing::debug!(
@@ -448,7 +474,10 @@ pub(crate) fn report(frames: f64) {
         per(opened)
     );
     let longest = stats::LONGEST[0].swap(0, Relaxed);
-    let kind = KIND_NAMES.get(stats::LONGEST[1].load(Relaxed) as usize).copied().unwrap_or("?");
+    let kind = KIND_NAMES
+        .get(stats::LONGEST[1].load(Relaxed) as usize)
+        .copied()
+        .unwrap_or("?");
     tracing::debug!(
         "  memory-map calls per frame, all: {:.0} calls {:.1} ms, {:.1} of a ms or more ({:.1} ms); the longest {:.1} ms ({kind})",
         per(all[0]),

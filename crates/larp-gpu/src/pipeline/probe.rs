@@ -80,7 +80,8 @@ impl Body {
         body
     }
     fn bytes(&mut self, bytes: &[u8]) {
-        self.0.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        self.0
+            .extend_from_slice(&(bytes.len() as u32).to_le_bytes());
         self.0.extend_from_slice(bytes);
     }
 }
@@ -128,8 +129,15 @@ fn layout(l: &D3D12_INPUT_LAYOUT_DESC) -> Vec<u8> {
 }
 
 /// Writes one record unless its kind has its share or there is no blob.
-fn take(kind: u8, name: &str, cached: Option<&[u8]>, subs: impl FnOnce() -> Option<Vec<(i32, Vec<u8>)>>) {
-    let (Some(p), Some(cached)) = (probe(), cached) else { return };
+fn take(
+    kind: u8,
+    name: &str,
+    cached: Option<&[u8]>,
+    subs: impl FnOnce() -> Option<Vec<(i32, Vec<u8>)>>,
+) {
+    let (Some(p), Some(cached)) = (probe(), cached) else {
+        return;
+    };
     if TAKEN[kind as usize].fetch_add(1, Relaxed) >= p.most {
         return;
     }
@@ -141,10 +149,13 @@ fn take(kind: u8, name: &str, cached: Option<&[u8]>, subs: impl FnOnce() -> Opti
         body.bytes(&data);
     }
     let _held = WRITING.lock().unwrap_or_else(|e| e.into_inner());
-    let written = std::fs::OpenOptions::new().append(true).open(&p.file).and_then(|mut f| {
-        f.write_all(&(body.0.len() as u32).to_le_bytes())?;
-        f.write_all(&body.0)
-    });
+    let written = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&p.file)
+        .and_then(|mut f| {
+            f.write_all(&(body.0.len() as u32).to_le_bytes())?;
+            f.write_all(&body.0)
+        });
     if let Err(e) = written {
         tracing::warn!(error = %e, "pipeline probe: not written");
     }
@@ -153,7 +164,10 @@ fn take(kind: u8, name: &str, cached: Option<&[u8]>, subs: impl FnOnce() -> Opti
 pub(super) fn compute(name: &str, cs: &D3D12_SHADER_BYTECODE, cached: Option<&[u8]>) {
     take(COMPUTE, name, cached, || {
         Some(vec![
-            (D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE.0, Vec::new()),
+            (
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE.0,
+                Vec::new(),
+            ),
             (D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS.0, code(cs).to_vec()),
         ])
     });
@@ -161,11 +175,20 @@ pub(super) fn compute(name: &str, cs: &D3D12_SHADER_BYTECODE, cached: Option<&[u
 
 pub(super) fn graphics(name: &str, d: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, cached: Option<&[u8]>) {
     take(GRAPHICS, name, cached, || {
-        let mut targets = D3D12_RT_FORMAT_ARRAY { NumRenderTargets: d.NumRenderTargets, ..Default::default() };
+        let mut targets = D3D12_RT_FORMAT_ARRAY {
+            NumRenderTargets: d.NumRenderTargets,
+            ..Default::default()
+        };
         targets.RTFormats = d.RTVFormats;
         let mut subs = vec![
-            (D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE.0, Vec::new()),
-            (D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS.0, code(&d.VS).to_vec()),
+            (
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE.0,
+                Vec::new(),
+            ),
+            (
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS.0,
+                code(&d.VS).to_vec(),
+            ),
         ];
         for (ty, c) in [
             (D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, &d.PS),
@@ -178,16 +201,46 @@ pub(super) fn graphics(name: &str, d: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, cache
             }
         }
         subs.extend([
-            (D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND.0, raw(&d.BlendState).to_vec()),
-            (D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK.0, raw(&d.SampleMask).to_vec()),
-            (D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER.0, raw(&d.RasterizerState).to_vec()),
-            (D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL.0, raw(&d.DepthStencilState).to_vec()),
-            (D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT.0, layout(&d.InputLayout)),
-            (D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE.0, raw(&d.IBStripCutValue).to_vec()),
-            (D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY.0, raw(&d.PrimitiveTopologyType).to_vec()),
-            (D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS.0, raw(&targets).to_vec()),
-            (D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT.0, raw(&d.DSVFormat).to_vec()),
-            (D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC.0, raw(&d.SampleDesc).to_vec()),
+            (
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND.0,
+                raw(&d.BlendState).to_vec(),
+            ),
+            (
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK.0,
+                raw(&d.SampleMask).to_vec(),
+            ),
+            (
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER.0,
+                raw(&d.RasterizerState).to_vec(),
+            ),
+            (
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL.0,
+                raw(&d.DepthStencilState).to_vec(),
+            ),
+            (
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT.0,
+                layout(&d.InputLayout),
+            ),
+            (
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE.0,
+                raw(&d.IBStripCutValue).to_vec(),
+            ),
+            (
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY.0,
+                raw(&d.PrimitiveTopologyType).to_vec(),
+            ),
+            (
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS.0,
+                raw(&targets).to_vec(),
+            ),
+            (
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT.0,
+                raw(&d.DSVFormat).to_vec(),
+            ),
+            (
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC.0,
+                raw(&d.SampleDesc).to_vec(),
+            ),
         ]);
         Some(subs)
     });
@@ -222,11 +275,22 @@ fn sized(ty: i32) -> Option<(usize, usize)> {
         | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS => (size_of::<D3D12_SHADER_BYTECODE>(), 8),
         D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND => (size_of::<D3D12_BLEND_DESC>(), 4),
         D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER => (size_of::<D3D12_RASTERIZER_DESC>(), 4),
-        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL => (size_of::<D3D12_DEPTH_STENCIL_DESC>(), 4),
-        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1 => (size_of::<D3D12_DEPTH_STENCIL_DESC1>(), 4),
-        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT => (size_of::<D3D12_INPUT_LAYOUT_DESC>(), 8),
-        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS => (size_of::<D3D12_RT_FORMAT_ARRAY>(), 4),
-        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC => (size_of::<windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC>(), 4),
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL => {
+            (size_of::<D3D12_DEPTH_STENCIL_DESC>(), 4)
+        }
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1 => {
+            (size_of::<D3D12_DEPTH_STENCIL_DESC1>(), 4)
+        }
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT => {
+            (size_of::<D3D12_INPUT_LAYOUT_DESC>(), 8)
+        }
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS => {
+            (size_of::<D3D12_RT_FORMAT_ARRAY>(), 4)
+        }
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC => (
+            size_of::<windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC>(),
+            4,
+        ),
         D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT => (size_of::<DXGI_FORMAT>(), 4),
         D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK
         | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE

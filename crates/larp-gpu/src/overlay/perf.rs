@@ -84,7 +84,12 @@ fn toggles() -> u32 {
 /// `small` or `compact`; medium for anything else (`1`, `medium`,
 /// `detailed`).
 fn start_size(value: Option<&str>) -> Size {
-    match value.unwrap_or_default().trim().to_ascii_lowercase().as_str() {
+    match value
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
         "" | "0" | "off" | "false" | "no" => Size::Off,
         "mini" | "small" | "compact" => Size::Compact,
         _ => Size::Medium,
@@ -112,7 +117,11 @@ pub fn key(held: bool) {
 fn poll_key() {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     static LAST: AtomicU64 = AtomicU64::new(0);
-    let now = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1;
+    let now = START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64
+        + 1;
     let last = LAST.load(Ordering::Relaxed);
     if last != 0 && now - last < POLL_EVERY_MS {
         return;
@@ -124,7 +133,9 @@ fn poll_key() {
     // SAFETY: plain queries of the foreground window and the key's state.
     let ours = unsafe {
         let window = GetForegroundWindow();
-        !window.is_invalid() && GetWindowThreadProcessId(window, Some(&mut pid)) != 0 && pid == std::process::id()
+        !window.is_invalid()
+            && GetWindowThreadProcessId(window, Some(&mut pid)) != 0
+            && pid == std::process::id()
     };
     if ours {
         // SAFETY: as above.
@@ -225,7 +236,9 @@ pub(crate) fn second(s: Second) {
 
 /// The last [`second`]'s figures; none before the first.
 fn last_second() -> Option<Second> {
-    let f = SECOND.each_ref().map(|v| f64::from(f32::from_bits(v.load(Ordering::Relaxed))));
+    let f = SECOND
+        .each_ref()
+        .map(|v| f64::from(f32::from_bits(v.load(Ordering::Relaxed))));
     if f[1].is_nan() {
         return None;
     }
@@ -291,7 +304,10 @@ mod figures {
 
     /// The newest frames of `times` (milliseconds, oldest first) that make
     /// up `over_ms`: their rate and mean time.
-    pub(super) fn recent_rate(times: impl DoubleEndedIterator<Item = f32>, over_ms: f32) -> Option<(f32, f32)> {
+    pub(super) fn recent_rate(
+        times: impl DoubleEndedIterator<Item = f32>,
+        over_ms: f32,
+    ) -> Option<(f32, f32)> {
         let (mut n, mut sum) = (0u32, 0.0f32);
         for ms in times.rev() {
             if sum >= over_ms {
@@ -307,7 +323,9 @@ mod figures {
     /// of `GetProcessTimes`) over `wall_s` seconds on `cpus` logical
     /// processors.
     pub(super) fn cpu_percent(busy_100ns: u64, wall_s: f64, cpus: u32) -> Option<f32> {
-        (wall_s > 0.0 && cpus > 0).then(|| (busy_100ns as f64 * 1e-7 / (wall_s * f64::from(cpus)) * 100.0).min(100.0) as f32)
+        (wall_s > 0.0 && cpus > 0).then(|| {
+            (busy_100ns as f64 * 1e-7 / (wall_s * f64::from(cpus)) * 100.0).min(100.0) as f32
+        })
     }
 
     /// How a figure stands: fine, worth a look, or a problem.
@@ -387,15 +405,23 @@ mod figures {
     /// of its last dispatch (none before the first): `DLSS RR` with the
     /// preset asked for (unless the default), `DLSS SR`, or the
     /// upscaler's own name.
-    pub(super) fn upscaler(name: &str, rr: Option<bool>, rr_preset: &str, sizes: [u32; 4]) -> (String, Option<String>) {
+    pub(super) fn upscaler(
+        name: &str,
+        rr: Option<bool>,
+        rr_preset: &str,
+        sizes: [u32; 4],
+    ) -> (String, Option<String>) {
         let named = match (name, rr) {
-            ("DLSS", Some(true)) if rr_preset != "default" => format!("DLSS RR  preset {rr_preset}"),
+            ("DLSS", Some(true)) if rr_preset != "default" => {
+                format!("DLSS RR  preset {rr_preset}")
+            }
             ("DLSS", Some(true)) => "DLSS RR".to_owned(),
             ("DLSS", _) => "DLSS SR".to_owned(),
             (other, _) => other.to_owned(),
         };
         let [rw, rh, ow, oh] = sizes;
-        let size = (rw > 0 && rh > 0 && ow > 0 && oh > 0).then(|| format!("{rw}x{rh} -> {ow}x{oh}"));
+        let size =
+            (rw > 0 && rh > 0 && ow > 0 && oh > 0).then(|| format!("{rw}x{rh} -> {ow}x{oh}"));
         (named, size)
     }
 
@@ -412,15 +438,28 @@ mod figures {
 
     /// A time in milliseconds, a decimal under 100 ms.
     pub(super) fn ms(ms: f32) -> String {
-        if ms < 99.95 { format!("{ms:.1}") } else { format!("{ms:.0}") }
+        if ms < 99.95 {
+            format!("{ms:.1}")
+        } else {
+            format!("{ms:.0}")
+        }
     }
 
     /// Streamline's frame generation over a window of present samples
     /// (the title's presents and the frames DLSS-G showed, `seconds`
     /// apart): its multiplier (`last` when no title frame was presented)
     /// and the rate it presented at.
-    pub(super) fn streamline_rate(presents: u64, shown: u64, seconds: f64, last: u32) -> (u32, Option<f32>) {
-        let times = if presents > 0 { ((shown as f64 / presents as f64).round() as u32).max(1) } else { last.max(1) };
+    pub(super) fn streamline_rate(
+        presents: u64,
+        shown: u64,
+        seconds: f64,
+        last: u32,
+    ) -> (u32, Option<f32>) {
+        let times = if presents > 0 {
+            ((shown as f64 / presents as f64).round() as u32).max(1)
+        } else {
+            last.max(1)
+        };
         let rate = (seconds > 0.0 && shown > 0).then(|| (shown as f64 / seconds) as f32);
         (times, rate)
     }
@@ -543,22 +582,31 @@ mod sampler {
         }
         h.last = now;
         let switched = h.size != size;
-        if !switched && h.refreshed.is_some_and(|at| now.duration_since(at) < REFRESH) {
+        if !switched
+            && h.refreshed
+                .is_some_and(|at| now.duration_since(at) < REFRESH)
+        {
             return;
         }
         if switched {
             (h.size, h.columns) = (size, 0);
         }
         h.refreshed = Some(now);
-        h.presents.push_back((now, PRESENTS.load(Ordering::Relaxed), crate::slfg::shown()));
+        h.presents
+            .push_back((now, PRESENTS.load(Ordering::Relaxed), crate::slfg::shown()));
         if h.presents.len() > PRESENT_SAMPLES {
             h.presents.pop_front();
         }
-        if h.cpu.is_none_or(|(at, _)| now.duration_since(at) >= CPU_EVERY) {
+        if h.cpu
+            .is_none_or(|(at, _)| now.duration_since(at) >= CPU_EVERY)
+        {
             let busy = process_cpu_time();
             if let (Some((at, before)), Some(busy)) = (h.cpu, busy) {
-                h.cpu_percent =
-                    figures::cpu_percent(busy.saturating_sub(before), now.duration_since(at).as_secs_f64(), cpus());
+                h.cpu_percent = figures::cpu_percent(
+                    busy.saturating_sub(before),
+                    now.duration_since(at).as_secs_f64(),
+                    cpus(),
+                );
             }
             h.cpu = busy.map(|b| (now, b));
         }
@@ -570,7 +618,12 @@ mod sampler {
         let panel = panel.fit(h.columns);
         h.columns = panel.columns;
         // The corner is the settings menu's (`overlay::panels::place`).
-        super::super::show_in_corner(panel, CornerStyle { compact: compact_strip });
+        super::super::show_in_corner(
+            panel,
+            CornerStyle {
+                compact: compact_strip,
+            },
+        );
     }
 
     /// The machine's logical processors.
@@ -584,9 +637,20 @@ mod sampler {
     fn process_cpu_time() -> Option<u64> {
         use windows_sys::Win32::Foundation::FILETIME;
         use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
-        let [mut created, mut exited, mut kernel, mut user] = [FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 }; 4];
+        let [mut created, mut exited, mut kernel, mut user] = [FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        }; 4];
         // SAFETY: our own process and four times to fill.
-        let ok = unsafe { GetProcessTimes(GetCurrentProcess(), &mut created, &mut exited, &mut kernel, &mut user) };
+        let ok = unsafe {
+            GetProcessTimes(
+                GetCurrentProcess(),
+                &mut created,
+                &mut exited,
+                &mut kernel,
+                &mut user,
+            )
+        };
         let t = |f: FILETIME| (u64::from(f.dwHighDateTime) << 32) | u64::from(f.dwLowDateTime);
         (ok != 0).then(|| t(kernel) + t(user))
     }
@@ -635,15 +699,20 @@ mod sampler {
             let each = crate::dlssfg::generated_each();
             if each > 0 {
                 let name = crate::dlssfg::running().map_or("FG", |g| g.name());
-                return Generation::On(name, each + 1, window.map(|(presents, _, s)| (presents as f64 / s) as f32));
+                return Generation::On(
+                    name,
+                    each + 1,
+                    window.map(|(presents, _, s)| (presents as f64 / s) as f32),
+                );
             }
             match crate::slfg::generating() {
                 crate::slfg::Generating::Off => Generation::Off,
                 crate::slfg::Generating::Paused => Generation::Paused,
                 crate::slfg::Generating::On => {
                     let last = crate::slfg::shown_per_frame();
-                    let (times, rate) = window
-                        .map_or((last, None), |(presents, shown, s)| figures::streamline_rate(presents, shown, s, last));
+                    let (times, rate) = window.map_or((last, None), |(presents, shown, s)| {
+                        figures::streamline_rate(presents, shown, s, last)
+                    });
                     Generation::On("DLSS", times, rate)
                 }
             }
@@ -690,27 +759,44 @@ mod sampler {
     const GENERATED: [u8; 3] = [132, 204, 148];
 
     fn span(column: u16, text: impl Into<String>, tone: Tone) -> Span {
-        Span { column, text: text.into(), tone }
+        Span {
+            column,
+            text: text.into(),
+            tone,
+        }
     }
 
     /// A span that ends at the detailed panel's right edge.
     fn right_span(text: impl Into<String>, tone: Tone) -> Span {
         let text = text.into();
-        span(COLUMNS.saturating_sub(larp_core::i18n::display_width(&text) as u16), text, tone)
+        span(
+            COLUMNS.saturating_sub(larp_core::i18n::display_width(&text) as u16),
+            text,
+            tone,
+        )
     }
 
     /// A row of a label at the left and its value at the right.
     fn line(label: &str, value: impl Into<String>, tone: Tone) -> Row {
-        Row { band: Band::Plain, spans: vec![span(0, label, Tone::Dim), right_span(value, tone)] }
+        Row {
+            band: Band::Plain,
+            spans: vec![span(0, label, Tone::Dim), right_span(value, tone)],
+        }
     }
 
     /// A section's first row: its name bright, its value at the right.
     fn section(name: &str, value: impl Into<String>, tone: Tone) -> Row {
-        Row { band: Band::Plain, spans: vec![span(0, name, Tone::Heading), right_span(value, tone)] }
+        Row {
+            band: Band::Plain,
+            spans: vec![span(0, name, Tone::Heading), right_span(value, tone)],
+        }
     }
 
     fn rule() -> Row {
-        Row { band: Band::Rule, spans: Vec::new() }
+        Row {
+            band: Band::Rule,
+            spans: Vec::new(),
+        }
     }
 
     fn strip(pieces: &[(String, Tone)]) -> Row {
@@ -723,17 +809,23 @@ mod sampler {
                 s
             })
             .collect();
-        Row { band: Band::Plain, spans }
+        Row {
+            band: Band::Plain,
+            spans,
+        }
     }
 
     fn width(row: &Row) -> u16 {
-        row.spans.last().map_or(0, |s| s.column + larp_core::i18n::display_width(&s.text) as u16)
+        row.spans.last().map_or(0, |s| {
+            s.column + larp_core::i18n::display_width(&s.text) as u16
+        })
     }
 
     /// The pacing's colour of the frame time figures (dim before enough
     /// frames).
     fn pacing(f: &Figures) -> Tone {
-        f.stats.map_or(Tone::Dim, |s| health(figures::pacing(s.p99, s.mean)))
+        f.stats
+            .map_or(Tone::Dim, |s| health(figures::pacing(s.p99, s.mean)))
     }
 
     /// The card's busy share and busy time a frame (the share of the frame
@@ -747,7 +839,11 @@ mod sampler {
     /// The colour of the card's busy share, against the title's rate and
     /// its target.
     fn gpu_tone(f: &Figures, busy: f32) -> Tone {
-        health(figures::gpu_busy(busy, f.rate.map(|(fps, _)| fps), f.target_fps))
+        health(figures::gpu_busy(
+            busy,
+            f.rate.map(|(fps, _)| fps),
+            f.target_fps,
+        ))
     }
 
     /// The two lines of the compact strip.
@@ -772,7 +868,10 @@ mod sampler {
         match f.generated {
             Generation::On(_, times, shown) => {
                 first.push((format!("  FG {times}x"), Tone::Dim));
-                first.push((shown.map_or("   -".to_owned(), |r| format!(" {r:>3.0}")), Tone::Rgb(GENERATED)));
+                first.push((
+                    shown.map_or("   -".to_owned(), |r| format!(" {r:>3.0}")),
+                    Tone::Rgb(GENERATED),
+                ));
             }
             Generation::Paused => {
                 first.push(("  FG".to_owned(), Tone::Dim));
@@ -791,11 +890,23 @@ mod sampler {
         if let Some(g) = f.memory {
             let [budget, used, ..] = g[0];
             second.push(("  VRAM".to_owned(), Tone::Dim));
-            second.push((format!(" {:.1}/{:.1}G", gb(used), gb(budget)), health(figures::vram(used, budget))));
+            second.push((
+                format!(" {:.1}/{:.1}G", gb(used), gb(budget)),
+                health(figures::vram(used, budget)),
+            ));
         }
         second.push(("  CPU".to_owned(), Tone::Dim));
-        second.push((f.cpu_percent.map_or("    -".to_owned(), |c| format!(" {c:>3.0}%")), Tone::Value));
-        second.push((f.second.map_or("   -".to_owned(), |s| format!(" {:>4}ms", figures::ms(s.prep_ms as f32))), Tone::Value));
+        second.push((
+            f.cpu_percent
+                .map_or("    -".to_owned(), |c| format!(" {c:>3.0}%")),
+            Tone::Value,
+        ));
+        second.push((
+            f.second.map_or("   -".to_owned(), |s| {
+                format!(" {:>4}ms", figures::ms(s.prep_ms as f32))
+            }),
+            Tone::Value,
+        ));
         let rows = vec![strip(&first), strip(&second)];
         let columns = rows.iter().map(width).max().unwrap_or(0);
         Panel { columns, rows }
@@ -833,16 +944,32 @@ mod sampler {
     /// the pools hold), with a mark at the budget.
     fn memory_bar(budget: u64, used: u64) -> Row {
         let a = crate::hostmem::now();
-        let mut parts: Vec<(u64, [u8; 3])> = a.largest(Place::Card).into_iter().map(|(p, bytes)| (bytes, colour(p))).collect();
+        let mut parts: Vec<(u64, [u8; 3])> = a
+            .largest(Place::Card)
+            .into_iter()
+            .map(|(p, bytes)| (bytes, colour(p)))
+            .collect();
         if a.free[Place::Card as usize] > 0 {
             parts.push((a.free[Place::Card as usize], FREE));
         }
         parts.sort_by_key(|&(bytes, _)| std::cmp::Reverse(bytes));
         let named = a.total(Place::Card);
         let scale = budget.max(used).max(named).max(1);
-        let share = |bytes: u64| (u128::from(bytes) * u128::from(u16::MAX) / u128::from(scale)) as u16;
-        let stacked = parts.iter().map(|&(bytes, c)| (share(bytes), c)).chain([(share(used.saturating_sub(named)), UNNAMED)]).collect();
-        Row { band: Band::Meter { parts: stacked, mark: Some(share(budget)), thick: 3 }, spans: Vec::new() }
+        let share =
+            |bytes: u64| (u128::from(bytes) * u128::from(u16::MAX) / u128::from(scale)) as u16;
+        let stacked = parts
+            .iter()
+            .map(|&(bytes, c)| (share(bytes), c))
+            .chain([(share(used.saturating_sub(named)), UNNAMED)])
+            .collect();
+        Row {
+            band: Band::Meter {
+                parts: stacked,
+                mark: Some(share(budget)),
+                thick: 3,
+            },
+            spans: Vec::new(),
+        }
     }
 
     /// The detailed panel; `times` the graph's frames.
@@ -871,7 +998,10 @@ mod sampler {
                 head.push(span(3, "fps", Tone::Dim));
             }
         }
-        let mut rows = vec![Row { band: Band::Head, spans: head }];
+        let mut rows = vec![Row {
+            band: Band::Head,
+            spans: head,
+        }];
         // The frames' times, a bar each, the top of the graph the longest
         // (at least 33.3 ms, a frame at 30 fps); one more than half again
         // as long as the median is a hitch, more than twice and a half a
@@ -897,14 +1027,25 @@ mod sampler {
                 ((ms / top * 255.0).clamp(0.0, 255.0) as u8, tone)
             })
             .collect();
-        rows.push(Row { band: Band::Bars(bars), spans: Vec::new() });
+        rows.push(Row {
+            band: Band::Bars(bars),
+            spans: Vec::new(),
+        });
         // The last minute's frames.
         match f.stats {
             Some(s) => {
-                rows.push(line("p95 / p99", format!("{} / {} ms", figures::ms(s.p95), figures::ms(s.p99)), p));
+                rows.push(line(
+                    "p95 / p99",
+                    format!("{} / {} ms", figures::ms(s.p95), figures::ms(s.p99)),
+                    p,
+                ));
                 rows.push(line(
                     "1% / 0.1% low",
-                    format!("{:.0} / {:.0} fps", 1000.0 / s.low1.max(0.001), 1000.0 / s.low01.max(0.001)),
+                    format!(
+                        "{:.0} / {:.0} fps",
+                        1000.0 / s.low1.max(0.001),
+                        1000.0 / s.low01.max(0.001)
+                    ),
                     Tone::Value,
                 ));
             }
@@ -916,7 +1057,10 @@ mod sampler {
         rows.push(match f.generated {
             Generation::On(name, times, shown) => line(
                 "frame gen",
-                format!("{name} {times}x {}", shown.map_or("-".to_owned(), |r| format!("{r:.0} fps"))),
+                format!(
+                    "{name} {times}x {}",
+                    shown.map_or("-".to_owned(), |r| format!("{r:.0} fps"))
+                ),
                 Tone::Rgb(GENERATED),
             ),
             Generation::Paused => line("frame gen", "paused", Tone::Rgb(WARN)),
@@ -925,7 +1069,11 @@ mod sampler {
         // The card.
         rows.push(rule());
         rows.push(match gpu(f.second) {
-            Some((busy, ms)) => section("GPU", format!("{busy:.0}%  {} ms", figures::ms(ms)), gpu_tone(f, busy)),
+            Some((busy, ms)) => section(
+                "GPU",
+                format!("{busy:.0}%  {} ms", figures::ms(ms)),
+                gpu_tone(f, busy),
+            ),
             None => section("GPU", "-", Tone::Dim),
         });
         match &f.upscaler {
@@ -939,28 +1087,72 @@ mod sampler {
         }
         if let Some(g) = f.memory {
             let [budget, used, ..] = g[0];
-            rows.push(line("VRAM", format!("{:.1} / {:.1} GB", gb(used), gb(budget)), health(figures::vram(used, budget))));
+            rows.push(line(
+                "VRAM",
+                format!("{:.1} / {:.1} GB", gb(used), gb(budget)),
+                health(figures::vram(used, budget)),
+            ));
             rows.push(memory_bar(budget, used));
             if g[1][1] >= 1 << 29 {
-                rows.push(line(larp_core::i18n::text("perf.shared"), format!("{:.1} GB", gb(g[1][1])), Tone::Value));
+                rows.push(line(
+                    larp_core::i18n::text("perf.shared"),
+                    format!("{:.1} GB", gb(g[1][1])),
+                    Tone::Value,
+                ));
             }
         }
         if let Some(ms) = f.reflex_ms {
-            rows.push(line("reflex sleep", format!("{} ms", figures::ms(ms)), Tone::Value));
+            rows.push(line(
+                "reflex sleep",
+                format!("{} ms", figures::ms(ms)),
+                Tone::Value,
+            ));
         }
         // The CPU.
         rows.push(rule());
         let (working, commit) = f.process;
         let cpu = f.cpu_percent.map_or("-".to_owned(), |c| format!("{c:.0}%"));
-        rows.push(section("CPU", format!("{cpu}  RAM {:.1} GB", gb(working)), Tone::Value));
+        rows.push(section(
+            "CPU",
+            format!("{cpu}  RAM {:.1} GB", gb(working)),
+            Tone::Value,
+        ));
         match f.second {
             Some(s) => {
-                rows.push(line("prep (rec+submit)", format!("{} ms", figures::ms(s.prep_ms as f32)), Tone::Value));
-                rows.push(line("copies", format!("{} ms {:>4.0} MB", figures::ms(s.copy_ms as f32), s.copy_mb), Tone::Value));
-                rows.push(line("readbacks", format!("{} ms {:>4.0} MB", figures::ms(s.back_ms as f32), s.back_mb), Tone::Value));
-                rows.push(line("GPU wait", format!("{} ms", figures::ms(s.wait_ms as f32)), Tone::Value));
-                let dropped = if s.dropped >= 0.5 { Tone::Rgb(WARN) } else { Tone::Value };
-                rows.push(line("draws / dropped", format!("{} / {}", figures::count(s.draws), figures::count(s.dropped)), dropped));
+                rows.push(line(
+                    "prep (rec+submit)",
+                    format!("{} ms", figures::ms(s.prep_ms as f32)),
+                    Tone::Value,
+                ));
+                rows.push(line(
+                    "copies",
+                    format!("{} ms {:>4.0} MB", figures::ms(s.copy_ms as f32), s.copy_mb),
+                    Tone::Value,
+                ));
+                rows.push(line(
+                    "readbacks",
+                    format!("{} ms {:>4.0} MB", figures::ms(s.back_ms as f32), s.back_mb),
+                    Tone::Value,
+                ));
+                rows.push(line(
+                    "GPU wait",
+                    format!("{} ms", figures::ms(s.wait_ms as f32)),
+                    Tone::Value,
+                ));
+                let dropped = if s.dropped >= 0.5 {
+                    Tone::Rgb(WARN)
+                } else {
+                    Tone::Value
+                };
+                rows.push(line(
+                    "draws / dropped",
+                    format!(
+                        "{} / {}",
+                        figures::count(s.draws),
+                        figures::count(s.dropped)
+                    ),
+                    dropped,
+                ));
             }
             None => rows.push(line("prep (rec+submit)", "-", Tone::Dim)),
         }
@@ -974,13 +1166,28 @@ mod sampler {
                 Tone::Rgb(WARN),
             ));
         } else {
-            rows.push(line(larp_core::i18n::text("perf.pipelines"), format!("{}", made + loaded), Tone::Value));
+            rows.push(line(
+                larp_core::i18n::text("perf.pipelines"),
+                format!("{}", made + loaded),
+                Tone::Value,
+            ));
         }
         if let Some([upgraded, drawn]) = f.rolling {
-            let tone = if upgraded >= drawn { Tone::Rgb(GOOD) } else { Tone::Value };
-            rows.push(line("rolling upgrade", format!("{upgraded} / {drawn}"), tone));
+            let tone = if upgraded >= drawn {
+                Tone::Rgb(GOOD)
+            } else {
+                Tone::Value
+            };
+            rows.push(line(
+                "rolling upgrade",
+                format!("{upgraded} / {drawn}"),
+                tone,
+            ));
         }
-        Panel { columns: COLUMNS, rows }
+        Panel {
+            columns: COLUMNS,
+            rows,
+        }
     }
 
     #[cfg(test)]
@@ -989,12 +1196,18 @@ mod sampler {
 
         /// Figures as a refresh in game might read them.
         pub(in super::super) fn figures(stats: bool) -> Figures {
-            let mut minute: Vec<f32> = (0..600).map(|i| if i % 100 == 0 { 40.0 } else { 14.0 }).collect();
+            let mut minute: Vec<f32> = (0..600)
+                .map(|i| if i % 100 == 0 { 40.0 } else { 14.0 })
+                .collect();
             Figures {
                 rate: Some((71.4, 14.0)),
                 target_fps: None,
                 generated: Generation::On("DLSS", 2, Some(142.6)),
-                stats: if stats { figures::frame_stats(&mut minute) } else { None },
+                stats: if stats {
+                    figures::frame_stats(&mut minute)
+                } else {
+                    None
+                },
                 second: Some(Second {
                     busy_percent: Some(96.0),
                     frame_ms: 14.0,
@@ -1010,7 +1223,12 @@ mod sampler {
                 cpu_percent: Some(23.0),
                 memory: Some([[12 << 30, 10 << 30, 0, 0], [16 << 30, 1 << 30, 0, 0]]),
                 process: (7 << 30, 9 << 30),
-                upscaler: Some(figures::upscaler("DLSS", Some(true), "D", [1704, 960, 2560, 1440])),
+                upscaler: Some(figures::upscaler(
+                    "DLSS",
+                    Some(true),
+                    "D",
+                    [1704, 960, 2560, 1440],
+                )),
                 reflex_ms: Some(1.3),
                 pipelines: [1200, 30, 2, 5],
                 rolling: Some([812, 1034]),
@@ -1021,13 +1239,25 @@ mod sampler {
         /// against `target_fps`.
         pub(in super::super) fn paced(busy: f64, fps: f32, target_fps: Option<f32>) -> Figures {
             let f = figures(true);
-            let second = f.second.map(|s| Second { busy_percent: Some(busy), frame_ms: 1000.0 / f64::from(fps), ..s });
-            Figures { rate: Some((fps, 1000.0 / fps)), target_fps, second, ..f }
+            let second = f.second.map(|s| Second {
+                busy_percent: Some(busy),
+                frame_ms: 1000.0 / f64::from(fps),
+                ..s
+            });
+            Figures {
+                rate: Some((fps, 1000.0 / fps)),
+                target_fps,
+                second,
+                ..f
+            }
         }
 
         /// The same figures with frame generation `generated`.
         pub(in super::super) fn generating(generated: Generation) -> Figures {
-            Figures { generated, ..figures(true) }
+            Figures {
+                generated,
+                ..figures(true)
+            }
         }
     }
 }
@@ -1069,10 +1299,21 @@ mod tests {
         let seen: Vec<Size> = (0..7).map(Size::of).collect();
         assert_eq!(
             seen,
-            [Size::Off, Size::Compact, Size::Medium, Size::Off, Size::Compact, Size::Medium, Size::Off]
+            [
+                Size::Off,
+                Size::Compact,
+                Size::Medium,
+                Size::Off,
+                Size::Compact,
+                Size::Medium,
+                Size::Off
+            ]
         );
         // The settings menu's rows are the sizes in order: off, the compact strip (`mini`), medium.
-        assert_eq!([Size::Off as u32, Size::Compact as u32, Size::Medium as u32], [0, 1, 2]);
+        assert_eq!(
+            [Size::Off as u32, Size::Compact as u32, Size::Medium as u32],
+            [0, 1, 2]
+        );
     }
 
     #[test]
@@ -1101,7 +1342,10 @@ mod tests {
         let (fps, ms) = figures::recent_rate(times.iter().copied(), 25.0).expect("frames");
         assert_eq!((fps, ms), (100.0, 10.0));
         let (fps, ms) = figures::recent_rate(times.iter().copied(), 1000.0).expect("frames");
-        assert!((fps - 1000.0 * 5.0 / 130.0).abs() < 1e-3 && (ms - 26.0).abs() < 1e-4, "{fps} {ms}");
+        assert!(
+            (fps - 1000.0 * 5.0 / 130.0).abs() < 1e-3 && (ms - 26.0).abs() < 1e-4,
+            "{fps} {ms}"
+        );
         assert!(figures::recent_rate(std::iter::empty(), 1000.0).is_none());
     }
 
@@ -1132,11 +1376,23 @@ mod tests {
         let size = [1704, 960, 2560, 1440];
         assert_eq!(
             figures::upscaler("DLSS", Some(true), "D", size),
-            ("DLSS RR  preset D".to_owned(), Some("1704x960 -> 2560x1440".to_owned()))
+            (
+                "DLSS RR  preset D".to_owned(),
+                Some("1704x960 -> 2560x1440".to_owned())
+            )
         );
-        assert_eq!(figures::upscaler("DLSS", Some(true), "default", size).0, "DLSS RR");
-        assert_eq!(figures::upscaler("DLSS", Some(false), "D", size).0, "DLSS SR");
-        assert_eq!(figures::upscaler("DLSS", None, "D", [0; 4]), ("DLSS SR".to_owned(), None));
+        assert_eq!(
+            figures::upscaler("DLSS", Some(true), "default", size).0,
+            "DLSS RR"
+        );
+        assert_eq!(
+            figures::upscaler("DLSS", Some(false), "D", size).0,
+            "DLSS SR"
+        );
+        assert_eq!(
+            figures::upscaler("DLSS", None, "D", [0; 4]),
+            ("DLSS SR".to_owned(), None)
+        );
         assert_eq!(figures::upscaler("FSR", None, "D", size).0, "FSR");
     }
 
@@ -1163,7 +1419,10 @@ mod tests {
         assert_eq!(figures::gpu_busy(50.0, None, Some(30.0)), Health::Bad);
         // A target of nothing is none.
         assert_eq!(figures::gpu_busy(50.0, Some(30.0), Some(0.0)), Health::Bad);
-        assert_eq!(figures::gpu_busy(97.0, Some(30.0), Some(f32::INFINITY)), Health::Good);
+        assert_eq!(
+            figures::gpu_busy(97.0, Some(30.0), Some(f32::INFINITY)),
+            Health::Good
+        );
     }
 
     #[test]
@@ -1173,7 +1432,12 @@ mod tests {
         let tone = |target, fps| {
             let f = testing::paced(50.0, fps, target);
             let panel = super::sampler::detailed(&f, &times);
-            panel.rows.iter().flat_map(|r| r.spans.iter()).find(|s| s.text.starts_with("50%")).map(|s| s.tone)
+            panel
+                .rows
+                .iter()
+                .flat_map(|r| r.spans.iter())
+                .find(|s| s.text.starts_with("50%"))
+                .map(|s| s.tone)
         };
         assert_eq!(tone(Some(30.0), 30.0), Some(Tone::Rgb([112, 214, 142])));
         assert_eq!(tone(Some(30.0), 22.0), Some(Tone::Rgb([255, 104, 104])));
@@ -1185,7 +1449,11 @@ mod tests {
         let tone = |target, fps| {
             let f = testing::paced(50.0, fps, target);
             let panel = compact(&f);
-            panel.rows[1].spans.iter().find(|s| s.text.trim() == "50%").map(|s| s.tone)
+            panel.rows[1]
+                .spans
+                .iter()
+                .find(|s| s.text.trim() == "50%")
+                .map(|s| s.tone)
         };
         assert_eq!(tone(Some(30.0), 30.0), Some(Tone::Rgb([112, 214, 142])));
         assert_eq!(tone(Some(30.0), 22.0), Some(Tone::Rgb([255, 104, 104])));
@@ -1197,9 +1465,15 @@ mod tests {
         assert_eq!(panel.rows.len(), 2);
         let lines: Vec<String> = panel.rows.iter().map(text).collect();
         assert_eq!(lines[0], " 71 fps  14.0 ms  p99  40.0  FG 2x 143");
-        assert_eq!(lines[1], "GPU  96% 13.4ms  VRAM 10.0/12.0G  CPU  23%  6.2ms");
+        assert_eq!(
+            lines[1],
+            "GPU  96% 13.4ms  VRAM 10.0/12.0G  CPU  23%  6.2ms"
+        );
         assert!(lines.iter().all(|l| l.is_ascii()));
-        assert_eq!(usize::from(panel.columns), lines.iter().map(String::len).max().unwrap());
+        assert_eq!(
+            usize::from(panel.columns),
+            lines.iter().map(String::len).max().unwrap()
+        );
         // Before a minute's frames, the percentile is a dash, the line as wide.
         let early = compact(&testing::figures(false));
         assert_eq!(text(&early.rows[0]).len(), lines[0].len());
@@ -1256,8 +1530,16 @@ mod tests {
             assert!(has(want), "{want:?} in {lines:#?}");
         }
         assert!(panel.rows.iter().any(|r| matches!(r.band, Band::Bars(_))));
-        assert!(panel.rows.iter().any(|r| matches!(r.band, Band::Meter { .. })));
+        assert!(
+            panel
+                .rows
+                .iter()
+                .any(|r| matches!(r.band, Band::Meter { .. }))
+        );
         let fitted = panel.clone().fit(0);
-        assert_eq!(fitted.columns, panel.columns, "English labels fit the panel's width");
+        assert_eq!(
+            fitted.columns, panel.columns,
+            "English labels fit the panel's width"
+        );
     }
 }

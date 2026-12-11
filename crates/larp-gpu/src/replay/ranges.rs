@@ -65,9 +65,15 @@ impl std::fmt::Display for ParseError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match *self {
             ParseError::Malformed { line } => {
-                write!(f, "line {line}: not a start and a length in hex, and `w` or `-`")
+                write!(
+                    f,
+                    "line {line}: not a start and a length in hex, and `w` or `-`"
+                )
             }
-            ParseError::Empty { line } => write!(f, "line {line}: a block of no length, or past the address space"),
+            ParseError::Empty { line } => write!(
+                f,
+                "line {line}: a block of no length, or past the address space"
+            ),
             ParseError::TooMany => write!(f, "more blocks than lines"),
         }
     }
@@ -79,7 +85,10 @@ pub fn line_bound(text: &[u8]) -> usize {
 }
 
 fn hex(word: &[u8]) -> Option<usize> {
-    let word = word.strip_prefix(b"0x").or_else(|| word.strip_prefix(b"0X")).unwrap_or(word);
+    let word = word
+        .strip_prefix(b"0x")
+        .or_else(|| word.strip_prefix(b"0X"))
+        .unwrap_or(word);
     if word.is_empty() || word.len() > 16 {
         return None;
     }
@@ -109,7 +118,9 @@ pub fn parse(text: &[u8], out: &mut [Range]) -> Result<usize, ParseError> {
             Some(at) => &raw[..at],
             None => raw,
         };
-        let mut words = body.split(|b| b.is_ascii_whitespace() || *b == b',').filter(|w| !w.is_empty());
+        let mut words = body
+            .split(|b| b.is_ascii_whitespace() || *b == b',')
+            .filter(|w| !w.is_empty());
         let Some(first) = words.next() else { continue };
         if line == 1 && first.eq_ignore_ascii_case(b"start") {
             continue;
@@ -125,13 +136,21 @@ pub fn parse(text: &[u8], out: &mut [Range]) -> Result<usize, ParseError> {
         if words.next().is_some() {
             return Err(ParseError::Malformed { line });
         }
-        let Some(end) = start.checked_add(len).filter(|_| len != 0).and_then(|e| e.checked_add(PAGE - 1)) else {
+        let Some(end) = start
+            .checked_add(len)
+            .filter(|_| len != 0)
+            .and_then(|e| e.checked_add(PAGE - 1))
+        else {
             return Err(ParseError::Empty { line });
         };
         let start = start & !(GRANULE - 1);
         let end = end & !(PAGE - 1);
         let slot = out.get_mut(n).ok_or(ParseError::TooMany)?;
-        *slot = Range { start, len: end - start, watch };
+        *slot = Range {
+            start,
+            len: end - start,
+            watch,
+        };
         n += 1;
     }
     let ranges = &mut out[..n];
@@ -285,7 +304,10 @@ struct Table {
 // SAFETY: the table is only touched behind `TABLE`'s lock.
 unsafe impl Send for Table {}
 
-static TABLE: Mutex<Table> = Mutex::new(Table { at: std::ptr::null_mut(), len: 0 });
+static TABLE: Mutex<Table> = Mutex::new(Table {
+    at: std::ptr::null_mut(),
+    len: 0,
+});
 /// What the early reservation came to: 0 not tried, 1 held, 2 failed.
 static EARLY: AtomicUsize = AtomicUsize::new(0);
 static EARLY_FAILURE: Mutex<Option<Failure>> = Mutex::new(None);
@@ -308,10 +330,14 @@ impl Table {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Failure {
     /// The ranges file could not be opened or read (Win32 error).
-    Read { error: u32 },
+    Read {
+        error: u32,
+    },
     Parse(ParseError),
     /// Blocks whose address something else had taken ([`collisions`]).
-    Collisions { count: usize },
+    Collisions {
+        count: usize,
+    },
     /// Room for the file or the table could not be had.
     NoMemory,
 }
@@ -319,12 +345,15 @@ pub enum Failure {
 #[cfg(windows)]
 mod os {
     use super::*;
-    use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_READ, GetLastError, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GENERIC_READ, GetLastError, INVALID_HANDLE_VALUE,
+    };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, GetFileSizeEx, OPEN_EXISTING, ReadFile,
     };
     use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc,
+        VirtualFree,
     };
 
     /// Reads the file at `path` (NUL-terminated) into memory of its own;
@@ -344,14 +373,18 @@ mod os {
         };
         if file == INVALID_HANDLE_VALUE {
             // SAFETY: thread-local last error.
-            return Err(Failure::Read { error: unsafe { GetLastError() } });
+            return Err(Failure::Read {
+                error: unsafe { GetLastError() },
+            });
         }
         let result = (|| {
             let mut size = 0i64;
             // SAFETY: our open handle and a local.
             if unsafe { GetFileSizeEx(file, &mut size) } == 0 {
                 // SAFETY: thread-local last error.
-                return Err(Failure::Read { error: unsafe { GetLastError() } });
+                return Err(Failure::Read {
+                    error: unsafe { GetLastError() },
+                });
             }
             let len = usize::try_from(size).map_err(|_| Failure::NoMemory)?;
             let at = alloc(len.max(1))?;
@@ -360,7 +393,8 @@ mod os {
                 let want = (len - done).min(1 << 30) as u32;
                 let mut got = 0u32;
                 // SAFETY: `at` has room for `len` bytes.
-                let ok = unsafe { ReadFile(file, at.add(done), want, &mut got, std::ptr::null_mut()) };
+                let ok =
+                    unsafe { ReadFile(file, at.add(done), want, &mut got, std::ptr::null_mut()) };
                 if ok == 0 || got == 0 {
                     // SAFETY: thread-local last error.
                     let error = unsafe { GetLastError() };
@@ -378,8 +412,19 @@ mod os {
 
     pub(super) fn alloc(len: usize) -> Result<*mut u8, Failure> {
         // SAFETY: plain committed memory at an address the system picks.
-        let at = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
-        if at.is_null() { Err(Failure::NoMemory) } else { Ok(at.cast()) }
+        let at = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                len,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        };
+        if at.is_null() {
+            Err(Failure::NoMemory)
+        } else {
+            Ok(at.cast())
+        }
     }
 
     pub(super) fn free(at: *mut u8) {
@@ -391,7 +436,11 @@ mod os {
     pub(super) fn reserve(r: Range) -> bool {
         /// `MEM_WRITE_WATCH` (windows-sys does not name it).
         const MEM_WRITE_WATCH: u32 = 0x0020_0000;
-        let kind = if r.watch { MEM_RESERVE | MEM_WRITE_WATCH } else { MEM_RESERVE };
+        let kind = if r.watch {
+            MEM_RESERVE | MEM_WRITE_WATCH
+        } else {
+            MEM_RESERVE
+        };
         // SAFETY: a reservation at a fixed address; nothing is touched.
         let at = unsafe { VirtualAlloc(r.start as *const _, r.len, kind, PAGE_NOACCESS) };
         if at as usize == r.start {
@@ -417,7 +466,13 @@ mod os {
         };
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         // SAFETY: a query into a local.
-        let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
+        let n = unsafe {
+            VirtualQuery(
+                at as *const _,
+                &mut info,
+                size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
         if n == 0 {
             return "nothing the system reports (outside the address space?)".into();
         }
@@ -427,7 +482,9 @@ mod os {
             (_, MEM_IMAGE) => {
                 let mut name = [0u16; 1024];
                 // SAFETY: an image's allocation base is its module handle.
-                let len = unsafe { GetModuleFileNameW(base as _, name.as_mut_ptr(), name.len() as u32) } as usize;
+                let len =
+                    unsafe { GetModuleFileNameW(base as _, name.as_mut_ptr(), name.len() as u32) }
+                        as usize;
                 if len > 0 {
                     format!("the image {}", String::from_utf16_lossy(&name[..len]))
                 } else {
@@ -435,7 +492,9 @@ mod os {
                 }
             }
             (_, MEM_MAPPED) => "a mapped view (file or section)".to_string(),
-            (_, MEM_PRIVATE) => "private memory (a heap, a stack, an allocator's arena or the driver's)".to_string(),
+            (_, MEM_PRIVATE) => {
+                "private memory (a heap, a stack, an allocator's arena or the driver's)".to_string()
+            }
             _ => format!("memory of type {:#x}", info.Type),
         };
         format!(
@@ -484,7 +543,11 @@ pub fn reserve_file(path: &[u16]) -> Result<usize, Failure> {
         // `Held`; reading it before the write keeps it.
         unsafe {
             let r = entries.cast::<Range>().add(i).read();
-            entries.add(i).write(Held { range: r, held: false, collided: false });
+            entries.add(i).write(Held {
+                range: r,
+                held: false,
+                collided: false,
+            });
         }
     }
     let mut t = table();
@@ -493,14 +556,21 @@ pub fn reserve_file(path: &[u16]) -> Result<usize, Failure> {
             os::release(b.range);
         }
     }
-    *t = Table { at: entries, len: n };
+    *t = Table {
+        at: entries,
+        len: n,
+    };
     let mut collided = 0;
     for b in t.blocks() {
         b.held = os::reserve(b.range);
         b.collided = !b.held;
         collided += usize::from(b.collided);
     }
-    if collided > 0 { Err(Failure::Collisions { count: collided }) } else { Ok(n) }
+    if collided > 0 {
+        Err(Failure::Collisions { count: collided })
+    } else {
+        Ok(n)
+    }
 }
 
 /// The early reservation: if this process's command line is `larp replay
@@ -557,12 +627,22 @@ pub fn early() -> Option<Result<usize, Failure>> {
 
 /// The blocks held now.
 pub fn held() -> Vec<Range> {
-    table().blocks().iter().filter(|b| b.held).map(|b| b.range).collect()
+    table()
+        .blocks()
+        .iter()
+        .filter(|b| b.held)
+        .map(|b| b.range)
+        .collect()
 }
 
 /// The blocks whose address something else had taken.
 pub fn collisions() -> Vec<Range> {
-    table().blocks().iter().filter(|b| b.collided).map(|b| b.range).collect()
+    table()
+        .blocks()
+        .iter()
+        .filter(|b| b.collided)
+        .map(|b| b.range)
+        .collect()
 }
 
 /// Gives up the held block that starts at `start` and is at least `len`
@@ -599,7 +679,10 @@ pub fn release_all() {
 /// what holds it.
 pub fn failure_text(f: &Failure, path: &std::path::Path) -> String {
     match f {
-        Failure::Read { error } => format!("replay: cannot read {} (Win32 error {error})", path.display()),
+        Failure::Read { error } => format!(
+            "replay: cannot read {} (Win32 error {error})",
+            path.display()
+        ),
         Failure::Parse(e) => format!("replay: {}: {e}", path.display()),
         Failure::NoMemory => "replay: no memory for the ranges table".into(),
         Failure::Collisions { count } => {
@@ -639,7 +722,11 @@ mod tests {
         let text = "start\tlen\tw\n7ff00000\t20000\tw\n# the heaps\n\n0x10000 1000 - # one page\r\n0X20000,0x10000\n";
         assert_eq!(
             parsed(text).unwrap(),
-            [r(0x10000, 0x1000, false), r(0x20000, 0x10000, false), r(0x7ff0_0000, 0x20000, true)]
+            [
+                r(0x10000, 0x1000, false),
+                r(0x20000, 0x10000, false),
+                r(0x7ff0_0000, 0x20000, true)
+            ]
         );
     }
 
@@ -657,25 +744,46 @@ mod tests {
                 r(0x310000, 0x10000, true),
             ]
         );
-        assert_eq!(parsed("10000\t1\t-\n10800\t1\tw\n").unwrap(), [r(0x10000, 0x1000, true)]);
+        assert_eq!(
+            parsed("10000\t1\t-\n10800\t1\tw\n").unwrap(),
+            [r(0x10000, 0x1000, true)]
+        );
     }
 
     #[test]
     fn ranges_refuse_bad_lines_by_their_number() {
-        assert_eq!(parsed("0x10000\t0x1000\nzz\t1\n"), Err(ParseError::Malformed { line: 2 }));
+        assert_eq!(
+            parsed("0x10000\t0x1000\nzz\t1\n"),
+            Err(ParseError::Malformed { line: 2 })
+        );
         assert_eq!(parsed("0x10000\n"), Err(ParseError::Malformed { line: 1 }));
-        assert_eq!(parsed("0x10000 1 x\n"), Err(ParseError::Malformed { line: 1 }));
-        assert_eq!(parsed("0x10000 1 w w\n"), Err(ParseError::Malformed { line: 1 }));
+        assert_eq!(
+            parsed("0x10000 1 x\n"),
+            Err(ParseError::Malformed { line: 1 })
+        );
+        assert_eq!(
+            parsed("0x10000 1 w w\n"),
+            Err(ParseError::Malformed { line: 1 })
+        );
         assert_eq!(parsed("0x10000\t0\n"), Err(ParseError::Empty { line: 1 }));
-        assert_eq!(parsed("ffffffffffff0000\t20000\n"), Err(ParseError::Empty { line: 1 }));
+        assert_eq!(
+            parsed("ffffffffffff0000\t20000\n"),
+            Err(ParseError::Empty { line: 1 })
+        );
         assert_eq!(parsed("start 1\n"), Ok(vec![]));
-        assert_eq!(parsed("0x10000 1\nstart 1\n"), Err(ParseError::Malformed { line: 2 }));
+        assert_eq!(
+            parsed("0x10000 1\nstart 1\n"),
+            Err(ParseError::Malformed { line: 2 })
+        );
     }
 
     #[test]
     fn ranges_parse_into_too_little_room_says_so() {
         let mut out = [Range::default(); 1];
-        assert_eq!(parse(b"0x10000 1\n0x20000 1", &mut out), Err(ParseError::TooMany));
+        assert_eq!(
+            parse(b"0x10000 1\n0x20000 1", &mut out),
+            Err(ParseError::TooMany)
+        );
     }
 
     fn wide(s: &str) -> Vec<u16> {
@@ -695,8 +803,14 @@ mod tests {
 
     #[test]
     fn command_lines_split_as_the_c_runtime_does() {
-        assert_eq!(args(r#"larp.exe  replay "C:\cap dir\x" --out o"#), ["larp.exe", "replay", r"C:\cap dir\x", "--out", "o"]);
-        assert_eq!(args(r#"a "b\"c" d\\"e f" g\h"#), ["a", r#"b"c"#, r"d\e f", r"g\h"]);
+        assert_eq!(
+            args(r#"larp.exe  replay "C:\cap dir\x" --out o"#),
+            ["larp.exe", "replay", r"C:\cap dir\x", "--out", "o"]
+        );
+        assert_eq!(
+            args(r#"a "b\"c" d\\"e f" g\h"#),
+            ["a", r#"b"c"#, r"d\e f", r"g\h"]
+        );
         assert_eq!(args(r#"a "x""y" "C:\dir\\""#), ["a", r#"x"y"#, r"C:\dir\"]);
         assert_eq!(args("   "), Vec::<String>::new());
     }
@@ -708,9 +822,18 @@ mod tests {
 
     #[test]
     fn the_replay_folder_is_found_past_options() {
-        assert_eq!(peek(r"larp.exe replay D:\caps\one"), Some(r"D:\caps\one".into()));
-        assert_eq!(peek(r#""C:\larp\larp.exe" --lang de replay --frames 0:4 --repeat=3 --out o "D:\a b""#), Some(r"D:\a b".into()));
-        assert_eq!(peek("larp.exe --lang=de replay --out o x"), Some("x".into()));
+        assert_eq!(
+            peek(r"larp.exe replay D:\caps\one"),
+            Some(r"D:\caps\one".into())
+        );
+        assert_eq!(
+            peek(r#""C:\larp\larp.exe" --lang de replay --frames 0:4 --repeat=3 --out o "D:\a b""#),
+            Some(r"D:\a b".into())
+        );
+        assert_eq!(
+            peek("larp.exe --lang=de replay --out o x"),
+            Some("x".into())
+        );
         assert_eq!(peek("larp.exe run game.exe replay"), None);
         assert_eq!(peek("larp.exe replay-diff a b"), None);
         assert_eq!(peek("larp.exe replay --frames 0:4"), None);
@@ -721,29 +844,57 @@ mod tests {
     #[test]
     fn blocks_are_held_given_up_and_a_taken_one_is_named() {
         use windows_sys::Win32::System::Memory::{
-            MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_NOACCESS, VirtualAlloc, VirtualFree,
-            VirtualQuery,
+            MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_NOACCESS, VirtualAlloc,
+            VirtualFree, VirtualQuery,
         };
         // Three free 64 KiB-aligned blocks: reserve a span, then let it go.
         let span = 4 * GRANULE;
         // SAFETY: a reservation of ours, released at once.
         // (Top down: away from where the heaps grow while the test runs.)
         const MEM_TOP_DOWN: u32 = 0x0010_0000;
-        let base = unsafe { VirtualAlloc(std::ptr::null(), span, MEM_RESERVE | MEM_TOP_DOWN, PAGE_NOACCESS) } as usize;
+        let base = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                span,
+                MEM_RESERVE | MEM_TOP_DOWN,
+                PAGE_NOACCESS,
+            )
+        } as usize;
         assert_ne!(base, 0);
         // SAFETY: ours.
         unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
         let dir = std::env::temp_dir().join(format!("larp-ranges-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("ranges.tsv");
-        std::fs::write(&file, format!("{:#x}\t{:#x}\tw\n{:#x}\t{:#x}\t-\n", base, GRANULE, base + 2 * GRANULE, GRANULE)).unwrap();
+        std::fs::write(
+            &file,
+            format!(
+                "{:#x}\t{:#x}\tw\n{:#x}\t{:#x}\t-\n",
+                base,
+                GRANULE,
+                base + 2 * GRANULE,
+                GRANULE
+            ),
+        )
+        .unwrap();
         let path: Vec<u16> = file.as_os_str().encode_wide_nul();
         let first = reserve_file(&path);
-        assert_eq!(first, Ok(2), "{}", first.map_or_else(|f| failure_text(&f, &file), |_| String::new()));
+        assert_eq!(
+            first,
+            Ok(2),
+            "{}",
+            first.map_or_else(|f| failure_text(&f, &file), |_| String::new())
+        );
         let state = |at: usize| {
             let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
             // SAFETY: a query into a local.
-            unsafe { VirtualQuery(at as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
+            unsafe {
+                VirtualQuery(
+                    at as *const _,
+                    &mut info,
+                    size_of::<MEMORY_BASIC_INFORMATION>(),
+                )
+            };
             info.State
         };
         assert_eq!(state(base), MEM_RESERVE);
@@ -757,13 +908,30 @@ mod tests {
 
         // Something of the process's takes the second block first.
         // SAFETY: a reservation of ours at a free address.
-        let squatter =
-            unsafe { VirtualAlloc((base + 2 * GRANULE) as *const _, GRANULE, MEM_RESERVE, PAGE_NOACCESS) } as usize;
+        let squatter = unsafe {
+            VirtualAlloc(
+                (base + 2 * GRANULE) as *const _,
+                GRANULE,
+                MEM_RESERVE,
+                PAGE_NOACCESS,
+            )
+        } as usize;
         assert_eq!(squatter, base + 2 * GRANULE);
         assert_eq!(reserve_file(&path), Err(Failure::Collisions { count: 1 }));
-        assert_eq!(held(), [r(base, GRANULE, true)], "the rest are held all the same");
+        assert_eq!(
+            held(),
+            [r(base, GRANULE, true)],
+            "the rest are held all the same"
+        );
         let text = failure_text(&Failure::Collisions { count: 1 }, &file);
-        assert!(text.contains(&format!("{:#x}+{:#x}: private memory", base + 2 * GRANULE, GRANULE)), "{text}");
+        assert!(
+            text.contains(&format!(
+                "{:#x}+{:#x}: private memory",
+                base + 2 * GRANULE,
+                GRANULE
+            )),
+            "{text}"
+        );
         release_all();
         // SAFETY: ours.
         unsafe { VirtualFree(squatter as *mut _, 0, MEM_RELEASE) };
@@ -771,7 +939,10 @@ mod tests {
         let missing: Vec<u16> = dir.join("none.tsv").as_os_str().encode_wide_nul();
         assert!(matches!(reserve_file(&missing), Err(Failure::Read { .. })));
         std::fs::write(&file, "0x10000 1 x\n").unwrap();
-        assert_eq!(reserve_file(&path), Err(Failure::Parse(ParseError::Malformed { line: 1 })));
+        assert_eq!(
+            reserve_file(&path),
+            Err(Failure::Parse(ParseError::Malformed { line: 1 }))
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

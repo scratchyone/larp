@@ -413,7 +413,11 @@ fn windows_identity_none_never_touches_disk_and_store_index_skips_unindexed_io()
     let untouched = scratch.0.join("must-not-be-created");
 
     // Scope::NativeWindows(None) + LibraryBackend::new(None, ...) must never touch disk.
-    let store_none = Store::new(&untouched, Scope::NativeWindows(None), blobs::RETAINED_TEST_CAP);
+    let store_none = Store::new(
+        &untouched,
+        Scope::NativeWindows(None),
+        blobs::RETAINED_TEST_CAP,
+    );
     let lib_none = LibraryBackend::new(None, Some(Some([0x99; 32])));
     assert!(!lib_none.warm_graphics_on_disk(&[0x11; 16]));
     lib_none.flush();
@@ -430,7 +434,11 @@ fn windows_identity_none_never_touches_disk_and_store_index_skips_unindexed_io()
         pix: false,
     };
     let cold_root = scratch.0.join("cold-root");
-    let cold_store = Store::new(&cold_root, Scope::NativeWindows(Some(identity)), blobs::RETAINED_TEST_CAP);
+    let cold_store = Store::new(
+        &cold_root,
+        Scope::NativeWindows(Some(identity)),
+        blobs::RETAINED_TEST_CAP,
+    );
     assert!(
         !cold_root.exists(),
         "Store::new scan must not create missing cache directories"
@@ -443,13 +451,7 @@ fn windows_identity_none_never_touches_disk_and_store_index_skips_unindexed_io()
     // Write key_a updating known_on_disk, and create an unindexed file after Store::new
     // plus noise files/dirs (`zz`, short file) to verify Store::new & known_on_disk behavior.
     let entries_dir = cold_store.entries.as_ref().unwrap().clone();
-    write_with_index(
-        &entries_dir,
-        key_a,
-        b"driver blob payload A",
-        false,
-        None,
-    );
+    write_with_index(&entries_dir, key_a, b"driver blob payload A", false, None);
     // `cold_store` still has empty `known_on_disk`, so it skips fs::metadata / fs::read!
     assert!(
         !cold_store.on_disk(key_a),
@@ -465,7 +467,11 @@ fn windows_identity_none_never_touches_disk_and_store_index_skips_unindexed_io()
     fs::write(&b_path, vec![0u8; 32]).unwrap(); // == HEADER (not > HEADER)
 
     // Fresh Store::new scans 00..ff and indexes only key_a (len > HEADER).
-    let scanned = Store::new(&cold_root, Scope::NativeWindows(Some(identity)), blobs::RETAINED_TEST_CAP);
+    let scanned = Store::new(
+        &cold_root,
+        Scope::NativeWindows(Some(identity)),
+        blobs::RETAINED_TEST_CAP,
+    );
     assert!(scanned.on_disk(key_a));
     assert!(
         matches!(blobs::read(&scanned, key_a), Found::Blob(ref b) if &**b == b"driver blob payload A")
@@ -505,10 +511,9 @@ fn select_high_perf_hardware_device() -> (ID3D12Device, WindowsIdentity) {
         let factory: IDXGIFactory6 =
             CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).expect("CreateDXGIFactory2");
         let mut idx = 0u32;
-        while let Ok(adapter) = factory.EnumAdapterByGpuPreference::<IDXGIAdapter3>(
-            idx,
-            DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
-        ) {
+        while let Ok(adapter) = factory
+            .EnumAdapterByGpuPreference::<IDXGIAdapter3>(idx, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)
+        {
             idx += 1;
             let Ok(desc) = adapter.GetDesc1() else {
                 continue;
@@ -747,7 +752,9 @@ fn make_graphics_stream(root: &ID3D12RootSignature, vs: &[u8], ps: &[u8]) -> Gra
 #[ignore = "requires a native Windows D3D12 hardware adapter with persistent identity"]
 fn native_windows_pipeline_library_roundtrip_migration_and_concurrency() {
     let (device, identity) = select_high_perf_hardware_device();
-    let device2: ID3D12Device2 = device.cast().expect("ID3D12Device2 required for stream PSO");
+    let device2: ID3D12Device2 = device
+        .cast()
+        .expect("ID3D12Device2 required for stream PSO");
 
     let compute_root = host::root_signature_from_params(
         &device,
@@ -1041,7 +1048,11 @@ fn native_windows_pipeline_library_roundtrip_migration_and_concurrency() {
     // -------------------------------------------------------------------------
     let mig_scratch = Scratch::new("hw-migrate");
     {
-        let legacy_store = Store::new(&mig_scratch.0, Scope::NativeWindows(Some(identity)), blobs::RETAINED_TEST_CAP);
+        let legacy_store = Store::new(
+            &mig_scratch.0,
+            Scope::NativeWindows(Some(identity)),
+            blobs::RETAINED_TEST_CAP,
+        );
         let _pso = pipeline_in(
             Some(&legacy_store),
             &cs_name,
@@ -1060,7 +1071,11 @@ fn native_windows_pipeline_library_roundtrip_migration_and_concurrency() {
     }
     let mig_scoped = blobs::native_windows_dir(&mig_scratch.0, identity);
     {
-        let legacy_store = Store::new(&mig_scratch.0, Scope::NativeWindows(Some(identity)), blobs::RETAINED_TEST_CAP);
+        let legacy_store = Store::new(
+            &mig_scratch.0,
+            Scope::NativeWindows(Some(identity)),
+            blobs::RETAINED_TEST_CAP,
+        );
         assert!(legacy_store.on_disk(&cs_name));
         let mig_backend = LibraryBackend::new(Some(mig_scoped.clone()), Some(Some(stamp)));
         let migrated = execute_with_library(
@@ -1263,7 +1278,10 @@ fn windy_real_plib_header_geometry_round_trips_exact_byte_sizes() {
 
 #[test]
 fn preserve_rejected_file_saves_original_plib_and_never_clobbers_larger_backup() {
-    let dir = std::env::temp_dir().join(format!("larp-plib-preserve-rejected-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "larp-plib-preserve-rejected-{}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let plib_path = dir.join(COMPUTE_FILE);
@@ -1304,7 +1322,13 @@ fn preserve_rejected_file_saves_original_plib_and_never_clobbers_larger_backup()
 fn concurrent_load_pipeline_never_serializes_on_stripes_or_serialize_gate() {
     use std::sync::{Arc, Barrier};
 
-    let domain = Arc::new(Domain::new("graphics", GRAPHICS_FILE, None, true, Some(None)));
+    let domain = Arc::new(Domain::new(
+        "graphics",
+        GRAPHICS_FILE,
+        None,
+        true,
+        Some(None),
+    ));
     // Two distinct PSOs sharing the EXACT same stripe byte (0xAA).
     let id_a = [0xAA, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
     let id_b = [0xAA, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1];
@@ -1412,7 +1436,10 @@ fn large_library_defers_periodic_flush_until_large_batch_or_long_interval() {
     );
     assert_eq!(
         effective_periodic_flush_thresholds(LARGE_LIBRARY_STORED_THRESHOLD),
-        (LARGE_LIBRARY_FLUSH_MIN_STORES, LARGE_LIBRARY_FLUSH_MAX_INTERVAL_MS)
+        (
+            LARGE_LIBRARY_FLUSH_MIN_STORES,
+            LARGE_LIBRARY_FLUSH_MAX_INTERVAL_MS
+        )
     );
 
     let domain = Domain::new("graphics", "graphics.plib", None, true, None);
@@ -1486,7 +1513,13 @@ fn a_recycled_slot_lets_go_of_what_only_the_old_library_held() {
     let slot: LiveSlot<Library> = LiveSlot::new();
     assert!(!slot.opened());
     assert!(slot.current().is_none());
-    let lib = slot.get_or_open(|| Some(Library { held: Mutex::new(Vec::new()) })).unwrap();
+    let lib = slot
+        .get_or_open(|| {
+            Some(Library {
+                held: Mutex::new(Vec::new()),
+            })
+        })
+        .unwrap();
     assert!(slot.opened());
 
     // The old-generation PSO a rolling upgrade served first, loaded from the library.
@@ -1504,13 +1537,23 @@ fn a_recycled_slot_lets_go_of_what_only_the_old_library_held() {
 
     // A caller in the middle of a load holds the old library across the recycle.
     let caller = slot.current().unwrap();
-    let old = slot.replace(Library { held: Mutex::new(Vec::new()) }).unwrap();
+    let old = slot
+        .replace(Library {
+            held: Mutex::new(Vec::new()),
+        })
+        .unwrap();
     assert!(Arc::ptr_eq(&old, &caller));
     assert!(!Arc::ptr_eq(&slot.current().unwrap(), &caller));
     drop(old);
-    assert!(weak_old.upgrade().is_some(), "the caller's library still holds it");
+    assert!(
+        weak_old.upgrade().is_some(),
+        "the caller's library still holds it"
+    );
     drop(caller);
-    assert!(weak_old.upgrade().is_some(), "the recorded list still names it");
+    assert!(
+        weak_old.upgrade().is_some(),
+        "the recorded list still names it"
+    );
     drop(in_flight);
     assert!(weak_old.upgrade().is_none(), "let go once nothing names it");
 
@@ -1519,7 +1562,13 @@ fn a_recycled_slot_lets_go_of_what_only_the_old_library_held() {
     assert!(closed.get_or_open(|| None).is_none());
     assert!(closed.opened());
     assert!(closed.get_or_open(|| panic!("opened once")).is_none());
-    assert!(closed.replace(Library { held: Mutex::new(Vec::new()) }).is_none());
+    assert!(
+        closed
+            .replace(Library {
+                held: Mutex::new(Vec::new())
+            })
+            .is_none()
+    );
 
     // `take` empties an open slot (the domain's drop).
     assert!(slot.take().is_some());
@@ -1533,13 +1582,38 @@ fn recycles_follow_let_go_pipelines_and_come_sooner_under_pressure() {
     // The ordinary course: a batch of let-go PSOs, and a minute between recycles.
     assert!(!recycle_due(RECYCLE_MIN_LET_GO - 1, u64::MAX, false, false));
     assert!(recycle_due(RECYCLE_MIN_LET_GO, u64::MAX, false, false));
-    assert!(!recycle_due(RECYCLE_MIN_LET_GO, RECYCLE_MIN_INTERVAL_MS - 1, false, false));
-    assert!(recycle_due(RECYCLE_MIN_LET_GO, RECYCLE_MIN_INTERVAL_MS, false, false));
+    assert!(!recycle_due(
+        RECYCLE_MIN_LET_GO,
+        RECYCLE_MIN_INTERVAL_MS - 1,
+        false,
+        false
+    ));
+    assert!(recycle_due(
+        RECYCLE_MIN_LET_GO,
+        RECYCLE_MIN_INTERVAL_MS,
+        false,
+        false
+    ));
     // The card short of memory, or a rolling upgrade's end: fewer and sooner.
     for (pressure, urgent) in [(true, false), (false, true)] {
-        assert!(!recycle_due(RECYCLE_PRESSURE_MIN_LET_GO - 1, u64::MAX, pressure, urgent));
-        assert!(recycle_due(RECYCLE_PRESSURE_MIN_LET_GO, RECYCLE_PRESSURE_INTERVAL_MS, pressure, urgent));
-        assert!(!recycle_due(RECYCLE_PRESSURE_MIN_LET_GO, RECYCLE_PRESSURE_INTERVAL_MS - 1, pressure, urgent));
+        assert!(!recycle_due(
+            RECYCLE_PRESSURE_MIN_LET_GO - 1,
+            u64::MAX,
+            pressure,
+            urgent
+        ));
+        assert!(recycle_due(
+            RECYCLE_PRESSURE_MIN_LET_GO,
+            RECYCLE_PRESSURE_INTERVAL_MS,
+            pressure,
+            urgent
+        ));
+        assert!(!recycle_due(
+            RECYCLE_PRESSURE_MIN_LET_GO,
+            RECYCLE_PRESSURE_INTERVAL_MS - 1,
+            pressure,
+            urgent
+        ));
     }
     // A 6,312-pipeline rolling upgrade asks for a handful of recycles, not thousands.
     const { assert!(RECYCLE_MIN_LET_GO >= 512 && RECYCLE_PRESSURE_INTERVAL_MS >= 10_000) };
@@ -1561,20 +1635,41 @@ fn a_long_rolling_upgrade_keeps_the_psos_the_library_holds_bounded() {
             let_go += 4;
             total += 4;
             most = most.max(let_go);
-            let since = if last_ms == 0 { u64::MAX } else { now_ms - last_ms };
+            let since = if last_ms == 0 {
+                u64::MAX
+            } else {
+                now_ms - last_ms
+            };
             if recycle_due(let_go, since, pressure, false) {
                 let_go = 0;
                 last_ms = now_ms;
                 recycles += 1;
             }
         }
-        let interval_s = if pressure { RECYCLE_PRESSURE_INTERVAL_MS } else { RECYCLE_MIN_INTERVAL_MS } / 1_000;
-        let floor = if pressure { RECYCLE_PRESSURE_MIN_LET_GO } else { RECYCLE_MIN_LET_GO };
+        let interval_s = if pressure {
+            RECYCLE_PRESSURE_INTERVAL_MS
+        } else {
+            RECYCLE_MIN_INTERVAL_MS
+        } / 1_000;
+        let floor = if pressure {
+            RECYCLE_PRESSURE_MIN_LET_GO
+        } else {
+            RECYCLE_MIN_LET_GO
+        };
         let bound = floor.max(4 * interval_s) + 4;
-        assert!(most <= bound, "pressure={pressure}: {most} PSOs held past the bound {bound}");
+        assert!(
+            most <= bound,
+            "pressure={pressure}: {most} PSOs held past the bound {bound}"
+        );
         assert!(let_go <= bound);
-        assert!(recycles >= total / bound, "pressure={pressure}: {recycles} recycles for {total} let go");
-        assert!(recycles <= 9_600 / interval_s, "pressure={pressure}: {recycles} recycles");
+        assert!(
+            recycles >= total / bound,
+            "pressure={pressure}: {recycles} recycles for {total} let go"
+        );
+        assert!(
+            recycles <= 9_600 / interval_s,
+            "pressure={pressure}: {recycles} recycles"
+        );
     }
 }
 
@@ -1589,7 +1684,11 @@ struct Sentinel {
 
 #[repr(C)]
 struct SentinelMethods {
-    query: unsafe extern "system" fn(*mut std::ffi::c_void, *const windows::core::GUID, *mut *mut std::ffi::c_void) -> windows::core::HRESULT,
+    query: unsafe extern "system" fn(
+        *mut std::ffi::c_void,
+        *const windows::core::GUID,
+        *mut *mut std::ffi::c_void,
+    ) -> windows::core::HRESULT,
     add_ref: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32,
     release: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32,
 }
@@ -1626,7 +1725,10 @@ unsafe extern "system" fn sentinel_add_ref(this: *mut std::ffi::c_void) -> u32 {
 
 unsafe extern "system" fn sentinel_release(this: *mut std::ffi::c_void) -> u32 {
     // SAFETY: `this` is a live `Sentinel` made by `Box::into_raw`.
-    let left = unsafe { &*this.cast::<Sentinel>() }.refs.fetch_sub(1, Ordering::AcqRel) - 1;
+    let left = unsafe { &*this.cast::<Sentinel>() }
+        .refs
+        .fetch_sub(1, Ordering::AcqRel)
+        - 1;
     if left == 0 {
         // SAFETY: the last reference: made by `Box::into_raw`.
         let s = unsafe { Box::from_raw(this.cast::<Sentinel>()) };
@@ -1641,20 +1743,29 @@ fn native_library_holds_a_let_go_pso_until_it_is_recycled() {
     let (device, identity) = select_high_perf_hardware_device();
     let root = host::root_signature_from_params(
         &device,
-        &[host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0)],
+        &[host::root_param_descriptor(
+            D3D12_ROOT_PARAMETER_TYPE_UAV,
+            0,
+        )],
     )
     .unwrap();
     let cs_code = host::compile(CS_SOURCE, s!("main"), s!("cs_5_1")).unwrap();
     let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
         // SAFETY: `root` outlives `desc`; `ManuallyDrop` never releases it.
         pRootSignature: unsafe { std::mem::transmute_copy(&root) },
-        CS: D3D12_SHADER_BYTECODE { pShaderBytecode: cs_code.as_ptr().cast(), BytecodeLength: cs_code.len() },
+        CS: D3D12_SHADER_BYTECODE {
+            pShaderBytecode: cs_code.as_ptr().cast(),
+            BytecodeLength: cs_code.len(),
+        },
         ..Default::default()
     };
     let name = blob_name("compute", b"u0", &[&cs_code], "recycle");
     let id = parse_hex_key_16(&name).unwrap();
     let scratch = Scratch::new("hw-recycle");
-    let backend = LibraryBackend::new(Some(blobs::native_windows_dir(&scratch.0, identity)), Some(None));
+    let backend = LibraryBackend::new(
+        Some(blobs::native_windows_dir(&scratch.0, identity)),
+        Some(None),
+    );
 
     let out = execute_with_library(
         &backend,
@@ -1669,14 +1780,17 @@ fn native_library_holds_a_let_go_pso_until_it_is_recycled() {
         |_| unsafe { device.CreateComputePipelineState(&desc) },
     )
     .unwrap();
-    let LibraryOutcome::Compiled { pso, .. } = out else { panic!("expected a cold compile") };
+    let LibraryOutcome::Compiled { pso, .. } = out else {
+        panic!("expected a cold compile")
+    };
     let gone = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let sentinel = Box::into_raw(Box::new(Sentinel {
         methods: &SENTINEL_METHODS,
         refs: AtomicUsize::new(1),
         gone: Arc::clone(&gone),
     }));
-    const KEY: windows::core::GUID = windows::core::GUID::from_u128(0x0c1e_5a7d_2b9f_4e61_a3d4_7f80_91b2_c3d4);
+    const KEY: windows::core::GUID =
+        windows::core::GUID::from_u128(0x0c1e_5a7d_2b9f_4e61_a3d4_7f80_91b2_c3d4);
     // SAFETY: a COM object of ours; the `IUnknown` owns the reference it was made with.
     let unknown = unsafe { windows::core::IUnknown::from_raw(sentinel.cast()) };
     // SAFETY: a plain call on a live PSO; the runtime takes its own reference.
@@ -1685,7 +1799,10 @@ fn native_library_holds_a_let_go_pso_until_it_is_recycled() {
 
     // The layer lets go of its last public reference: the library still holds it.
     drop(pso);
-    assert!(!gone.load(Ordering::Acquire), "the library holds a stored PSO past its last public release");
+    assert!(
+        !gone.load(Ordering::Acquire),
+        "the library holds a stored PSO past its last public release"
+    );
 
     backend.compute.recycle_asked.store(true, Ordering::Release);
     backend.compute.flush();
@@ -1694,7 +1811,10 @@ fn native_library_holds_a_let_go_pso_until_it_is_recycled() {
     while !gone.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    assert!(gone.load(Ordering::Acquire), "a recycle lets go of the PSO only the old library held");
+    assert!(
+        gone.load(Ordering::Acquire),
+        "a recycle lets go of the PSO only the old library held"
+    );
 
     // The recycled library still has it: loaded with no compile.
     let again = try_load_existing_only(
@@ -1721,9 +1841,17 @@ fn flush_quiet_window_parses_and_waits_for_no_submission() {
     assert!(quiet_at(10, 0, DEFAULT_FLUSH_QUIET_MS));
     // Gameplay submitting every frame: never quiet.
     assert!(!quiet_at(100_000, 100_000 - 16, DEFAULT_FLUSH_QUIET_MS));
-    assert!(!quiet_at(100_000, 100_000 - (DEFAULT_FLUSH_QUIET_MS - 1), DEFAULT_FLUSH_QUIET_MS));
+    assert!(!quiet_at(
+        100_000,
+        100_000 - (DEFAULT_FLUSH_QUIET_MS - 1),
+        DEFAULT_FLUSH_QUIET_MS
+    ));
     // The title stopped submitting long enough (load, pause, alt-tab, minimize).
-    assert!(quiet_at(100_000, 100_000 - DEFAULT_FLUSH_QUIET_MS, DEFAULT_FLUSH_QUIET_MS));
+    assert!(quiet_at(
+        100_000,
+        100_000 - DEFAULT_FLUSH_QUIET_MS,
+        DEFAULT_FLUSH_QUIET_MS
+    ));
     // 0 restores flushing whenever asked.
     assert!(quiet_at(100_000, 100_000, 0));
     // A clock read just before the submission was noted never wraps into "quiet".
@@ -1733,7 +1861,13 @@ fn flush_quiet_window_parses_and_waits_for_no_submission() {
 #[test]
 fn flush_during_gameplay_is_deferred_and_leaves_everything_asked() {
     let scratch = Scratch::new("quiet-defer");
-    let domain = Domain::new("graphics", GRAPHICS_FILE, Some(scratch.0.clone()), true, Some(None));
+    let domain = Domain::new(
+        "graphics",
+        GRAPHICS_FILE,
+        Some(scratch.0.clone()),
+        true,
+        Some(None),
+    );
     domain.record_stored([0x11; 16]);
     domain.recycle_asked.store(true, Ordering::Release);
     let stores_before = domain.dirty_stores.load(Ordering::Acquire);
@@ -1754,8 +1888,17 @@ fn flush_during_gameplay_is_deferred_and_leaves_everything_asked() {
     assert!(domain.serialize_gate.try_write().is_ok());
 
     // Nothing to do: never asks about gameplay at all.
-    let idle = Domain::new("compute", COMPUTE_FILE, Some(scratch.0.clone()), false, Some(None));
-    assert_eq!(idle.flush_when(|| panic!("an idle library never waits for quiet")), FlushOutcome::Done);
+    let idle = Domain::new(
+        "compute",
+        COMPUTE_FILE,
+        Some(scratch.0.clone()),
+        false,
+        Some(None),
+    );
+    assert_eq!(
+        idle.flush_when(|| panic!("an idle library never waits for quiet")),
+        FlushOutcome::Done
+    );
 }
 
 /// A pipeline state of no device: a [`Sentinel`] seen through
@@ -1769,7 +1912,10 @@ fn sentinel_pso() -> (ID3D12PipelineState, Arc<std::sync::atomic::AtomicBool>) {
     }));
     // SAFETY: a COM object of ours that owns the reference it was made with;
     // nothing here calls past its `IUnknown` methods.
-    (unsafe { ID3D12PipelineState::from_raw(sentinel.cast()) }, gone)
+    (
+        unsafe { ID3D12PipelineState::from_raw(sentinel.cast()) },
+        gone,
+    )
 }
 
 #[test]
@@ -1777,7 +1923,13 @@ fn store_never_waits_for_a_flush_holding_the_library() {
     use std::sync::mpsc;
     use std::time::Duration;
 
-    let domain = Arc::new(Domain::new("graphics", GRAPHICS_FILE, None, true, Some(None)));
+    let domain = Arc::new(Domain::new(
+        "graphics",
+        GRAPHICS_FILE,
+        None,
+        true,
+        Some(None),
+    ));
     let (pso, gone) = sentinel_pso();
     let id = [0x5A; 16];
     let name_w = hex_utf16(&id);
@@ -1799,8 +1951,15 @@ fn store_never_waits_for_a_flush_holding_the_library() {
         .recv_timeout(Duration::from_secs(5))
         .expect("store_pipeline blocked behind a flush holding serialize_gate");
     worker.join().unwrap();
-    assert!(took < Duration::from_millis(500), "store waited {took:?} for the flush");
-    assert_eq!(domain.deferred_len(), 1, "the store is deferred, not dropped");
+    assert!(
+        took < Duration::from_millis(500),
+        "store waited {took:?} for the flush"
+    );
+    assert_eq!(
+        domain.deferred_len(),
+        1,
+        "the store is deferred, not dropped"
+    );
     assert!(domain.has_deferred.load(Ordering::Acquire));
 
     // While the flush still holds the library, a drain does not wait either.
@@ -1814,7 +1973,10 @@ fn store_never_waits_for_a_flush_holding_the_library() {
     assert_eq!(domain.deferred_len(), 0);
     assert!(!domain.has_deferred.load(Ordering::Acquire));
     drop(pso);
-    assert!(gone.load(Ordering::Acquire), "the deferred store held its PSO no longer than needed");
+    assert!(
+        gone.load(Ordering::Acquire),
+        "the deferred store held its PSO no longer than needed"
+    );
 }
 
 #[test]
@@ -1825,7 +1987,13 @@ fn many_stores_and_loads_race_a_held_library_without_blocking() {
 
     const THREADS: usize = 8;
     const PER: usize = 64;
-    let domain = Arc::new(Domain::new("graphics", GRAPHICS_FILE, None, true, Some(None)));
+    let domain = Arc::new(Domain::new(
+        "graphics",
+        GRAPHICS_FILE,
+        None,
+        true,
+        Some(None),
+    ));
     let (pso, _gone) = sentinel_pso();
     let stored_id = [0x01; 16];
     domain.record_stored(stored_id);

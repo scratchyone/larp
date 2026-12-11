@@ -38,7 +38,8 @@ fn read<T: Copy + Default>(at: u64) -> Option<T> {
     }
     let mut v = T::default();
     // SAFETY: `v` is plain data of that many bytes.
-    let bytes = unsafe { std::slice::from_raw_parts_mut((&raw mut v).cast::<u8>(), size_of::<T>()) };
+    let bytes =
+        unsafe { std::slice::from_raw_parts_mut((&raw mut v).cast::<u8>(), size_of::<T>()) };
     crate::host::read_into(at as *const u8, bytes).then_some(v)
 }
 
@@ -139,7 +140,13 @@ pub extern "system" fn build(_this: usize, list: usize, count: u32, descs: *cons
     let journal = crate::replay::side::journal_begin();
     crate::rt::built(list, count, descs);
     if journal {
-        crate::replay::side::rt_call(crate::replay::side::Side::RtBuild, list, u64::from(count), descs as u64, 0);
+        crate::replay::side::rt_call(
+            crate::replay::side::Side::RtBuild,
+            list,
+            u64::from(count),
+            descs as u64,
+            0,
+        );
     }
 }
 
@@ -147,12 +154,24 @@ pub extern "system" fn build(_this: usize, list: usize, count: u32, descs: *cons
 /// list, count, descs, cpu addresses of the sources)`: the host structures alone. The DLL's
 /// call is an HRESULT (E_INVALIDARG for a source that is not dehydrated); the host
 /// build does not read the source, and answers S_OK.
-pub extern "system" fn rehydrate(_this: usize, list: usize, count: u32, descs: *const u8, cpu: *const u64) -> i32 {
+pub extern "system" fn rehydrate(
+    _this: usize,
+    list: usize,
+    count: u32,
+    descs: *const u8,
+    cpu: *const u64,
+) -> i32 {
     let _zone = larp_tracy::zone!("ray tracing: the title rehydrates structures");
     let journal = crate::replay::side::journal_begin();
     crate::rt::rehydrated(list, count, descs, cpu);
     if journal {
-        crate::replay::side::rt_call(crate::replay::side::Side::RtRehydrate, list, u64::from(count), descs as u64, cpu as u64);
+        crate::replay::side::rt_call(
+            crate::replay::side::Side::RtRehydrate,
+            list,
+            u64::from(count),
+            descs as u64,
+            cpu as u64,
+        );
     }
     0
 }
@@ -165,7 +184,13 @@ pub extern "system" fn copy(_this: usize, list: usize, dest: u64, source: u64, m
     let journal = crate::replay::side::journal_begin();
     crate::rt::copied(list, dest, source, mode);
     if journal {
-        crate::replay::side::rt_call(crate::replay::side::Side::RtCopy, list, dest, source, u64::from(mode));
+        crate::replay::side::rt_call(
+            crate::replay::side::Side::RtCopy,
+            list,
+            dest,
+            source,
+            u64::from(mode),
+        );
     }
 }
 
@@ -232,7 +257,9 @@ pub(crate) fn handed_out(at: u64) -> u64 {
     if crate::replay::replaying() {
         return replayed_answer(0, at);
     }
-    let Some((arena, entry)) = arena_entry(0x48) else { return 0 };
+    let Some((arena, entry)) = arena_entry(0x48) else {
+        return 0;
+    };
     // SAFETY: the title's allocator's size entry, called as the title calls it.
     let size: extern "system" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(entry as usize) };
     let answer = size(arena, at);
@@ -247,11 +274,19 @@ static ANSWERS: std::sync::Mutex<std::collections::BTreeMap<(u8, u64), u64>> =
 
 /// The player: the run's arena answered `answer` to entry `kind` for `at`.
 pub(crate) fn replay_answer(kind: u8, at: u64, answer: u64) {
-    ANSWERS.lock().unwrap_or_else(|e| e.into_inner()).insert((kind, at), answer);
+    ANSWERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert((kind, at), answer);
 }
 
 pub(crate) fn replayed_answer(kind: u8, at: u64) -> u64 {
-    ANSWERS.lock().unwrap_or_else(|e| e.into_inner()).get(&(kind, at)).copied().unwrap_or(0)
+    ANSWERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&(kind, at))
+        .copied()
+        .unwrap_or(0)
 }
 
 /// Whether `at` lies in the title's structure arena's block (its vtable's +0xC0, (this,
@@ -261,7 +296,9 @@ pub(crate) fn in_arena(at: u64) -> bool {
     if crate::replay::replaying() {
         return replayed_answer(1, at) != 0;
     }
-    let Some((arena, entry)) = arena_entry(0xC0) else { return false };
+    let Some((arena, entry)) = arena_entry(0xC0) else {
+        return false;
+    };
     // SAFETY: the title's allocator's owns entry, called as `xmem_free_bvh` calls it.
     let owns: extern "system" fn(u64, u64) -> u8 = unsafe { std::mem::transmute(entry as usize) };
     let answer = owns(arena, at) != 0;
@@ -324,17 +361,29 @@ pub(crate) fn report(frames: f64) {
 #[cfg(feature = "diagnostics")]
 const WALKERS: [(&str, &str); 13] = [
     ("0873f80dd84a3c5c", "RaytraceShadows_Mixed"),
-    ("17829ac71aab4e8d", "RTDistantShadowTraceTemporalUpsample4X32_Tiled"),
+    (
+        "17829ac71aab4e8d",
+        "RTDistantShadowTraceTemporalUpsample4X32_Tiled",
+    ),
     ("32ed072b9f845048", "LaserLightShadowRaytracing"),
     ("3592426e3e9142d8", "Primary_GatherVBuffer_WithFar"),
     ("36f04a4ed0ad1d9b", "GatherAlphaVBuffer_WithFar"),
     ("559d9f0184e15fe3", "TraceShadowRays_Checkerboard"),
-    ("6d7fe7745ab9c6d8", "RaytraceVBuffer_RayBinning_ShaderBinning_Mixed_WithFar"),
+    (
+        "6d7fe7745ab9c6d8",
+        "RaytraceVBuffer_RayBinning_ShaderBinning_Mixed_WithFar",
+    ),
     ("a1b20bc47e3c9597", "RTDistantShadowTrace32_Tiled"),
-    ("afeea48bbb9913ad", "RTDistantShadowTraceLeakPlugTemporalUpsample4X32_Tiled"),
+    (
+        "afeea48bbb9913ad",
+        "RTDistantShadowTraceLeakPlugTemporalUpsample4X32_Tiled",
+    ),
     ("b58eb3ca6ee46427", "IrradianceCache_GatherVBuffer_WithFar"),
     ("e8c962358d862e3f", "RTDistantShadowTraceLeakPlug32_Tiled"),
-    ("f22a76fcb967ee59", "ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning_WithFar"),
+    (
+        "f22a76fcb967ee59",
+        "ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning_WithFar",
+    ),
     ("f607780aa8e502d0", "IrradianceCache_ShadowTrace_WithFar"),
 ];
 
@@ -362,13 +411,22 @@ pub(crate) fn timing_line(by: &[(String, (u64, u64, u64))], frames: f64) {
     let walk_text: Vec<String> = walks
         .iter()
         .map(|(name, n, us, longest)| {
-            format!("{name} {:.2} ms in {:.1} (longest {:.2} ms)", ms(*us), *n as f64 / frames, *longest as f64 / 1e3)
+            format!(
+                "{name} {:.2} ms in {:.1} (longest {:.2} ms)",
+                ms(*us),
+                *n as f64 / frames,
+                *longest as f64 / 1e3
+            )
         })
         .collect();
     tracing::debug!(
         "  the card's time (timing run), ray tracing: the programs that walk structures {:.1} ms a frame: {}",
         ms(walks.iter().map(|w| w.2).sum()),
-        if walk_text.is_empty() { "none".to_owned() } else { walk_text.join(", ") },
+        if walk_text.is_empty() {
+            "none".to_owned()
+        } else {
+            walk_text.join(", ")
+        },
     );
 }
 

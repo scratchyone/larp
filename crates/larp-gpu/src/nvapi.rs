@@ -16,11 +16,13 @@ use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG};
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE, D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT, D3D12_HEAP_DESC,
-    D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_CUSTOM, D3D12_MEMORY_POOL_L0,
-    ID3D12Device, ID3D12Heap,
+    D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE, D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT,
+    D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, D3D12_HEAP_PROPERTIES,
+    D3D12_HEAP_TYPE_CUSTOM, D3D12_MEMORY_POOL_L0, ID3D12Device, ID3D12Heap,
 };
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
+use windows::Win32::System::LibraryLoader::{
+    GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+};
 use windows::core::{GUID, Interface, PCSTR, w};
 
 /// Function IDs from NVIDIA's `nvapi_interface.h`.
@@ -80,8 +82,13 @@ const _: () = assert!(NV_HEAP_PARAMS_VER1 == 0x0001_0008);
 type QueryInterfaceFn = unsafe extern "C" fn(u32) -> *mut c_void;
 type InitializeFn = unsafe extern "C" fn() -> i32;
 type QueryCvvFn = unsafe extern "C" fn(*mut c_void, *mut u64, *mut u64) -> i32;
-type CreateHeap2Fn =
-    unsafe extern "C" fn(*mut c_void, *const D3D12_HEAP_DESC, *const NvHeapParams, *const GUID, *mut *mut c_void) -> i32;
+type CreateHeap2Fn = unsafe extern "C" fn(
+    *mut c_void,
+    *const D3D12_HEAP_DESC,
+    *const NvHeapParams,
+    *const GUID,
+    *mut *mut c_void,
+) -> i32;
 
 struct NvApi {
     query_cvv: QueryCvvFn,
@@ -115,8 +122,13 @@ fn api() -> Option<&'static NvApi> {
         // checked for null before transmuting to the exact signatures published in `nvapi.h`.
         unsafe {
             let dll = LoadLibraryExW(w!("nvapi64.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
-            let qi_raw = GetProcAddress(dll, PCSTR::from_raw(c"nvapi_QueryInterface".as_ptr().cast()))?;
-            let qi = std::mem::transmute::<unsafe extern "system" fn() -> isize, QueryInterfaceFn>(qi_raw);
+            let qi_raw = GetProcAddress(
+                dll,
+                PCSTR::from_raw(c"nvapi_QueryInterface".as_ptr().cast()),
+            )?;
+            let qi = std::mem::transmute::<unsafe extern "system" fn() -> isize, QueryInterfaceFn>(
+                qi_raw,
+            );
 
             let init_raw = qi(ID_INITIALIZE);
             let query_raw = qi(ID_QUERY_CPU_VISIBLE_VIDMEM);
@@ -166,7 +178,11 @@ pub(crate) fn cpu_visible_vidmem(device: &ID3D12Device) -> Option<u64> {
         // writable out-parameters matching `NvAPI_D3D12_QueryCpuVisibleVidmem`.
         let status = unsafe { (api.query_cvv)(device.as_raw(), &raw mut total, &raw mut free) };
         if status != 0 || total == 0 {
-            tracing::warn!(status, total, "NvAPI_D3D12_QueryCpuVisibleVidmem unavailable");
+            tracing::warn!(
+                status,
+                total,
+                "NvAPI_D3D12_QueryCpuVisibleVidmem unavailable"
+            );
             return None;
         }
         tracing::info!(
@@ -180,7 +196,10 @@ pub(crate) fn cpu_visible_vidmem(device: &ID3D12Device) -> Option<u64> {
 
 /// Create a CPU-visible VRAM heap via `NvAPI_D3D12_CreateHeap2` (`CUSTOM` + `WRITE_COMBINE` + `L0`,
 /// which honours `NV_D3D12_HEAP_FLAG_CPUVISIBLE_VIDMEM` while permitting UAV + `COMMON`).
-pub(crate) fn create_cpu_visible_heap(device: &ID3D12Device, size: u64) -> windows::core::Result<ID3D12Heap> {
+pub(crate) fn create_cpu_visible_heap(
+    device: &ID3D12Device,
+    size: u64,
+) -> windows::core::Result<ID3D12Heap> {
     let api = api().ok_or_else(|| windows::core::Error::from(E_FAIL))?;
     let bytes = heap_size_bytes(size).ok_or_else(|| windows::core::Error::from(E_INVALIDARG))?;
     let desc = D3D12_HEAP_DESC {
@@ -203,7 +222,15 @@ pub(crate) fn create_cpu_visible_heap(device: &ID3D12Device, size: u64) -> windo
     // SAFETY: `device.as_raw()` is a live `ID3D12Device`; `desc`, `params` and `iid` point to valid
     // structures for the duration of the call. On success (`status == 0` and non-null `raw`), NVAPI
     // returns an owning COM reference to `ID3D12Heap`, which `from_raw` adopts.
-    let status = unsafe { (api.create_heap2)(device.as_raw(), &raw const desc, &raw const params, &raw const iid, &raw mut raw) };
+    let status = unsafe {
+        (api.create_heap2)(
+            device.as_raw(),
+            &raw const desc,
+            &raw const params,
+            &raw const iid,
+            &raw mut raw,
+        )
+    };
     if status != 0 || raw.is_null() {
         tracing::warn!(status, bytes, "NvAPI_D3D12_CreateHeap2 failed");
         return Err(windows::core::Error::from(E_FAIL));

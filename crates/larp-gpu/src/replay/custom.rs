@@ -131,7 +131,11 @@ pub(super) fn enc_stream(r: &mut Rec, _: u64, desc: *const u8) {
                 for e in 0..n as usize {
                     // SAFETY: inside the elements.
                     let name = read::<u64>(unsafe { elems.add(e * 32) }, 0) as *const u8;
-                    let len = if name.is_null() { 0 } else { (0..).take_while(|&i| unsafe { *name.add(i) } != 0).count() + 1 };
+                    let len = if name.is_null() {
+                        0
+                    } else {
+                        (0..).take_while(|&i| unsafe { *name.add(i) } != 0).count() + 1
+                    };
                     r.bytes(name, len);
                 }
             }
@@ -200,7 +204,14 @@ fn walk_stream(stream: *const u8, size: usize, each: impl FnMut(usize, u32)) {
 /// Legacy barriers, 32 bytes each: resource at +8; an aliasing barrier
 /// (kind 1) its second at +16.
 pub(super) fn enc_barriers(r: &mut Rec, count: u64, barriers: *const u8) {
-    r.bytes(barriers, if barriers.is_null() { 0 } else { count as usize * 32 });
+    r.bytes(
+        barriers,
+        if barriers.is_null() {
+            0
+        } else {
+            count as usize * 32
+        },
+    );
 }
 
 pub(super) fn dec_barriers(rd: &mut Rd<'_>) -> *mut u8 {
@@ -232,7 +243,14 @@ fn group_kind(kind: u32) -> Option<(usize, Option<usize>)> {
 /// Enhanced barrier groups (16 bytes: kind, count, records), each group's
 /// records after.
 pub(super) fn enc_groups(r: &mut Rec, count: u64, groups: *const u8) {
-    r.bytes(groups, if groups.is_null() { 0 } else { count as usize * 16 });
+    r.bytes(
+        groups,
+        if groups.is_null() {
+            0
+        } else {
+            count as usize * 16
+        },
+    );
     for g in items(groups, count as usize, 16).chunks(16) {
         let kind = u32::from_le_bytes(g[0..4].try_into().unwrap_or_default());
         let n = u32::from_le_bytes(g[4..8].try_into().unwrap_or_default()) as usize;
@@ -328,7 +346,15 @@ pub(super) fn play_post_execute(_: &mut Rd<'_>, _: (), _: This, _: u32, _: *cons
     super::probe::after_submission();
 }
 
-pub(super) fn play_post_execute_x(_: &mut Rd<'_>, _: (), _: This, _: u32, _: *const u8, _: u64, _: u32) {
+pub(super) fn play_post_execute_x(
+    _: &mut Rd<'_>,
+    _: (),
+    _: This,
+    _: u32,
+    _: *const u8,
+    _: u64,
+    _: u32,
+) {
     super::probe::after_submission();
 }
 
@@ -346,7 +372,14 @@ pub(super) fn post_present(_: &mut Rec, _: i32, _: This, _: u32, _: *const u8, _
     super::frame_presented();
 }
 
-pub(super) fn play_post_present(_: &mut Rd<'_>, _: i32, _: This, _: u32, _: *const u8, _: *const u8) {
+pub(super) fn play_post_present(
+    _: &mut Rd<'_>,
+    _: i32,
+    _: This,
+    _: u32,
+    _: *const u8,
+    _: *const u8,
+) {
     super::play::frame_presented();
 }
 
@@ -374,7 +407,15 @@ pub(super) fn pre_list_reset_x(list: This, _: This, _: This, _: u32) {
 
 /// A resource at an address of the title's: the reservation it lies in is
 /// memory the card reads.
-pub(super) fn pre_at_address(_: This, address: u64, _: *const u8, _: u32, _: *const u8, _: *const u8, _: *mut u8) {
+pub(super) fn pre_at_address(
+    _: This,
+    address: u64,
+    _: *const u8,
+    _: u32,
+    _: *const u8,
+    _: *const u8,
+    _: *mut u8,
+) {
     if let Some((base, len)) = crate::regions::extent_of(address as usize) {
         super::mem::track(base, len, None);
     }
@@ -391,20 +432,37 @@ pub(super) fn pre_descriptor_heap(_: This, desc: *const u8, _: *const u8, _: *mu
     let (kind, count): (u32, u32) = (read(desc, 0), read(desc, 4));
     let (address, size): (u64, u64) = (read(desc, 16), read(desc, 24));
     let wanted = crate::descriptor::heap_bytes(kind, count);
-    if address != 0 && Some(size) == wanted && crate::regions::extent_of(address as usize).is_some() {
+    if address != 0 && Some(size) == wanted && crate::regions::extent_of(address as usize).is_some()
+    {
         super::mem::track(address as usize, size as usize, None);
     }
 }
 
 /// A fence made: kept for its value at the window's start, and (playing)
 /// for the addresses of its value the title names.
-pub(super) fn post_fence(_: &mut Rec, ret: i32, _: This, _: u64, _: u32, _: *const u8, out: *mut u8) {
+pub(super) fn post_fence(
+    _: &mut Rec,
+    ret: i32,
+    _: This,
+    _: u64,
+    _: u32,
+    _: *const u8,
+    out: *mut u8,
+) {
     if ret == 0 && !out.is_null() {
         super::fences_made(read::<u64>(out, 0));
     }
 }
 
-pub(super) fn play_post_fence(_: &mut Rd<'_>, ret: i32, _: This, _: u64, _: u32, _: *const u8, out: *mut u8) {
+pub(super) fn play_post_fence(
+    _: &mut Rd<'_>,
+    ret: i32,
+    _: This,
+    _: u64,
+    _: u32,
+    _: *const u8,
+    out: *mut u8,
+) {
     if ret == 0 && !out.is_null() {
         super::play::fence_made(read::<u64>(out, 0));
     }
@@ -418,18 +476,35 @@ pub(super) fn post_fence_release(_: &mut Rec, left: u32, this: This) {
 
 pub(super) fn play_post_fence_release(_: &mut Rd<'_>, _: u32, _: This) {}
 
-pub(super) fn post_descriptor_heap(_: &mut Rec, _: i32, _: This, _: *const u8, _: *const u8, _: *mut u8) {}
+pub(super) fn post_descriptor_heap(
+    _: &mut Rec,
+    _: i32,
+    _: This,
+    _: *const u8,
+    _: *const u8,
+    _: *mut u8,
+) {
+}
 
 /// A render target or depth view heap the player made: its records hold
 /// object addresses (`crate::descriptor::RtvRecord`), the player's own, so
 /// the run's bytes are never written over them.
-pub(super) fn play_post_descriptor_heap(_: &mut Rd<'_>, ret: i32, _: This, desc: *const u8, _: *const u8, out: *mut u8) {
+pub(super) fn play_post_descriptor_heap(
+    _: &mut Rd<'_>,
+    ret: i32,
+    _: This,
+    desc: *const u8,
+    _: *const u8,
+    out: *mut u8,
+) {
     if ret != 0 || desc.is_null() || out.is_null() {
         return;
     }
     let (kind, count): (u32, u32) = (read(desc, 0), read(desc, 4));
     let heap = read::<u64>(out, 0) as This;
-    let Some(len) = crate::descriptor::heap_bytes(kind, count) else { return };
+    let Some(len) = crate::descriptor::heap_bytes(kind, count) else {
+        return;
+    };
     // The heap's first CPU handle (slot 9).
     let start: extern "system" fn(This) -> u64 =
         // SAFETY: a descriptor heap's slot 9 is its CPU start, of this signature.

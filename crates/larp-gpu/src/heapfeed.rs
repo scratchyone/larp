@@ -161,7 +161,11 @@ pub(crate) fn feeding(start: u64, len: u64) -> bool {
         return false;
     }
     if !crate::titleviews::shown(start as usize, len as usize) {
-        refused(start, len, "the runtime's views do not show all of its memory");
+        refused(
+            start,
+            len,
+            "the runtime's views do not show all of its memory",
+        );
         return false;
     }
     true
@@ -171,7 +175,9 @@ pub(crate) fn feeding(start: u64, len: u64) -> bool {
 /// a host copy of its own, as other title memory (said once).
 pub(crate) fn refused(start: u64, len: u64, why: &str) {
     if !NOT_FED.swap(true, Ordering::AcqRel) {
-        tracing::warn!("the title's graphics heap {start:#x}+{len:#x} is not fed, its buffers have host copies of their own: {why}");
+        tracing::warn!(
+            "the title's graphics heap {start:#x}+{len:#x} is not fed, its buffers have host copies of their own: {why}"
+        );
     }
 }
 
@@ -272,7 +278,10 @@ static TRANSIENT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// The title's transient pool is `[range.0, range.1)` of title memory: the
 /// check leaves it out ([`flipped`]).
 pub fn transient_pool(range: (usize, usize)) {
-    crate::replay::side::words(crate::replay::side::Side::HeapTransientPool, &[range.0 as u64, range.1 as u64]);
+    crate::replay::side::words(
+        crate::replay::side::Side::HeapTransientPool,
+        &[range.0 as u64, range.1 as u64],
+    );
     TRANSIENT[0].store(range.0 as u64, Ordering::Relaxed);
     TRANSIENT[1].store(range.1 as u64, Ordering::Relaxed);
 }
@@ -295,7 +304,10 @@ pub(crate) fn trim_uploads(finished: u64, now: u64) {
         Err(_) => return,
     };
     if !released.is_empty() {
-        tracing::debug!(arenas = released.len(), "fed graphics heap: released idle upload arenas");
+        tracing::debug!(
+            arenas = released.len(),
+            "fed graphics heap: released idle upload arenas"
+        );
     }
 }
 
@@ -381,18 +393,41 @@ impl Feed {
     /// Appends a queued copy, coalescing with the previous entry when both
     /// come from the same staging arena and touch contiguously in both upload
     /// offset and card-buffer destination.
-    fn push_queued(&mut self, buffer: ID3D12Resource, offset: u64, arena: Option<usize>, at: u64, len: u64) {
+    fn push_queued(
+        &mut self,
+        buffer: ID3D12Resource,
+        offset: u64,
+        arena: Option<usize>,
+        at: u64,
+        len: u64,
+    ) {
         if let Some(prev) = self.queued.last_mut()
             && prev.buffer == buffer
-            && let Some(merged_len) =
-                can_coalesce_span(prev.arena, prev.offset, prev.at, prev.len, prev.pieces, arena, offset, at, len)
+            && let Some(merged_len) = can_coalesce_span(
+                prev.arena,
+                prev.offset,
+                prev.at,
+                prev.len,
+                prev.pieces,
+                arena,
+                offset,
+                at,
+                len,
+            )
         {
             prev.len = merged_len;
             prev.pieces += 1;
             return;
         }
         let was_empty = self.queued.is_empty();
-        self.queued.push(Queued { buffer, offset, arena, at, len, pieces: 1 });
+        self.queued.push(Queued {
+            buffer,
+            offset,
+            arena,
+            at,
+            len,
+            pieces: 1,
+        });
         if was_empty {
             QUEUED.store(true, Ordering::Release);
         }
@@ -404,9 +439,20 @@ impl Feed {
     /// first; what of it is not used stays there for the caller to drop
     /// with the lock let go. `Err`: the range needs upload memory not yet
     /// made, and nothing was taken or queued.
-    fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
+    fn queue(
+        &mut self,
+        start: usize,
+        from: usize,
+        to: usize,
+        made: &mut Option<Made>,
+    ) -> Result<(), Want> {
         let len = (to - from) as u64;
-        let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
+        let Piece {
+            buffer,
+            offset,
+            data,
+            arena,
+        } = self.staging.cut_from(len, made)?;
         // With the check: taken into the model, and from there into the
         // upload memory (write-combined: not read back).
         #[cfg(feature = "diagnostics")]
@@ -429,7 +475,9 @@ impl Feed {
 /// up (said once).
 fn no_upload_memory() {
     static SAID: std::sync::Once = std::sync::Once::new();
-    SAID.call_once(|| tracing::warn!("the fed graphics heap: no upload memory; a range did not go up (said once)"));
+    SAID.call_once(|| {
+        tracing::warn!("the fed graphics heap: no upload memory; a range did not go up (said once)")
+    });
 }
 
 /// The fed heap `shadow` (`Shadow::fed`) is made: it is registered, and its
@@ -480,7 +528,11 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
                  each list's submission over the ranges its binds read"
             );
         }
-        feed.heap = Some(Heap { start, end, shadow: shadow.clone() });
+        feed.heap = Some(Heap {
+            start,
+            end,
+            shadow: shadow.clone(),
+        });
         // (Before the range: a caller that finds the range finds the copy.)
         let _ = FED.set(shadow.clone());
         RANGE[0].store(start as u64, Ordering::Release);
@@ -548,7 +600,11 @@ struct OutsidePieces {
 impl OutsidePieces {
     #[inline]
     fn new() -> Self {
-        Self { inline: [(0, 0); OUTSIDE_INLINE], inline_len: 0, spilled: Vec::new() }
+        Self {
+            inline: [(0, 0); OUTSIDE_INLINE],
+            inline_len: 0,
+            spilled: Vec::new(),
+        }
     }
 
     #[inline]
@@ -563,7 +619,9 @@ impl OutsidePieces {
 
     #[cfg(any(feature = "diagnostics", test))]
     fn iter(&self) -> impl Iterator<Item = &(usize, usize)> {
-        self.inline[..self.inline_len].iter().chain(self.spilled.iter())
+        self.inline[..self.inline_len]
+            .iter()
+            .chain(self.spilled.iter())
     }
 }
 
@@ -652,14 +710,23 @@ fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> OutsidePieces {
 /// bytes holds later bytes.
 pub fn written(address: usize, len: usize, event: Event) {
     if crate::replay::capturing() && len != 0 && on() {
-        crate::replay::side::words_bytes(crate::replay::side::Side::HeapWritten, &[address as u64, len as u64, event as u8 as u64], address, len, 0);
+        crate::replay::side::words_bytes(
+            crate::replay::side::Side::HeapWritten,
+            &[address as u64, len as u64, event as u8 as u64],
+            address,
+            len,
+            0,
+        );
     }
     if len == 0 || !on() {
         return;
     }
     let end = address.saturating_add(len);
     // Outside the heap, once its range is known: no lock.
-    let (start, stop) = (RANGE[0].load(Ordering::Acquire) as usize, RANGE[1].load(Ordering::Acquire) as usize);
+    let (start, stop) = (
+        RANGE[0].load(Ordering::Acquire) as usize,
+        RANGE[1].load(Ordering::Acquire) as usize,
+    );
     if stop != 0 && (address >= stop || end <= start) {
         return;
     }
@@ -693,7 +760,12 @@ pub fn written(address: usize, len: usize, event: Event) {
                         count(2 * event as usize + 1, (b - a) as u64);
                         // With the check: the differing runs this covers are stated.
                         #[cfg(feature = "diagnostics")]
-                        if let Feed { follow, model: Some(model), .. } = &mut *feed {
+                        if let Feed {
+                            follow,
+                            model: Some(model),
+                            ..
+                        } = &mut *feed
+                        {
                             follow.stated(a, b, event, model, start);
                         }
                     }
@@ -736,7 +808,10 @@ pub fn written(address: usize, len: usize, event: Event) {
 /// card buffer as an announcement does, since title memory is the truth of
 /// every byte the CPU writes there.
 pub(crate) fn layer_wrote(at: usize, len: usize) {
-    let (start, end) = (RANGE[0].load(Ordering::Acquire) as usize, RANGE[1].load(Ordering::Acquire) as usize);
+    let (start, end) = (
+        RANGE[0].load(Ordering::Acquire) as usize,
+        RANGE[1].load(Ordering::Acquire) as usize,
+    );
     if end != 0 && at < end && at.saturating_add(len) > start {
         written(at, len, Event::Layer);
     }
@@ -767,7 +842,13 @@ pub fn regions(named: &[Region]) {
     #[cfg(feature = "diagnostics")]
     if check_on() {
         let mut feed = feed();
-        if feed.regions.len() != named.len() || feed.regions.iter().zip(named).any(|(a, b)| (a.from, a.to) != (b.from, b.to)) {
+        if feed.regions.len() != named.len()
+            || feed
+                .regions
+                .iter()
+                .zip(named)
+                .any(|(a, b)| (a.from, a.to) != (b.from, b.to))
+        {
             feed.regions = named.to_vec();
         }
     }
@@ -809,8 +890,13 @@ static CHECKED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 fn check() {
     const CHUNK: usize = 1 << 20;
     let feed = feed();
-    let (Some(heap), Some(model)) = (&feed.heap, &feed.model) else { return };
-    let transient = (TRANSIENT[0].load(Ordering::Relaxed) as usize, TRANSIENT[1].load(Ordering::Relaxed) as usize);
+    let (Some(heap), Some(model)) = (&feed.heap, &feed.model) else {
+        return;
+    };
+    let transient = (
+        TRANSIENT[0].load(Ordering::Relaxed) as usize,
+        TRANSIENT[1].load(Ordering::Relaxed) as usize,
+    );
     // Not before the transient pool is known: its pages would be compared.
     if transient.0 >= transient.1 {
         return;
@@ -834,14 +920,18 @@ fn check() {
         while at < b {
             let n = (b - at).min(CHUNK);
             let now = &mut now[..n];
-            if !crate::safecopy::copy_known(at as *const u8, now.as_mut_ptr(), n) && !crate::host::read_title(at as *const u8, now) {
+            if !crate::safecopy::copy_known(at as *const u8, now.as_mut_ptr(), n)
+                && !crate::host::read_title(at as *const u8, now)
+            {
                 unread += n as u64;
                 at += n;
                 continue;
             }
             let was = &model[at - heap.start..at - heap.start + n];
             if now != was {
-                for (i, (&is, &went)) in now.iter().zip(was).enumerate().filter(|(_, (x, y))| x != y) {
+                for (i, (&is, &went)) in
+                    now.iter().zip(was).enumerate().filter(|(_, (x, y))| x != y)
+                {
                     let address = at + i;
                     bytes += 1;
                     if address >> 12 != last_page {
@@ -849,7 +939,10 @@ fn check() {
                         pages += 1;
                     }
                     in_own += u64::from(own(address));
-                    let part = feed.regions.iter().position(|r| (r.from..r.to).contains(&address));
+                    let part = feed
+                        .regions
+                        .iter()
+                        .position(|r| (r.from..r.to).contains(&address));
                     by_part[part.unwrap_or(feed.regions.len())] += 1;
                     if first.len() < 16 {
                         first.push((address, went, is));
@@ -863,14 +956,24 @@ fn check() {
         .iter()
         .enumerate()
         .filter(|(_, n)| **n > 0)
-        .map(|(i, n)| format!("{} {n}", feed.regions.get(i).map_or("elsewhere in the heap", |r| r.name)))
+        .map(|(i, n)| {
+            format!(
+                "{} {n}",
+                feed.regions
+                    .get(i)
+                    .map_or("elsewhere in the heap", |r| r.name)
+            )
+        })
         .collect();
     drop(feed);
     for (c, v) in CHECKED.iter().zip([1, bytes, pages, in_own]) {
         c.fetch_add(v, Ordering::Relaxed);
     }
     if bytes > 0 || unread > 0 {
-        let first: Vec<String> = first.iter().map(|(a, went, is)| format!("{a:#x} {went:02x}>{is:02x}")).collect();
+        let first: Vec<String> = first
+            .iter()
+            .map(|(a, went, is)| format!("{a:#x} {went:02x}>{is:02x}"))
+            .collect();
         tracing::debug!(
             "the fed graphics heap at the flip: {bytes} bytes of title memory differ from what went up, in {pages} pages \
              of 4 KiB, {in_own} of them in the card's own ranges; by part: {}; the first (address, the byte that went \
@@ -931,7 +1034,10 @@ impl Binding {
         if !check_on() {
             return Binding(None);
         }
-        let hash = hash.get(..16).and_then(|h| u64::from_str_radix(h, 16).ok()).unwrap_or(0);
+        let hash = hash
+            .get(..16)
+            .and_then(|h| u64::from_str_radix(h, 16).ok())
+            .unwrap_or(0);
         Binding(Some(PROGRAM.replace(Some(Program { stage, hash }))))
     }
 }
@@ -1119,7 +1225,10 @@ impl Reads {
     /// binds ([`Binding`]).
     pub(crate) fn note(&mut self, address: u64, len: u64, ask: crate::askwhy::Ask) {
         use crate::askwhy::Who;
-        if matches!(ask.who(), Who::RootUav | Who::TableUav | Who::CopyDest | Who::HeapViews | Who::RtWhole) {
+        if matches!(
+            ask.who(),
+            Who::RootUav | Who::TableUav | Who::CopyDest | Who::HeapViews | Who::RtWhole
+        ) {
             READS[reads::KIND].fetch_add(1, Ordering::Relaxed);
             return;
         }
@@ -1136,7 +1245,8 @@ impl Reads {
             if self.ranges.is_empty() {
                 self.recorded = FLIPS.load(Ordering::Relaxed);
             }
-            self.ranges.push((address, len, (ask.who_words(), PROGRAM.get())));
+            self.ranges
+                .push((address, len, (ask.who_words(), PROGRAM.get())));
         }
     }
 
@@ -1146,7 +1256,15 @@ impl Reads {
     pub(crate) fn check(&mut self) {
         if !self.ranges.is_empty() {
             let (queue, held) = SUBMITTING.get();
-            compare(&self.ranges, Sent { queue, held, number: crate::host::started(), recorded: self.recorded });
+            compare(
+                &self.ranges,
+                Sent {
+                    queue,
+                    held,
+                    number: crate::host::started(),
+                    recorded: self.recorded,
+                },
+            );
         }
         self.ranges.clear();
         self.seen.clear();
@@ -1244,7 +1362,11 @@ impl Followed {
                     Some(s) => format!(
                         "{place}: {} {} {} flips after the submission, {} bytes",
                         s.event.words(),
-                        if s.landed { "after its flight landed," } else { "before its flight landed," },
+                        if s.landed {
+                            "after its flight landed,"
+                        } else {
+                            "before its flight landed,"
+                        },
                         s.flips,
                         if s.same { "the same" } else { "other" },
                     ),
@@ -1316,7 +1438,12 @@ struct Follow {
 #[cfg(feature = "diagnostics")]
 impl Follow {
     const fn new() -> Follow {
-        Follow { ranges: Vec::new(), index: Vec::new(), sorted: true, next: 0 }
+        Follow {
+            ranges: Vec::new(),
+            index: Vec::new(),
+            sorted: true,
+            next: 0,
+        }
     }
 
     /// A differing range `[at, at + now.len())` of a list's reads at its
@@ -1351,7 +1478,13 @@ impl Follow {
                 let mut sample = [0; SAMPLE];
                 sample[..n].copy_from_slice(&now[from..from + n]);
                 index.push((at + from, place, k as u8));
-                Run { from: at + from, to: at + to, now: sample, n: n as u8, stated: None }
+                Run {
+                    from: at + from,
+                    to: at + to,
+                    now: sample,
+                    n: n as u8,
+                    stated: None,
+                }
             })
             .collect();
         self.sorted = false;
@@ -1453,13 +1586,28 @@ fn compare(ranges: &[(u64, u64, Asker)], sent: Sent) {
         READS[at].fetch_add(n, Ordering::Relaxed);
     };
     let mut feed = feed();
-    let Feed { heap, model, follow, cards_own, regions, .. } = &mut *feed;
-    let (Some(heap), Some(model)) = (heap.as_ref(), model.as_ref()) else { return };
-    let transient = (TRANSIENT[0].load(Ordering::Relaxed) as usize, TRANSIENT[1].load(Ordering::Relaxed) as usize);
+    let Feed {
+        heap,
+        model,
+        follow,
+        cards_own,
+        regions,
+        ..
+    } = &mut *feed;
+    let (Some(heap), Some(model)) = (heap.as_ref(), model.as_ref()) else {
+        return;
+    };
+    let transient = (
+        TRANSIENT[0].load(Ordering::Relaxed) as usize,
+        TRANSIENT[1].load(Ordering::Relaxed) as usize,
+    );
     let late = FLIPS.load(Ordering::Relaxed).saturating_sub(sent.recorded);
     let mut now: Vec<u8> = Vec::new();
     for &(address, len, asker) in ranges {
-        let (from, to) = ((address as usize).max(heap.start), (address.saturating_add(len) as usize).min(heap.end));
+        let (from, to) = (
+            (address as usize).max(heap.start),
+            (address.saturating_add(len) as usize).min(heap.end),
+        );
         if from >= to {
             continue;
         }
@@ -1469,7 +1617,9 @@ fn compare(ranges: &[(u64, u64, Asker)], sent: Sent) {
         }
         for (a, b) in pieces {
             now.resize(b - a, 0);
-            if !crate::safecopy::copy_known(a as *const u8, now.as_mut_ptr(), b - a) && !crate::host::read_title(a as *const u8, &mut now) {
+            if !crate::safecopy::copy_known(a as *const u8, now.as_mut_ptr(), b - a)
+                && !crate::host::read_title(a as *const u8, &mut now)
+            {
                 add(reads::UNREAD, 1);
                 continue;
             }
@@ -1483,7 +1633,12 @@ fn compare(ranges: &[(u64, u64, Asker)], sent: Sent) {
             // first [`RUNS`] kept, the others counted.
             let mut runs: Vec<(usize, usize)> = Vec::new();
             let (mut differing, mut more, mut end, mut kept) = (0u64, 0u32, None::<usize>, false);
-            for (i, _) in now.iter().zip(went).enumerate().filter(|(_, (x, y))| x != y) {
+            for (i, _) in now
+                .iter()
+                .zip(went)
+                .enumerate()
+                .filter(|(_, (x, y))| x != y)
+            {
                 differing += 1;
                 if end.is_some_and(|e| i < e + RUN_GAP) {
                     if kept && let Some(run) = runs.last_mut() {
@@ -1504,7 +1659,10 @@ fn compare(ranges: &[(u64, u64, Asker)], sent: Sent) {
             let part = if in_transient {
                 "the transient pool"
             } else {
-                regions.iter().find(|r| (r.from..r.to).contains(&a)).map_or("elsewhere in the heap", |r| r.name)
+                regions
+                    .iter()
+                    .find(|r| (r.from..r.to).contains(&a))
+                    .map_or("elsewhere in the heap", |r| r.name)
             };
             add(reads::DIFFER, 1);
             add(reads::DIFFER_BYTES, differing);
@@ -1523,8 +1681,16 @@ fn compare(ranges: &[(u64, u64, Asker)], sent: Sent) {
             let said = say(a, b, part);
             let id = follow.add(a, &now, part, asker, sent, &runs, more, said);
             if said {
-                let hex = |bytes: &[u8]| bytes[first..bytes.len().min(first + 16)].iter().map(|b| format!("{b:02x}")).collect::<String>();
-                let places: Vec<String> = runs.iter().map(|&(x, y)| format!("+{x:#x} ({} bytes)", y - x)).collect();
+                let hex = |bytes: &[u8]| {
+                    bytes[first..bytes.len().min(first + 16)]
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect::<String>()
+                };
+                let places: Vec<String> = runs
+                    .iter()
+                    .map(|&(x, y)| format!("+{x:#x} ({} bytes)", y - x))
+                    .collect();
                 tracing::warn!(
                     "the fed graphics heap at a list's submission (frame {}, submission {} to the {} queue{}, {late} flips after \
                      its binds were recorded): the {:#x} bytes at {a:#x} in {part} that a {} of {} reads differ from what \
@@ -1533,7 +1699,11 @@ fn compare(ranges: &[(u64, u64, Asker)], sent: Sent) {
                     crate::frame::current(),
                     sent.number,
                     queue_words(sent.queue),
-                    if sent.held { ", a part held behind a wait and released" } else { "" },
+                    if sent.held {
+                        ", a part held behind a wait and released"
+                    } else {
+                        ""
+                    },
                     b - a,
                     asker.0,
                     program_words(asker.1),
@@ -1554,7 +1724,11 @@ fn compare(ranges: &[(u64, u64, Asker)], sent: Sent) {
 /// A host queue's name for the check's lines.
 #[cfg(feature = "diagnostics")]
 fn queue_words(queue: usize) -> &'static str {
-    if queue == usize::MAX { "unknown" } else { crate::queues::name(queue) }
+    if queue == usize::MAX {
+        "unknown"
+    } else {
+        crate::queues::name(queue)
+    }
 }
 
 /// The diagnostics report's lines of the check ([`CHECKED`], [`READS`],
@@ -1564,26 +1738,36 @@ pub(crate) fn report(frames: f64) {
     if !check_on() {
         return;
     }
-    let [flips, bytes, pages, own] = CHECKED.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
+    let [flips, bytes, pages, own] = CHECKED
+        .each_ref()
+        .map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
     tracing::debug!(
         "the fed graphics heap's check per frame: {flips:.2} flips checked, {bytes:.0} bytes of title memory differing \
          from what went up, in {pages:.1} pages of 4 KiB, {own:.0} of the bytes in the card's own ranges"
     );
-    let r = READS.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
+    let r = READS
+        .each_ref()
+        .map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
     let mut by = std::mem::take(&mut *READS_BY.lock().unwrap_or_else(|e| e.into_inner()));
     by.sort_unstable_by_key(|&(_, (ranges, _))| std::cmp::Reverse(ranges));
     let (named, rest) = by.split_at(by.len().min(reads::READERS_SAID));
     let mut readers: Vec<String> = named
         .iter()
-        .map(|&(((who, program), part, queue, held, late), (ranges, bytes))| {
-            format!(
-                "a {who} of {} in {part}, {} queue{}{}: {ranges} ({bytes} bytes)",
-                program_words(program),
-                queue_words(queue),
-                if held { ", released parts" } else { "" },
-                if late { ", submitted after a flip since their recording" } else { "" },
-            )
-        })
+        .map(
+            |&(((who, program), part, queue, held, late), (ranges, bytes))| {
+                format!(
+                    "a {who} of {} in {part}, {} queue{}{}: {ranges} ({bytes} bytes)",
+                    program_words(program),
+                    queue_words(queue),
+                    if held { ", released parts" } else { "" },
+                    if late {
+                        ", submitted after a flip since their recording"
+                    } else {
+                        ""
+                    },
+                )
+            },
+        )
         .collect();
     if !rest.is_empty() {
         readers.push(format!(
@@ -1614,7 +1798,11 @@ pub(crate) fn report(frames: f64) {
         READS_SAID.lock().unwrap_or_else(|e| e.into_inner()).0.len(),
         reads::SAID_MOST,
     );
-    READS_SAID.lock().unwrap_or_else(|e| e.into_inner()).1.clear();
+    READS_SAID
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .1
+        .clear();
     let settled = std::mem::take(&mut *SETTLED.lock().unwrap_or_else(|e| e.into_inner()));
     let settled: Vec<String> = settled
         .iter()
@@ -1735,8 +1923,12 @@ fn lie(queued: &[Queued]) {
                     counts[3] += 1;
                     counts[4] += u64::from(q.buffer == r.buffer && q.offset == r.offset + r.len);
                 }
-                Some(gap) if gap <= LIE_NEAR => (counts[5], counts[6]) = (counts[5] + 1, counts[6] + gap),
-                Some(gap) if gap <= LIE_CLOSE => (counts[7], counts[8]) = (counts[7] + 1, counts[8] + gap),
+                Some(gap) if gap <= LIE_NEAR => {
+                    (counts[5], counts[6]) = (counts[5] + 1, counts[6] + gap)
+                }
+                Some(gap) if gap <= LIE_CLOSE => {
+                    (counts[7], counts[8]) = (counts[7] + 1, counts[8] + gap)
+                }
                 Some(_) => counts[9] += 1,
             }
             if q.at + q.len <= end {
@@ -1752,7 +1944,9 @@ fn lie(queued: &[Queued]) {
 
 /// Behind [`line`], where sends were counted ([`lie`]).
 fn lie_line(frames: f64) {
-    let c = LIE.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
+    let c = LIE
+        .each_ref()
+        .map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
     if c[0] == 0.0 {
         return;
     }
@@ -1802,7 +1996,11 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
             return None;
         }
         let queued = std::mem::take(&mut feed.queued);
-        take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| feed.staging.taken(arena, number));
+        take_queued_pieces(
+            &queued,
+            |q| (q.arena, q.pieces),
+            |arena| feed.staging.taken(arena, number),
+        );
         let heap = feed.heap.as_ref()?;
         (queued, heap.shadow.buffer.clone())
     };
@@ -1824,7 +2022,11 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
             return;
         }
         let queued = std::mem::take(&mut feed.queued);
-        take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| feed.staging.taken(arena, number));
+        take_queued_pieces(
+            &queued,
+            |q| (q.arena, q.pieces),
+            |arena| feed.staging.taken(arena, number),
+        );
         let Some(heap) = &feed.heap else { return };
         (queued, heap.shadow.buffer.clone())
     };
@@ -1879,11 +2081,24 @@ mod tests {
         let skip = [(0x1000, 0x2000), (0x5000, 0x6000)];
         let pieces = outside(0x2000, 0x5000, &skip);
         assert_eq!(pieces.spilled.capacity(), 0);
-        assert_eq!(pieces.into_iter().collect::<Vec<_>>(), vec![(0x2000, 0x5000)]);
+        assert_eq!(
+            pieces.into_iter().collect::<Vec<_>>(),
+            vec![(0x2000, 0x5000)]
+        );
 
         // Empty range or fully skipped range.
-        assert!(outside(0x1200, 0x1800, &skip).into_iter().collect::<Vec<_>>().is_empty());
-        assert!(outside(0x3000, 0x3000, &skip).into_iter().collect::<Vec<_>>().is_empty());
+        assert!(
+            outside(0x1200, 0x1800, &skip)
+                .into_iter()
+                .collect::<Vec<_>>()
+                .is_empty()
+        );
+        assert!(
+            outside(0x3000, 0x3000, &skip)
+                .into_iter()
+                .collect::<Vec<_>>()
+                .is_empty()
+        );
 
         // Spill past OUTSIDE_INLINE (7 disjoint pieces).
         let many_skip: Vec<(usize, usize)> = (0..6).map(|i| (100 + i * 20, 110 + i * 20)).collect();
@@ -1923,19 +2138,40 @@ mod tests {
     #[test]
     fn coalesce_span_merges_only_contiguous_arena_copies_and_tracks_pieces() {
         // Touching arena cuts merge cleanly.
-        assert_eq!(can_coalesce_span(Some(0), 0, 1024, 256, 1, Some(0), 256, 1280, 512), Some(768));
+        assert_eq!(
+            can_coalesce_span(Some(0), 0, 1024, 256, 1, Some(0), 256, 1280, 512),
+            Some(768)
+        );
         // Non-16-aligned previous length -> next staging cut padded, offset does not touch -> no merge.
-        assert_eq!(can_coalesce_span(Some(0), 0, 1024, 20, 1, Some(0), 32, 1044, 16), None);
+        assert_eq!(
+            can_coalesce_span(Some(0), 0, 1024, 20, 1, Some(0), 32, 1044, 16),
+            None
+        );
         // Destination gap -> no merge (never overwrites gap bytes).
-        assert_eq!(can_coalesce_span(Some(0), 0, 1024, 256, 1, Some(0), 256, 1280 + 64, 256), None);
+        assert_eq!(
+            can_coalesce_span(Some(0), 0, 1024, 256, 1, Some(0), 256, 1280 + 64, 256),
+            None
+        );
         // Overlapping / out-of-order destination -> no merge.
-        assert_eq!(can_coalesce_span(Some(0), 0, 1024, 256, 1, Some(0), 256, 1024, 256), None);
+        assert_eq!(
+            can_coalesce_span(Some(0), 0, 1024, 256, 1, Some(0), 256, 1024, 256),
+            None
+        );
         // Different staging arena -> no merge.
-        assert_eq!(can_coalesce_span(Some(0), 0, 1024, 256, 1, Some(1), 256, 1280, 256), None);
+        assert_eq!(
+            can_coalesce_span(Some(0), 0, 1024, 256, 1, Some(1), 256, 1280, 256),
+            None
+        );
         // Standalone upload buffer (`arena: None`) -> never merged (each must retire separately).
-        assert_eq!(can_coalesce_span(None, 0, 1024, 256, 1, None, 256, 1280, 256), None);
+        assert_eq!(
+            can_coalesce_span(None, 0, 1024, 256, 1, None, 256, 1280, 256),
+            None
+        );
         // Piece count saturation guard.
-        assert_eq!(can_coalesce_span(Some(0), 0, 1024, 256, u32::MAX, Some(0), 256, 1280, 256), None);
+        assert_eq!(
+            can_coalesce_span(Some(0), 0, 1024, 256, u32::MAX, Some(0), 256, 1280, 256),
+            None
+        );
 
         // Simulate a stream of cuts and verify total `pieces` equals total cuts (preserving Staging::waiting).
         struct FakeQueued {
@@ -1950,21 +2186,44 @@ mod tests {
         let mut total_cuts = 0u32;
         for i in 0..200u64 {
             let len: u64 = if i % 11 == 0 { 20 } else { 256 };
-            let at = if i % 25 == 0 { i * 1024 } else { q.last().map_or(0, |p| p.at + p.len) };
+            let at = if i % 25 == 0 {
+                i * 1024
+            } else {
+                q.last().map_or(0, |p| p.at + p.len)
+            };
             let offset = staging_offset;
             staging_offset += len.next_multiple_of(16);
             total_cuts += 1;
             if let Some(prev) = q.last_mut()
-                && let Some(merged_len) =
-                    can_coalesce_span(prev.arena, prev.offset, prev.at, prev.len, prev.pieces, Some(0), offset, at, len)
+                && let Some(merged_len) = can_coalesce_span(
+                    prev.arena,
+                    prev.offset,
+                    prev.at,
+                    prev.len,
+                    prev.pieces,
+                    Some(0),
+                    offset,
+                    at,
+                    len,
+                )
             {
                 prev.len = merged_len;
                 prev.pieces += 1;
             } else {
-                q.push(FakeQueued { arena: Some(0), offset, at, len, pieces: 1 });
+                q.push(FakeQueued {
+                    arena: Some(0),
+                    offset,
+                    at,
+                    len,
+                    pieces: 1,
+                });
             }
         }
-        assert!(q.len() < 40, "expected substantial coalescing, got {} entries from 200 cuts", q.len());
+        assert!(
+            q.len() < 40,
+            "expected substantial coalescing, got {} entries from 200 cuts",
+            q.len()
+        );
         assert_eq!(q.iter().map(|e| e.pieces).sum::<u32>(), total_cuts);
     }
 
@@ -2002,13 +2261,28 @@ mod tests {
                 }
             };
             if let Some(prev) = queued.last_mut()
-                && let Some(merged_len) =
-                    can_coalesce_span(prev.arena, prev.offset, prev.at, prev.len, prev.pieces, arena, offset, at, len)
+                && let Some(merged_len) = can_coalesce_span(
+                    prev.arena,
+                    prev.offset,
+                    prev.at,
+                    prev.len,
+                    prev.pieces,
+                    arena,
+                    offset,
+                    at,
+                    len,
+                )
             {
                 prev.len = merged_len;
                 prev.pieces += 1;
             } else {
-                queued.push(Entry { arena, offset, at, len, pieces: 1 });
+                queued.push(Entry {
+                    arena,
+                    offset,
+                    at,
+                    len,
+                    pieces: 1,
+                });
             }
         };
 
@@ -2067,7 +2341,10 @@ mod tests {
             queue: Mutex<Vec<(u64, u64, u32)>>, // (at, len, pieces)
         }
 
-        let feed = Arc::new(MockFeed { flag: AtomicBool::new(false), queue: Mutex::new(Vec::new()) });
+        let feed = Arc::new(MockFeed {
+            flag: AtomicBool::new(false),
+            queue: Mutex::new(Vec::new()),
+        });
         let stop = Arc::new(AtomicBool::new(false));
         let drained_pieces = Arc::new(AtomicUsize::new(0));
 
@@ -2148,7 +2425,10 @@ mod tests {
             "non-empty queue was hidden behind QUEUED == false"
         );
         assert!(!feed.flag.load(Ordering::Acquire));
-        assert_eq!(drained_pieces.load(Ordering::Relaxed), PRODUCERS * ITEMS_PER_PRODUCER);
+        assert_eq!(
+            drained_pieces.load(Ordering::Relaxed),
+            PRODUCERS * ITEMS_PER_PRODUCER
+        );
     }
 
     #[test]
@@ -2159,8 +2439,18 @@ mod tests {
 
         // 1. outside() on 4 cards_own ranges x 2,000,000 announcements.
         const ANNOUNCE: usize = 2_000_000;
-        let skip = [(0x10_0000, 0x20_0000), (0x40_0000, 0x50_0000), (0x80_0000, 0x90_0000), (0xC0_0000, 0xD0_0000)];
-        let ranges = [(0x25_0000, 0x25_1000), (0x35_0000, 0x45_0000), (0x01_0000, 0x02_0000), (0xE0_0000, 0xE1_0000)];
+        let skip = [
+            (0x10_0000, 0x20_0000),
+            (0x40_0000, 0x50_0000),
+            (0x80_0000, 0x90_0000),
+            (0xC0_0000, 0xD0_0000),
+        ];
+        let ranges = [
+            (0x25_0000, 0x25_1000),
+            (0x35_0000, 0x45_0000),
+            (0x01_0000, 0x02_0000),
+            (0xE0_0000, 0xE1_0000),
+        ];
 
         let t0 = Instant::now();
         let mut old_bytes = 0usize;

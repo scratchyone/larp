@@ -112,7 +112,9 @@ pub(crate) fn add_ref_alive(this: This) -> bool {
     // SAFETY: `this` is a boxed object protected by a lookup table lock across release.
     unsafe { &*this }
         .refs
-        .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |n| (n > 0).then_some(n + 1))
+        .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |n| {
+            (n > 0).then_some(n + 1)
+        })
         .is_ok()
 }
 
@@ -299,7 +301,8 @@ pub(crate) const fn d3d12_object<const N: usize>(mut f: [*const (); N]) -> [*con
 /// The names the title gave its objects, by object, while host objects are
 /// named (`crate::host::names_on`): each is taken by the naming of the
 /// object's host copy ([`title_name`]) or cleared when the object is released.
-static NAMED: std::sync::Mutex<Option<std::collections::HashMap<usize, String>>> = std::sync::Mutex::new(None);
+static NAMED: std::sync::Mutex<Option<std::collections::HashMap<usize, String>>> =
+    std::sync::Mutex::new(None);
 static NAMED_LEN: AtomicUsize = AtomicUsize::new(0);
 
 fn remove_title_name(addr: usize) -> Option<String> {
@@ -530,8 +533,14 @@ mod tests {
         let id1 = guid(0x11, 0x22, 0x33, [0x44; 8]);
         let id2 = guid(0x55, 0x66, 0x77, [0x88; 8]);
         let payload = [1u8, 2, 3, 4];
-        assert_eq!(set_private_data(this, &id1, payload.len() as u32, payload.as_ptr()), S_OK);
-        assert_eq!(set_private_data(this, &id2, payload.len() as u32, payload.as_ptr()), S_OK);
+        assert_eq!(
+            set_private_data(this, &id1, payload.len() as u32, payload.as_ptr()),
+            S_OK
+        );
+        assert_eq!(
+            set_private_data(this, &id2, payload.len() as u32, payload.as_ptr()),
+            S_OK
+        );
 
         // Insert a name directly into NAMED to verify release removes it even if host naming was off.
         {
@@ -543,7 +552,10 @@ mod tests {
 
         let mut len = 4u32;
         let mut out = [0u8; 4];
-        assert_eq!(get_private_data(this, &id1, &mut len, out.as_mut_ptr()), S_OK);
+        assert_eq!(
+            get_private_data(this, &id1, &mut len, out.as_mut_ptr()),
+            S_OK
+        );
         assert_eq!(out, payload);
 
         // Last release frees the object and removes both private data and stale title name.
@@ -551,9 +563,15 @@ mod tests {
         assert_eq!(title_name(this), None);
 
         let mut check_len = 4u32;
-        assert_eq!(get_private_data(this, &id1, &mut check_len, out.as_mut_ptr()), NOT_FOUND);
+        assert_eq!(
+            get_private_data(this, &id1, &mut check_len, out.as_mut_ptr()),
+            NOT_FOUND
+        );
         assert_eq!(check_len, 0);
-        assert_eq!(get_private_data(this, &id2, &mut check_len, out.as_mut_ptr()), NOT_FOUND);
+        assert_eq!(
+            get_private_data(this, &id2, &mut check_len, out.as_mut_ptr()),
+            NOT_FOUND
+        );
     }
 
     #[test]
@@ -591,7 +609,9 @@ mod tests {
         black_box(map_new.len());
 
         // 2. set_name fast-path vs UTF-16 walk + String allocation.
-        let utf16: Vec<u16> = "StreamingTexture_WorldChunk_0042_Mip0\0".encode_utf16().collect();
+        let utf16: Vec<u16> = "StreamingTexture_WorldChunk_0042_Mip0\0"
+            .encode_utf16()
+            .collect();
         const SET_ITERS: usize = 500_000;
 
         let t0 = Instant::now();

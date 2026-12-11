@@ -98,7 +98,8 @@ static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None)
 
 /// For the memory lines: containers kept and their bytes, translations
 /// kept and the bytes of their host code. None of them is ever let go.
-static KEPT: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+static KEPT: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// What the shader table keeps in memory: containers and their bytes,
 /// translations and their bytes.
@@ -116,7 +117,9 @@ pub(crate) fn kept() -> [u64; 4] {
 /// Every container seen for which `pick` holds.
 pub(crate) fn shaders_where(pick: impl Fn(&Shader) -> bool) -> Vec<Arc<Shader>> {
     let shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
-    shaders.as_ref().map_or_else(Vec::new, |all| all.values().filter(|s| pick(s)).cloned().collect())
+    shaders.as_ref().map_or_else(Vec::new, |all| {
+        all.values().filter(|s| pick(s)).cloned().collect()
+    })
 }
 
 /// The shared container for `bytes`.
@@ -233,7 +236,10 @@ impl Shader {
         use larp_shader::{Container, FourCC};
         let programs = Container::parse(&self.container)
             .ok()
-            .and_then(|c| c.part(FourCC::DXIL).and_then(|p| larp_shader::native_programs(p.data).ok()))
+            .and_then(|c| {
+                c.part(FourCC::DXIL)
+                    .and_then(|p| larp_shader::native_programs(p.data).ok())
+            })
             .unwrap_or_default();
         if self.stage == "compute" {
             let _ = self
@@ -341,8 +347,10 @@ impl Shader {
     pub(crate) fn base_translated(&self) -> Option<&Translated> {
         timed(&self.translated, || {
             let snap = crate::shader_replace::current();
-            self.base_tag
-                .store(snap.changed_at(&self.hash, self.stage), std::sync::atomic::Ordering::SeqCst);
+            self.base_tag.store(
+                snap.changed_at(&self.hash, self.stage),
+                std::sync::atomic::Ordering::SeqCst,
+            );
             self.make_translation(&snap)
         })
     }
@@ -384,7 +392,8 @@ impl Shader {
         // output.
         match &mut done {
             Ok(t) => {
-                let applied = crate::shader_replace::apply_in(snap, &self.hash, self.stage, &mut t.host);
+                let applied =
+                    crate::shader_replace::apply_in(snap, &self.hash, self.stage, &mut t.host);
                 t.replaced = applied.is_some();
                 if t.replaced {
                     t.cache_key = None;
@@ -414,7 +423,10 @@ impl Shader {
                 );
             }
             KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            KEPT[3].fetch_add(
+                t.host.dxil.len() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
         }
         match &done {
             Ok(t) => tracing::trace!(
@@ -462,7 +474,10 @@ impl Shader {
         #[cfg(feature = "diagnostics")]
         if done.is_ok() {
             use std::sync::atomic::Ordering::Relaxed;
-            for (k, n) in larp_shader::emit::lane_reads(&self.container).into_iter().enumerate() {
+            for (k, n) in larp_shader::emit::lane_reads(&self.container)
+                .into_iter()
+                .enumerate()
+            {
                 if n > 0 {
                     LANE_READS[2 * k].fetch_add(1, Relaxed);
                     LANE_READS[2 * k + 1].fetch_add(n as u64, Relaxed);
@@ -487,7 +502,10 @@ impl Shader {
     /// code is a replacement's, and for a cut that does not translate.
     pub(crate) fn mesh_code_for(&self, pixel: Option<&[u8]>) -> Option<Arc<Vec<u8>>> {
         let t = self.translated()?;
-        if self.stage != "mesh" || t.replaced || !larp_shader::emit::mesh_outputs_over_limit(&t.host.dxil) {
+        if self.stage != "mesh"
+            || t.replaced
+            || !larp_shader::emit::mesh_outputs_over_limit(&t.host.dxil)
+        {
             return None;
         }
         let key = *blake3::hash(pixel.unwrap_or_default()).as_bytes();
@@ -518,50 +536,50 @@ impl Shader {
     /// sample mask are drawn whole. Each is said once.
     pub(crate) fn quad_translated(&self) -> Option<&Translated> {
         // A reload that gave the program a replacement since its variant was made.
-        if self.stage == "pixel" && crate::shader_replace::generation() != 0 && self.translated()?.replaced {
+        if self.stage == "pixel"
+            && crate::shader_replace::generation() != 0
+            && self.translated()?.replaced
+        {
             return None;
         }
-        timed(
-            &self.quad,
-            || {
-                if self.stage != "pixel" || self.translated()?.replaced {
-                    if self.stage == "pixel" {
-                        tracing::warn!(
-                            hash = %self.hash,
-                            "quad mask variant: none for a replaced pixel program, its draws with a quad sample \
-                             mask are drawn whole"
-                        );
-                    }
-                    return None;
+        timed(&self.quad, || {
+            if self.stage != "pixel" || self.translated()?.replaced {
+                if self.stage == "pixel" {
+                    tracing::warn!(
+                        hash = %self.hash,
+                        "quad mask variant: none for a replaced pixel program, its draws with a quad sample \
+                         mask are drawn whole"
+                    );
                 }
-                let zone = larp_tracy::zone!("shader translation (quad mask variant)", "{}", self.hash);
-                let done = translate(&self.container, true, None);
-                drop(zone);
-                match done {
-                    Ok(t) => {
-                        let first = depth_first(&self.container);
-                        let stores = t.stores || t.stores_images;
-                        tracing::trace!(
-                            hash = %self.hash,
-                            depth_tested_first_on_the_console = first,
-                            stores,
-                            "quad mask variant: translated"
-                        );
-                        #[cfg(feature = "diagnostics")]
-                        crate::draw::quad_variant_translated(first, stores);
-                        Some(t)
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            hash = %self.hash,
-                            error = %e,
-                            "quad mask variant: does not translate, draws with a quad sample mask are drawn whole"
-                        );
-                        None
-                    }
+                return None;
+            }
+            let zone = larp_tracy::zone!("shader translation (quad mask variant)", "{}", self.hash);
+            let done = translate(&self.container, true, None);
+            drop(zone);
+            match done {
+                Ok(t) => {
+                    let first = depth_first(&self.container);
+                    let stores = t.stores || t.stores_images;
+                    tracing::trace!(
+                        hash = %self.hash,
+                        depth_tested_first_on_the_console = first,
+                        stores,
+                        "quad mask variant: translated"
+                    );
+                    #[cfg(feature = "diagnostics")]
+                    crate::draw::quad_variant_translated(first, stores);
+                    Some(t)
                 }
-            },
-        )
+                Err(e) => {
+                    tracing::warn!(
+                        hash = %self.hash,
+                        error = %e,
+                        "quad mask variant: does not translate, draws with a quad sample mask are drawn whole"
+                    );
+                    None
+                }
+            }
+        })
     }
 }
 
@@ -575,7 +593,10 @@ pub(crate) static TRANSLATION_NS: [std::sync::atomic::AtomicU64; 2] =
 
 /// `cell`'s translation, made by `init` on first use, its time counted in
 /// [`TRANSLATION_NS`] unless it was there already.
-fn timed(cell: &OnceLock<Option<Translated>>, init: impl FnOnce() -> Option<Translated>) -> Option<&Translated> {
+fn timed(
+    cell: &OnceLock<Option<Translated>>,
+    init: impl FnOnce() -> Option<Translated>,
+) -> Option<&Translated> {
     if let Some(t) = cell.get() {
         return t.as_ref();
     }
@@ -668,7 +689,12 @@ fn untranslated(
         let _ = cell.set(programs.iter().any(larp_shader::spill::is_spilled));
     }
     use larp_shader::HwStage;
-    let native = programs.iter().find(|p| matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs))?;
+    let native = programs.iter().find(|p| {
+        matches!(
+            p.stage,
+            HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs
+        )
+    })?;
     let host = crate::shader_replace::without_translation_in(snap, hash, stage, native)?;
     Some(native_half(host, programs, None))
 }
@@ -776,12 +802,16 @@ fn store_flags(program: &larp_shader::NativeProgram) -> (bool, bool, bool) {
         let name = i.name();
         match i.encoding {
             Encoding::Mubuf | Encoding::Mtbuf => {
-                if name.is_none_or(|n| (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")) {
+                if name.is_none_or(|n| {
+                    (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
+                }) {
                     stores = true;
                 }
             }
             Encoding::Smem | Encoding::Flat | Encoding::Global => {
-                if name.is_none_or(|n| (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")) {
+                if name.is_none_or(|n| {
+                    (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
+                }) {
                     stores = true;
                     by_address = true;
                 }
@@ -864,7 +894,10 @@ pub(crate) fn host_pipeline(this: This) -> Option<Arc<host::HostPipeline>> {
 /// the host pipeline lent out of slot `.0`, to give back with
 /// [`give_back_host_pipeline`].
 #[inline]
-pub(crate) fn host_pipeline_cached(this: This, cache: &mut make::ReadyCache) -> Option<(usize, Arc<host::HostPipeline>)> {
+pub(crate) fn host_pipeline_cached(
+    this: This,
+    cache: &mut make::ReadyCache,
+) -> Option<(usize, Arc<host::HostPipeline>)> {
     if this.is_null() {
         return None;
     }
@@ -890,7 +923,12 @@ pub(crate) fn bench_title_pipeline(host: Arc<host::HostPipeline>) -> This {
 
 /// A stage translated as `host` says, for the command-stream benchmark.
 #[cfg(test)]
-pub(crate) fn bench_stage(stage: &'static str, hash: &str, param: u32, host: larp_shader::emit::HostShader) -> host::Stage {
+pub(crate) fn bench_stage(
+    stage: &'static str,
+    hash: &str,
+    param: u32,
+    host: larp_shader::emit::HostShader,
+) -> host::Stage {
     let translated = Translated {
         used: Vec::new(),
         stores: false,
@@ -939,7 +977,10 @@ pub(crate) fn bench_stage(stage: &'static str, hash: &str, param: u32, host: lar
 /// use tick, as a dispatch's does, so a pipeline only ever drawn stays
 /// fresh to eviction and reaches the drawn rolling-upgrade tier (larp#1712).
 #[inline]
-pub(crate) fn host_pipeline_drawn(this: This, cache: &mut make::ReadyCache) -> Option<(usize, Arc<host::HostPipeline>)> {
+pub(crate) fn host_pipeline_drawn(
+    this: This,
+    cache: &mut make::ReadyCache,
+) -> Option<(usize, Arc<host::HostPipeline>)> {
     if this.is_null() {
         return None;
     }
@@ -948,7 +989,11 @@ pub(crate) fn host_pipeline_drawn(this: This, cache: &mut make::ReadyCache) -> O
 
 /// Gives back what [`host_pipeline_cached`] lent.
 #[inline]
-pub(crate) fn give_back_host_pipeline(cache: &mut make::ReadyCache, at: usize, made: Arc<host::HostPipeline>) {
+pub(crate) fn give_back_host_pipeline(
+    cache: &mut make::ReadyCache,
+    at: usize,
+    made: Arc<host::HostPipeline>,
+) {
     cache.give_back(at, made);
 }
 
@@ -973,7 +1018,10 @@ pub(crate) fn quad_pipeline(this: This) -> Option<Arc<host::HostPipeline>> {
         return None;
     }
     let p = pipeline(this);
-    make::ready(p.quad.get_or_init(|| make::shared(make::Pending::quad_of(&p.host))))
+    make::ready(
+        p.quad
+            .get_or_init(|| make::shared(make::Pending::quad_of(&p.host))),
+    )
 }
 
 /// For a quad-masked draw with a title pipeline whose host pipeline is not
@@ -996,7 +1044,10 @@ pub(crate) fn quad_pipeline_ahead(this: This, mask: u64) {
     if !graphics.quad_mask_needs_variant(mask) {
         return;
     }
-    make::ask_ahead(p.quad.get_or_init(|| make::shared(make::Pending::quad_of(&p.host))));
+    make::ask_ahead(
+        p.quad
+            .get_or_init(|| make::shared(make::Pending::quad_of(&p.host))),
+    );
 }
 
 /// The "under" variant of a title pipeline's host pipeline: its shaders and
@@ -1028,7 +1079,10 @@ pub(crate) fn under_pipeline(
     let base = &pipeline(this).host;
     let made = {
         let mut kept = UNDER.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, _, made)) = kept.iter().find(|(p, f, _)| Arc::ptr_eq(p, base) && *f == format.0) {
+        if let Some((_, _, made)) = kept
+            .iter()
+            .find(|(p, f, _)| Arc::ptr_eq(p, base) && *f == format.0)
+        {
             return made.0.get().cloned().flatten();
         }
         if kept.len() >= KEPT {
@@ -1070,7 +1124,12 @@ pub(crate) fn making() -> u64 {
 /// translation and the driver's compile), and queued and not made yet.
 pub(crate) fn host_counts() -> [u64; 4] {
     use std::sync::atomic::Ordering::Relaxed;
-    [blobs::MADE.load(Relaxed), blobs::LOADED.load(Relaxed), make::making_now(), make::waiting()]
+    [
+        blobs::MADE.load(Relaxed),
+        blobs::LOADED.load(Relaxed),
+        make::making_now(),
+        make::waiting(),
+    ]
 }
 
 /// Rolling upgrades of drawn pipelines, for the performance panel: those
@@ -1088,7 +1147,11 @@ pub(crate) fn rolling_progress() -> Option<[u64; 2]> {
 pub(crate) fn rolling_totals() -> [u64; 3] {
     use std::sync::atomic::Ordering::Relaxed;
     let m = &rolling::METRICS;
-    [m.total_upgraded.load(Relaxed), m.total_queued.load(Relaxed), m.live_swapped.load(Relaxed)]
+    [
+        m.total_upgraded.load(Relaxed),
+        m.total_queued.load(Relaxed),
+        m.live_swapped.load(Relaxed),
+    ]
 }
 
 /// Draws and dispatches dropped since the last [`take_drops`], by reason
@@ -1183,7 +1246,10 @@ pub(crate) fn note_why_of(this: This, why: String) {
         line
     });
     let mut drops = DROPS.lock().unwrap_or_else(|e| e.into_inner());
-    *drops.get_or_insert_with(HashMap::new).entry(why).or_default() += 1;
+    *drops
+        .get_or_insert_with(HashMap::new)
+        .entry(why)
+        .or_default() += 1;
 }
 
 /// The drops counted since the last call, most first (diagnostics).
@@ -1364,8 +1430,12 @@ pub(crate) fn walk_subobjects(stream: *const u8, size: usize, mut each: impl FnM
     while size.checked_sub(at).is_some_and(|remaining| remaining >= 8) {
         // SAFETY: inside the stream the caller passes.
         let kind = unsafe { stream.add(at).cast::<u32>().read_unaligned() };
-        let Some((padded, _)) = subobject(kind) else { break };
-        let Some(end) = subobject_end(at, padded, subobject_data_size(kind, padded), size) else { break };
+        let Some((padded, _)) = subobject(kind) else {
+            break;
+        };
+        let Some(end) = subobject_end(at, padded, subobject_data_size(kind, padded), size) else {
+            break;
+        };
         each(at, kind);
         at = end;
     }
@@ -1454,9 +1524,9 @@ mod blobs;
 pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
 mod created;
 pub(crate) mod host;
+pub(crate) mod hotreload;
 mod known;
 pub(crate) mod library;
-pub(crate) mod hotreload;
 mod make;
 pub(crate) use make::ReadyCache;
 mod manifest;
@@ -1555,13 +1625,15 @@ pub(crate) fn blobs_report() {
 /// Pixel programs translated (or taken from the cache) whose killed lanes go on with their
 /// quad, and their kills (`larp_shader::emit::live_quad_kills`).
 #[cfg(feature = "diagnostics")]
-static LIVE_QUADS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+static LIVE_QUADS: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// Compute programs translated (or taken from the cache), not replaced, whose console waves run
 /// as two host waves that meet around their LDS accesses, with their meetings made and left out
 /// (`larp_shader::emit::HostShader::lds_meetings`).
 #[cfg(feature = "diagnostics")]
-static LDS_MEETINGS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+static LDS_MEETINGS: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 /// The diagnostics report's line of [`LDS_MEETINGS`].
 #[cfg(feature = "diagnostics")]
@@ -1581,7 +1653,8 @@ pub(crate) fn lds_meetings_report() {
 /// those instructions, by kind (`larp_shader::emit::lane_reads`): pixel reads within a quad,
 /// compute samples with implicit derivatives, `ds_bpermute_b32` in a compute wave of 64.
 #[cfg(feature = "diagnostics")]
-static LANE_READS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+static LANE_READS: [std::sync::atomic::AtomicU64; 6] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
 /// The diagnostics report's line of [`LANE_READS`].
 #[cfg(feature = "diagnostics")]
@@ -1661,27 +1734,45 @@ mod stream_tests {
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
         };
         let endpgm = 0xBF81_0000_u32;
-        assert_eq!(super::store_flags(&program(&[endpgm])), (false, false, false));
+        assert_eq!(
+            super::store_flags(&program(&[endpgm])),
+            (false, false, false)
+        );
 
         // SMEM s_scratch_store_dword (op 0x15): scratch stores never count.
         let smem_scratch = [(0x3Du32 << 26) | (0x15 << 18), 0, endpgm];
-        assert_eq!(super::store_flags(&program(&smem_scratch)), (false, false, false));
+        assert_eq!(
+            super::store_flags(&program(&smem_scratch)),
+            (false, false, false)
+        );
 
         // MUBUF buffer_store_dword (op 0x1c): buffer store only.
         let mubuf_store = [(0x38u32 << 26) | (0x1c << 18), 0, endpgm];
-        assert_eq!(super::store_flags(&program(&mubuf_store)), (true, false, false));
+        assert_eq!(
+            super::store_flags(&program(&mubuf_store)),
+            (true, false, false)
+        );
 
         // GLOBAL global_store_dword_addtid (op 0x17, seg=2): buffer + address store.
         let global_store = [(0x37u32 << 26) | (0x17 << 18) | (2 << 14), 0, endpgm];
-        assert_eq!(super::store_flags(&program(&global_store)), (true, true, false));
+        assert_eq!(
+            super::store_flags(&program(&global_store)),
+            (true, true, false)
+        );
 
         // MIMG image_store (op 0x08): image store only.
         let image_store = [(0x3Cu32 << 26) | (0x08 << 18), 0, endpgm];
-        assert_eq!(super::store_flags(&program(&image_store)), (false, false, true));
+        assert_eq!(
+            super::store_flags(&program(&image_store)),
+            (false, false, true)
+        );
 
         // SOP1 s_setpc_b64 (op 0x20): indirect jump sets buffer + address stores.
         let indirect_jump = [(0x17Du32 << 23) | (0x20 << 8), endpgm];
-        assert_eq!(super::store_flags(&program(&indirect_jump)), (true, true, false));
+        assert_eq!(
+            super::store_flags(&program(&indirect_jump)),
+            (true, true, false)
+        );
 
         // Invalid/truncated instruction stream fails closed.
         let mut bad = program(&[]);

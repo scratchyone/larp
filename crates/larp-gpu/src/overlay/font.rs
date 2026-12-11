@@ -261,7 +261,12 @@ mod windows_gdi {
         fn SetBkMode(hdc: *mut c_void, mode: i32) -> i32;
         fn SetTextColor(hdc: *mut c_void, color: u32) -> u32;
         fn TextOutW(hdc: *mut c_void, x: i32, y: i32, text: *const u16, count: i32) -> i32;
-        fn GetTextExtentPoint32W(hdc: *mut c_void, text: *const u16, count: i32, size: *mut GdiSize) -> i32;
+        fn GetTextExtentPoint32W(
+            hdc: *mut c_void,
+            text: *const u16,
+            count: i32,
+            size: *mut GdiSize,
+        ) -> i32;
         fn GetTextFaceW(hdc: *mut c_void, count: i32, face: *mut u16) -> i32;
         fn GdiFlush() -> i32;
     }
@@ -280,7 +285,22 @@ mod windows_gdi {
             }
             let found = families.iter().copied().find(|family| {
                 let asked = wide(family);
-                let font = CreateFontW(-16, 0, 0, 0, FW_NORMAL, 0, 0, 0, 1, 0, 0, 0, 0, asked.as_ptr());
+                let font = CreateFontW(
+                    -16,
+                    0,
+                    0,
+                    0,
+                    FW_NORMAL,
+                    0,
+                    0,
+                    0,
+                    1,
+                    0,
+                    0,
+                    0,
+                    0,
+                    asked.as_ptr(),
+                );
                 if font.is_null() {
                     return false;
                 }
@@ -309,9 +329,16 @@ mod windows_gdi {
         static CJK_TC: OnceLock<Vec<u16>> = OnceLock::new();
         if larp_core::i18n::char_width(c) == 2 {
             if traditional_cjk {
-                CJK_TC.get_or_init(|| installed(&["Microsoft JhengHei UI", "Microsoft JhengHei", "Microsoft YaHei UI"]))
+                CJK_TC.get_or_init(|| {
+                    installed(&[
+                        "Microsoft JhengHei UI",
+                        "Microsoft JhengHei",
+                        "Microsoft YaHei UI",
+                    ])
+                })
             } else {
-                CJK_SC.get_or_init(|| installed(&["Microsoft YaHei UI", "Microsoft YaHei", "SimHei"]))
+                CJK_SC
+                    .get_or_init(|| installed(&["Microsoft YaHei UI", "Microsoft YaHei", "SimHei"]))
             }
         } else {
             LATIN.get_or_init(|| installed(&["Consolas", "Segoe UI", "Tahoma"]))
@@ -378,7 +405,22 @@ mod windows_gdi {
                 return None;
             }
             let old_bmp = SelectObject(dc, bmp);
-            let font = CreateFontW(-font_px, 0, 0, 0, FW_NORMAL, 0, 0, 0, 1, 0, 0, ANTIALIASED_QUALITY, 0, face.as_ptr());
+            let font = CreateFontW(
+                -font_px,
+                0,
+                0,
+                0,
+                FW_NORMAL,
+                0,
+                0,
+                0,
+                1,
+                0,
+                0,
+                ANTIALIASED_QUALITY,
+                0,
+                face.as_ptr(),
+            );
             if font.is_null() {
                 SelectObject(dc, old_bmp);
                 DeleteObject(bmp);
@@ -420,7 +462,10 @@ mod windows_gdi {
         if !ok {
             return None;
         }
-        cache.lock().unwrap_or_else(|e| e.into_inner()).insert(key, alpha.clone());
+        cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, alpha.clone());
         Some(alpha)
     }
 }

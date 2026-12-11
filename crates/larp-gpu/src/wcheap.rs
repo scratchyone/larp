@@ -72,8 +72,8 @@
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 use crate::finals::{Class, Ended};
 
@@ -123,14 +123,22 @@ thread_local! {
 /// `gbuf_ring_fill` begins (`entering`) or ends on this thread: the buffers
 /// made between are ring members.
 pub fn ring_filling(entering: bool) {
-    RING_DEPTH.with(|d| d.set(if entering { d.get() + 1 } else { d.get().saturating_sub(1) }));
+    RING_DEPTH.with(|d| {
+        d.set(if entering {
+            d.get() + 1
+        } else {
+            d.get().saturating_sub(1)
+        })
+    });
 }
 
 /// Diagnostics: the creation under way on this thread, as [`creating`]
 /// read it: bind flags, mem_flags, a ring member.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn creation_under_way() -> Option<(u16, u16, bool)> {
-    CREATING.with(Cell::get).map(|c| (c.bind, c.mem_flags, c.ring))
+    CREATING
+        .with(Cell::get)
+        .map(|c| (c.bind, c.mem_flags, c.ring))
 }
 
 /// A function that makes rings whose members are taken (the shallow-water
@@ -139,7 +147,13 @@ pub(crate) fn creation_under_way() -> Option<(u16, u16, bool)> {
 /// this thread: the ring members with a GPU-write bind made between are
 /// taken as the GPU's.
 pub fn taken_rings_making(entering: bool) {
-    TAKEN_RING_DEPTH.with(|d| d.set(if entering { d.get() + 1 } else { d.get().saturating_sub(1) }));
+    TAKEN_RING_DEPTH.with(|d| {
+        d.set(if entering {
+            d.get() + 1
+        } else {
+            d.get().saturating_sub(1)
+        })
+    });
 }
 
 /// A function that makes rings whose members are buffer objects of
@@ -150,7 +164,13 @@ pub fn taken_rings_making(entering: bool) {
 /// to write it, the object leaves the class as any other does
 /// (`crate::bufobj::Leave`).
 pub fn object_rings_making(entering: bool) {
-    OBJECT_RING_DEPTH.with(|d| d.set(if entering { d.get() + 1 } else { d.get().saturating_sub(1) }));
+    OBJECT_RING_DEPTH.with(|d| {
+        d.set(if entering {
+            d.get() + 1
+        } else {
+            d.get().saturating_sub(1)
+        })
+    });
 }
 
 /// The bind flags the take is for: unordered access, or a copy destination.
@@ -164,7 +184,11 @@ fn take_bind(bind: u16) -> bool {
 /// copy-destination bit (0x100), which no GPU write of the title's uses on
 /// it.
 fn class_bind(c: &Creating) -> u16 {
-    if c.object_ring && c.bind & 0x80 == 0 { c.bind & !0x100 } else { c.bind }
+    if c.object_ring && c.bind & 0x80 == 0 {
+        c.bind & !0x100
+    } else {
+        c.bind
+    }
 }
 
 /// `gbuf_create_resource` is about to run for a buffer with these bind
@@ -214,7 +238,9 @@ const LEFTS: usize = 3;
 /// registration.
 pub(crate) fn registering(start: usize, len: usize) -> crate::shadow::Registered {
     use crate::shadow::Registered;
-    let Some(mut c) = CREATING.with(Cell::get) else { return Registered::Mirrored };
+    let Some(mut c) = CREATING.with(Cell::get) else {
+        return Registered::Mirrored;
+    };
     if c.registered.is_some() {
         return Registered::Mirrored;
     }
@@ -230,7 +256,8 @@ pub(crate) fn registering(start: usize, len: usize) -> crate::shadow::Registered
         && len > 0
     {
         let coherent = crate::regions::in_coherent(start, len);
-        if (coherent || crate::regions::in_wc_heap(start, len)) && crate::regions::take(start, len) {
+        if (coherent || crate::regions::in_wc_heap(start, len)) && crate::regions::take(start, len)
+        {
             c.registered = Some((start, len, true));
             c.readback = true;
             c.decided = Some(Err(crate::bufobj::Out::ReadbackObject));
@@ -266,7 +293,9 @@ pub(crate) fn registering(start: usize, len: usize) -> crate::shadow::Registered
     } else if c.allocates && len > 0 && c.mem_flags & 0x1F80 != 0x980 {
         let decided = crate::bufobj::decide(class_bind(&c), c.mem_flags, start, len);
         c.decided = Some(decided);
-        decided.ok().map(|heap| crate::bufobj::Object::new(start, len, c.bind, c.mem_flags, heap, true, false))
+        decided.ok().map(|heap| {
+            crate::bufobj::Object::new(start, len, c.bind, c.mem_flags, heap, true, false)
+        })
     } else {
         None
     };
@@ -281,7 +310,11 @@ pub(crate) fn registering(start: usize, len: usize) -> crate::shadow::Registered
         OBJECT.with(|o| *o.borrow_mut() = Some(object.clone()));
         return Registered::Uploaded(object);
     }
-    if taken { Registered::Taken(c.initial_data) } else { Registered::Mirrored }
+    if taken {
+        Registered::Taken(c.initial_data)
+    } else {
+        Registered::Mirrored
+    }
 }
 
 /// At the return of a creation that allocated `resource`'s memory: the
@@ -291,7 +324,9 @@ pub(crate) fn registering(start: usize, len: usize) -> crate::shadow::Registered
 /// still registered over its memory whose release was not seen are let
 /// go. Whether it is of the class and at the buffer's memory.
 fn object_created(resource: &Resource) -> bool {
-    let Some(mut c) = CREATING.with(Cell::get) else { return false };
+    let Some(mut c) = CREATING.with(Cell::get) else {
+        return false;
+    };
     let object = match OBJECT.with(|o| o.borrow_mut().take()) {
         Some(object) => {
             if object.start != resource.memory {
@@ -306,13 +341,25 @@ fn object_created(resource: &Resource) -> bool {
             }
             Some(object)
         }
-        None if c.registered.is_none() && resource.memory != 0 && resource.len > 0 && !resource.texture() => {
-            let decided = crate::bufobj::decide(class_bind(&c), c.mem_flags, resource.memory, resource.len);
+        None if c.registered.is_none()
+            && resource.memory != 0
+            && resource.len > 0
+            && !resource.texture() =>
+        {
+            let decided =
+                crate::bufobj::decide(class_bind(&c), c.mem_flags, resource.memory, resource.len);
             c.decided = Some(decided);
             CREATING.with(|cell| cell.set(Some(c)));
             decided.ok().map(|heap| {
-                let object =
-                    crate::bufobj::Object::new(resource.memory, resource.len, c.bind, c.mem_flags, heap, false, false);
+                let object = crate::bufobj::Object::new(
+                    resource.memory,
+                    resource.len,
+                    c.bind,
+                    c.mem_flags,
+                    heap,
+                    false,
+                    false,
+                );
                 crate::shadow::register_object(object.clone());
                 object
             })
@@ -321,7 +368,9 @@ fn object_created(resource: &Resource) -> bool {
     };
     // Diagnostics: the creation, with what became of it.
     #[cfg(feature = "diagnostics")]
-    if crate::regions::in_wc_heap(resource.memory, 0) || crate::regions::in_coherent(resource.memory, 0) {
+    if crate::regions::in_wc_heap(resource.memory, 0)
+        || crate::regions::in_coherent(resource.memory, 0)
+    {
         use crate::bufobj::seen::Verdict;
         let verdict = match c.decided {
             Some(Ok(heap)) => Verdict::Registered(heap),
@@ -329,7 +378,13 @@ fn object_created(resource: &Resource) -> bool {
             None if resource.texture() => Verdict::Texture,
             None => Verdict::Undecided,
         };
-        crate::bufobj::seen::seen(resource.memory, resource.len, false, verdict, object.as_deref());
+        crate::bufobj::seen::seen(
+            resource.memory,
+            resource.len,
+            false,
+            verdict,
+            object.as_deref(),
+        );
     }
     let stale = match &object {
         Some(object) => crate::bufobj::created(object),
@@ -347,7 +402,9 @@ pub fn create_ended(ok: bool) {
     // An object registered inside a creation that failed: its resource's
     // release takes its entry out.
     OBJECT.with(|o| o.borrow_mut().take());
-    let Some(c) = CREATING.with(Cell::take) else { return };
+    let Some(c) = CREATING.with(Cell::take) else {
+        return;
+    };
     if ok && let Some(Err(why)) = c.decided {
         crate::bufobj::left_out(why);
     }
@@ -379,7 +436,12 @@ pub fn create_ended(ok: bool) {
             #[cfg(feature = "diagnostics")]
             counts::add(counts::FAILED, 1);
         }
-    } else if ok && c.registered.is_none() && c.allocates && take_bind(class_bind(&c)) && c.mem_flags & 3 <= 1 {
+    } else if ok
+        && c.registered.is_none()
+        && c.allocates
+        && take_bind(class_bind(&c))
+        && c.mem_flags & 3 <= 1
+    {
         // A candidate the layer registered no resource for.
         #[cfg(feature = "diagnostics")]
         counts::add(counts::UNREGISTERED, 1);
@@ -398,7 +460,15 @@ pub fn create_ended(ok: bool) {
 /// the class it is registered at the return with count x stride, and its
 /// release is seen at `gbuf_release` ([`buffer_releasing`]).
 pub fn created_borrowed(resource: Resource) {
-    crate::replay::side::words(crate::replay::side::Side::WcBorrowed, &[u64::from(resource.mem_flags), u64::from(resource.bind), resource.memory as u64, resource.len as u64]);
+    crate::replay::side::words(
+        crate::replay::side::Side::WcBorrowed,
+        &[
+            u64::from(resource.mem_flags),
+            u64::from(resource.bind),
+            resource.memory as u64,
+            resource.len as u64,
+        ],
+    );
     use crate::bufobj::Out;
     if !BORROWED_RELEASES.load(Relaxed)
         || resource.memory == 0
@@ -411,7 +481,9 @@ pub fn created_borrowed(resource: Resource) {
     if !crate::regions::in_wc_heap(start, 0) && !crate::regions::in_coherent(start, 0) {
         return;
     }
-    let Some(c) = CREATING.with(Cell::get) else { return };
+    let Some(c) = CREATING.with(Cell::get) else {
+        return;
+    };
     let decided = if c.registered.is_some() {
         Err(Out::Api)
     } else {
@@ -423,7 +495,9 @@ pub fn created_borrowed(resource: Resource) {
             }
         })
     };
-    let object = decided.ok().map(|heap| crate::bufobj::Object::new(start, len, c.bind, c.mem_flags, heap, false, true));
+    let object = decided
+        .ok()
+        .map(|heap| crate::bufobj::Object::new(start, len, c.bind, c.mem_flags, heap, false, true));
     let decided = match &object {
         Some(object) if crate::bufobj::created_borrowed(object) => {
             crate::shadow::register_object(object.clone());
@@ -442,7 +516,13 @@ pub fn created_borrowed(resource: Resource) {
             Ok(heap) => Verdict::Registered(heap),
             Err(why) => Verdict::Out(why),
         };
-        crate::bufobj::seen::seen(start, len, true, verdict, object.as_deref().filter(|_| decided.is_ok()));
+        crate::bufobj::seen::seen(
+            start,
+            len,
+            true,
+            verdict,
+            object.as_deref().filter(|_| decided.is_ok()),
+        );
     }
 }
 
@@ -501,7 +581,14 @@ pub fn watch_rings(watch: RingWatch) {
 /// the index of the member locked, if it is one of the `count` members
 /// whose memory is `members`, and the ring's counter (ring+0x20) after the
 /// lock. Diagnostics.
-pub fn watched_ring_locked(name: usize, ring: usize, member: Option<u8>, members: [usize; 3], count: u8, counter: u64) {
+pub fn watched_ring_locked(
+    name: usize,
+    ring: usize,
+    member: Option<u8>,
+    members: [usize; 3],
+    count: u8,
+    counter: u64,
+) {
     #[cfg(feature = "diagnostics")]
     crate::bufobj::rings::opened(name, ring, member, members, count, counter);
     #[cfg(not(feature = "diagnostics"))]
@@ -588,9 +675,19 @@ pub(crate) fn any_buffer() -> bool {
 }
 
 /// The buffers of `map` sharing a byte with `[from, to)`, by memory.
-pub(crate) fn meeting(map: &BTreeMap<usize, Buf>, from: usize, to: usize) -> impl Iterator<Item = (usize, &Buf)> {
-    let before = map.range(..from).next_back().filter(|(m, b)| *m + b.len > from);
-    before.into_iter().chain(map.range(from..to)).map(|(&m, b)| (m, b))
+pub(crate) fn meeting(
+    map: &BTreeMap<usize, Buf>,
+    from: usize,
+    to: usize,
+) -> impl Iterator<Item = (usize, &Buf)> {
+    let before = map
+        .range(..from)
+        .next_back()
+        .filter(|(m, b)| *m + b.len > from);
+    before
+        .into_iter()
+        .chain(map.range(from..to))
+        .map(|(&m, b)| (m, b))
 }
 
 /// A title resource as its object says (`rage_gpu_buffer`: mem_flags at
@@ -655,7 +752,10 @@ pub fn locked(lock: Lock) {
     }
     // A readback object: a read lock finds the newest copy landed, counted
     // by what that is (`crate::copyback::readbacks`).
-    if let Some(rb) = lock.resource.and_then(|r| crate::copyback::readbacks::at(r.memory)) {
+    if let Some(rb) = lock
+        .resource
+        .and_then(|r| crate::copyback::readbacks::at(r.memory))
+    {
         crate::copyback::readbacks::locked(&rb, lock.mode == 1);
         return;
     }
@@ -688,7 +788,9 @@ pub fn locked(lock: Lock) {
         }
         return;
     }
-    let Some(end) = lock.ptr.checked_add(lock.size) else { return };
+    let Some(end) = lock.ptr.checked_add(lock.size) else {
+        return;
+    };
     if !crate::regions::meets_wc_heap(lock.ptr, lock.size) {
         return;
     }
@@ -753,7 +855,10 @@ pub fn unlocking(lock: Lock) {
         return;
     }
     // A readback object: a CPU write found at the close goes up whole.
-    if let Some(rb) = lock.resource.and_then(|r| crate::copyback::readbacks::at(r.memory)) {
+    if let Some(rb) = lock
+        .resource
+        .and_then(|r| crate::copyback::readbacks::at(r.memory))
+    {
         crate::copyback::readbacks::closing(&rb);
         return;
     }
@@ -768,7 +873,9 @@ pub fn unlocking(lock: Lock) {
         crate::bufobj::closed(&object, how);
         return;
     }
-    let Some(resource) = lock.resource else { return };
+    let Some(resource) = lock.resource else {
+        return;
+    };
     if !crate::regions::meets_wc_heap(lock.ptr, lock.size) {
         return;
     }
@@ -799,21 +906,33 @@ pub fn unlocking(lock: Lock) {
         #[cfg(feature = "diagnostics")]
         check::now(resource.memory);
         #[cfg(feature = "diagnostics")]
-        counts::add(if now.is_some() { counts::TAKEN_UNLOCKS } else { counts::TAKEN_UNLOCKS_LOST }, 1);
+        counts::add(
+            if now.is_some() {
+                counts::TAKEN_UNLOCKS
+            } else {
+                counts::TAKEN_UNLOCKS_LOST
+            },
+            1,
+        );
         #[cfg(not(feature = "diagnostics"))]
         let _ = now;
         return;
     }
     let (start, end) = (
         lock.ptr.max(resource.memory),
-        lock.ptr.saturating_add(lock.size).min(resource.memory.saturating_add(resource.len)),
+        lock.ptr
+            .saturating_add(lock.size)
+            .min(resource.memory.saturating_add(resource.len)),
     );
     let why = match seen {
         None => Some(NotFinal::NoLock),
         Some(false) => Some(NotFinal::StillOpen),
         _ if lock.mode != 2 => Some(NotFinal::NotWrite),
         _ if resource.texture() => Some(NotFinal::Texture),
-        _ if !resource.owned_here() || start >= end || !crate::regions::in_wc_heap(start, end - start) => {
+        _ if !resource.owned_here()
+            || start >= end
+            || !crate::regions::in_wc_heap(start, end - start) =>
+        {
             Some(NotFinal::NotOwned)
         }
         _ => None,
@@ -849,7 +968,9 @@ pub fn created(resource: Resource, initial_data: bool) {
     if resource.memory == 0 || resource.len == 0 || !resource.owned_here() {
         return;
     }
-    let Some(end) = resource.memory.checked_add(resource.len) else { return };
+    let Some(end) = resource.memory.checked_add(resource.len) else {
+        return;
+    };
     if !crate::regions::in_wc_heap(resource.memory, resource.len) {
         return;
     }
@@ -859,7 +980,9 @@ pub fn created(resource: Resource, initial_data: bool) {
     let ring = CREATING.with(Cell::get).is_some_and(|c| c.ring);
     if registry_on() {
         let mut map = registry();
-        let gone: Vec<usize> = meeting(&map, resource.memory, end).map(|(m, _)| m).collect();
+        let gone: Vec<usize> = meeting(&map, resource.memory, end)
+            .map(|(m, _)| m)
+            .collect();
         for m in gone {
             map.remove(&m);
         }
@@ -893,7 +1016,13 @@ pub fn created(resource: Resource, initial_data: bool) {
         return;
     }
     if initial_data {
-        crate::finals::make(Class::WcHeap, resource.memory, end, resource.memory, "a creation with initial data");
+        crate::finals::make(
+            Class::WcHeap,
+            resource.memory,
+            end,
+            resource.memory,
+            "a creation with initial data",
+        );
         #[cfg(feature = "diagnostics")]
         {
             counts::add(counts::CREATE_FINAL, 1);
@@ -943,8 +1072,11 @@ pub fn released(memory: usize, cpu_kind: u8) {
     {
         counts::add(counts::RELEASES, 1);
         let mut ended = ended_notes();
-        let gone: Vec<usize> =
-            ended.range(memory..).take_while(|(_, v)| v.1 == memory).map(|(&s, _)| s).collect();
+        let gone: Vec<usize> = ended
+            .range(memory..)
+            .take_while(|(_, v)| v.1 == memory)
+            .map(|(&s, _)| s)
+            .collect();
         for s in gone {
             ended.remove(&s);
         }
@@ -964,7 +1096,11 @@ pub fn released(memory: usize, cpu_kind: u8) {
 /// (counted; must not happen). A creation that did not allocate may lie
 /// over a take rightly (its memory is the caller's), and is left alone.
 fn stale_takes(resource: &Resource) -> Option<usize> {
-    let mine = CREATING.with(Cell::get).and_then(|c| c.registered).filter(|r| r.2).map(|r| r.0);
+    let mine = CREATING
+        .with(Cell::get)
+        .and_then(|c| c.registered)
+        .filter(|r| r.2)
+        .map(|r| r.0);
     if resource.memory == 0 || resource.len == 0 || resource.mem_flags & 4 == 0 {
         return mine;
     }
@@ -1011,7 +1147,12 @@ pub(crate) fn ended_by_us(f: &crate::finals::Final) {
 #[cfg(feature = "diagnostics")]
 fn forget_ended(from: usize, to: usize) {
     let mut ended = ended_notes();
-    let gone: Vec<usize> = ended.range(..to).rev().take_while(|(_, v)| v.0 > from).map(|(&s, _)| s).collect();
+    let gone: Vec<usize> = ended
+        .range(..to)
+        .rev()
+        .take_while(|(_, v)| v.0 > from)
+        .map(|(&s, _)| s)
+        .collect();
     for s in gone {
         ended.remove(&s);
     }
@@ -1020,7 +1161,12 @@ fn forget_ended(from: usize, to: usize) {
 /// Diagnostics: the bytes of `[from, to)` inside the ranges of `map`
 /// (by start, apart; `end_of` gives each one's end).
 #[cfg(feature = "diagnostics")]
-fn inside<V>(map: &BTreeMap<usize, V>, from: usize, to: usize, end_of: impl Fn(&V) -> usize) -> usize {
+fn inside<V>(
+    map: &BTreeMap<usize, V>,
+    from: usize,
+    to: usize,
+    end_of: impl Fn(&V) -> usize,
+) -> usize {
     map.range(..to)
         .rev()
         .take_while(|(_, v)| end_of(*v) > from)
@@ -1047,7 +1193,13 @@ pub(crate) fn states(pieces: &[(usize, usize)]) -> Vec<[usize; 3]> {
     let ended = ended_notes();
     pieces
         .iter()
-        .map(|&(a, b)| [inside(&finals, a, b, |&e| e), inside(&open, a, b, |v| v.end), inside(&ended, a, b, |v| v.0)])
+        .map(|&(a, b)| {
+            [
+                inside(&finals, a, b, |&e| e),
+                inside(&open, a, b, |v| v.end),
+                inside(&ended, a, b, |v| v.0),
+            ]
+        })
         .collect()
 }
 
@@ -1083,7 +1235,8 @@ pub(crate) fn refresh(held: &crate::finals::Held, gaps: &[(usize, usize)]) {
             if at < b {
                 plain.push((at, b));
             }
-            let parts: Vec<(usize, usize, Holder)> = plain.iter().flat_map(|&(x, y)| holders(x, y)).collect();
+            let parts: Vec<(usize, usize, Holder)> =
+                plain.iter().flat_map(|&(x, y)| holders(x, y)).collect();
             let open = open();
             let ended = ended_notes();
             for (x, y, holder) in parts {
@@ -1425,7 +1578,15 @@ fn report_taken(frames: f64, w: &[u64; counts::N]) {
     let mut top: Vec<(usize, usize, u16, u64, String)> = registry()
         .iter()
         .filter(|(_, b)| b.taken && b.lock_uploads > 0)
-        .map(|(&m, b)| (m, b.len, b.bind, b.lock_uploads, crate::writers::chain_text(&b.chain)))
+        .map(|(&m, b)| {
+            (
+                m,
+                b.len,
+                b.bind,
+                b.lock_uploads,
+                crate::writers::chain_text(&b.chain),
+            )
+        })
         .collect();
     if !top.is_empty() {
         top.sort_by(|a, b| b.3.cmp(&a.3));
@@ -1433,7 +1594,9 @@ fn report_taken(frames: f64, w: &[u64; counts::N]) {
         top.truncate(10);
         let rows: Vec<String> = top
             .iter()
-            .map(|(m, len, bind, n, chain)| format!("{m:#x} {len} bytes bind {bind:#x}: {n}, created by {chain}"))
+            .map(|(m, len, bind, n, chain)| {
+                format!("{m:#x} {len} bytes bind {bind:#x}: {n}, created by {chain}")
+            })
             .collect();
         tracing::debug!(
             "  write-combined heap, taken buffers now live sent up whole at write locks' close since their creation \
@@ -1482,8 +1645,10 @@ pub(crate) mod check {
     /// The taken ring member at `memory` holds the bytes of its last event:
     /// hashed now.
     pub(super) fn now(memory: usize) {
-        let Some((len, events)) =
-            registry().get(&memory).filter(|b| b.taken && b.ring).map(|b| (b.len, b.write_locks + b.lock_uploads))
+        let Some((len, events)) = registry()
+            .get(&memory)
+            .filter(|b| b.taken && b.ring)
+            .map(|b| (b.len, b.write_locks + b.lock_uploads))
         else {
             return;
         };
@@ -1514,7 +1679,9 @@ pub(crate) mod check {
             }
             let sum = read(memory, len);
             CHECKS.fetch_add(1, Relaxed);
-            let same = registry().get(&memory).is_some_and(|b| b.write_locks + b.lock_uploads == events);
+            let same = registry()
+                .get(&memory)
+                .is_some_and(|b| b.write_locks + b.lock_uploads == events);
             if !same || locked(memory, len) {
                 continue;
             }
@@ -1528,9 +1695,13 @@ pub(crate) mod check {
     /// once per creation chain, and hashed again.
     fn changed(memory: usize) {
         CHANGED.fetch_add(1, Relaxed);
-        let Some((len, bind, chain)) = registry().get(&memory).map(|b| (b.len, b.bind, b.chain)) else { return };
+        let Some((len, bind, chain)) = registry().get(&memory).map(|b| (b.len, b.bind, b.chain))
+        else {
+            return;
+        };
         now(memory);
-        static SAID: std::sync::Mutex<Vec<[u64; crate::writers::DEPTH]>> = std::sync::Mutex::new(Vec::new());
+        static SAID: std::sync::Mutex<Vec<[u64; crate::writers::DEPTH]>> =
+            std::sync::Mutex::new(Vec::new());
         let first = {
             let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
             let first = !said.contains(&chain);

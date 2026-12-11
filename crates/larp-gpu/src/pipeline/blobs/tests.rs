@@ -30,7 +30,10 @@ impl Scratch {
             .as_nanos();
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../target")
-            .join(format!("larp-pso-test-{}-{nonce}-{seq}", std::process::id()));
+            .join(format!(
+                "larp-pso-test-{}-{nonce}-{seq}",
+                std::process::id()
+            ));
         fs::create_dir_all(&path).unwrap();
         Self(path)
     }
@@ -70,7 +73,11 @@ fn scratch_folders_made_at_once_on_many_threads_are_all_different() {
         for path in &unique {
             let _ = fs::remove_dir_all(path);
         }
-        assert_eq!(unique.len(), paths.len(), "two scratch folders got one name");
+        assert_eq!(
+            unique.len(),
+            paths.len(),
+            "two scratch folders got one name"
+        );
     }
 }
 
@@ -358,7 +365,11 @@ fn wine_preserves_existing_blob_paths_and_reads() {
 }
 
 fn retained_names(retained: &Retained) -> Vec<&str> {
-    retained.order.iter().map(|(name, _)| name.as_str()).collect()
+    retained
+        .order
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect()
 }
 
 /// The ledger matches the map: the same names, and bytes the sum of both.
@@ -459,7 +470,10 @@ fn a_process_store_keeps_to_the_cap_it_is_given() {
     let none = Store::new(&scratch.0, Scope::NativeWindows(None), 0);
     assert!(none.entries.is_none());
     for _ in 0..2 {
-        assert!(!driver.request(&none, BLOB_A, true), "nothing retained to pass over for");
+        assert!(
+            !driver.request(&none, BLOB_A, true),
+            "nothing retained to pass over for"
+        );
         driver.assert_calls(&[Call::Compiled]);
         assert!(!none.on_disk(PSO));
     }
@@ -477,7 +491,10 @@ fn a_process_store_keeps_to_the_cap_it_is_given() {
 #[test]
 fn retained_cap_reads_megabytes_with_a_default() {
     assert_eq!(retained_cap(None), RETAINED_MB_DEFAULT << 20);
-    assert_eq!(retained_cap(Some("not a number")), RETAINED_MB_DEFAULT << 20);
+    assert_eq!(
+        retained_cap(Some("not a number")),
+        RETAINED_MB_DEFAULT << 20
+    );
     assert_eq!(retained_cap(Some(" 16 ")), 16 << 20);
     assert_eq!(retained_cap(Some("0")), 0);
     assert_eq!(retained_cap(Some(&u64::MAX.to_string())), u64::MAX);
@@ -573,7 +590,11 @@ fn mesh_pipelines_use_explicit_blob_cache_by_default() {
             PSO,
             "mesh",
             |cached| {
-                assert_eq!(cached, Some(BLOB_A), "mesh must receive its explicit cached blob");
+                assert_eq!(
+                    cached,
+                    Some(BLOB_A),
+                    "mesh must receive its explicit cached blob"
+                );
                 Ok(Arc::<[u8]>::from(BLOB_A))
             },
             |pso| Ok(pso.clone()),
@@ -590,7 +611,13 @@ fn mesh_pipelines_use_explicit_blob_cache_by_default() {
 #[test]
 fn a_native_sampler_list_keeps_its_so1_folder_and_blobs() {
     let scratch = Scratch::new();
-    let name = |identity| native_windows_dir(&scratch.0, identity).file_name().unwrap().to_string_lossy().into_owned();
+    let name = |identity| {
+        native_windows_dir(&scratch.0, identity)
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned()
+    };
     assert!(name(A).ends_with("-plain"), "{}", name(A));
     let plain = disk(&scratch.0, A);
     let driver = Driver::default();
@@ -599,7 +626,11 @@ fn a_native_sampler_list_keeps_its_so1_folder_and_blobs() {
     await_persistence(&plain, BLOB_B);
     drop(plain);
 
-    fs::write(scratch.0.join("static-samplers.txt"), "15 3 3 3 0 1 1 0 0 41400000\n").unwrap();
+    fs::write(
+        scratch.0.join("static-samplers.txt"),
+        "15 3 3 3 0 1 1 0 0 41400000\n",
+    )
+    .unwrap();
     assert!(name(A).ends_with("-plain-so1"), "{}", name(A));
     write(&native_windows_dir(&scratch.0, A), PSO, BLOB_A, false);
     assert!(name(WindowsIdentity { pix: true, ..A }).ends_with("-pix-so1"));
@@ -618,7 +649,11 @@ fn a_native_sampler_list_keeps_the_rolling_fallback_of_its_so1_folder() {
     use super::super::rolling::{self, FallbackEntry, FallbackIndex, FallbackLookup};
 
     let scratch = Scratch::new();
-    fs::write(scratch.0.join("static-samplers.txt"), "15 3 3 3 0 1 1 0 0 41400000\n").unwrap();
+    fs::write(
+        scratch.0.join("static-samplers.txt"),
+        "15 3 3 3 0 1 1 0 0 41400000\n",
+    )
+    .unwrap();
     let so1 = native_windows_dir(&scratch.0, A);
     assert!(so1.to_string_lossy().ends_with("-plain-so1"));
     fs::create_dir_all(&so1).unwrap();
@@ -634,13 +669,30 @@ fn a_native_sampler_list_keeps_the_rolling_fallback_of_its_so1_folder() {
         stage_shader_keys: vec![[1u8; 32], [2u8; 32]],
     };
     let entries = HashMap::from([(pending, entry.clone())]);
-    fs::write(so1.join("rolling-fallback.bin"), rolling::encode_fallback_index(&entries)).unwrap();
+    fs::write(
+        so1.join("rolling-fallback.bin"),
+        rolling::encode_fallback_index(&entries),
+    )
+    .unwrap();
 
     let index = FallbackIndex::open(Some(native_windows_dir(&scratch.0, A)));
-    assert_eq!(index.lookup(&pending, &[9u8; 16]), FallbackLookup::Compatible(entry.clone()));
-    assert_eq!(index.lookup_any(&pending).map(|e| e.plib_name_hex()), Some(plib));
+    assert_eq!(
+        index.lookup(&pending, &[9u8; 16]),
+        FallbackLookup::Compatible(entry.clone())
+    );
+    assert_eq!(
+        index.lookup_any(&pending).map(|e| e.plib_name_hex()),
+        Some(plib)
+    );
 
-    let plain = FallbackIndex::open(Some(so1.with_file_name(so1.file_name().unwrap().to_string_lossy().trim_end_matches("-so1"))));
+    let plain = FallbackIndex::open(Some(
+        so1.with_file_name(
+            so1.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .trim_end_matches("-so1"),
+        ),
+    ));
     assert_eq!(plain.lookup(&pending, &[9u8; 16]), FallbackLookup::Missing);
 }
 
@@ -656,9 +708,13 @@ fn every_way_a_pipeline_is_asked_for_names_it_for_the_warm_manifest() {
     assert_eq!(take_last_name(), None, "taken once");
 
     let other = "fedcba9876543210fedcba9876543210";
-    let _ = pipeline_in(None, other, "graphics", |_| Err::<(), _>(windows::core::Error::from(E_INVALIDARG)), |_| {
-        Err(windows::core::Error::from(E_INVALIDARG))
-    });
+    let _ = pipeline_in(
+        None,
+        other,
+        "graphics",
+        |_| Err::<(), _>(windows::core::Error::from(E_INVALIDARG)),
+        |_| Err(windows::core::Error::from(E_INVALIDARG)),
+    );
     assert_eq!(take_last_name().as_deref(), Some(other));
 }
 
@@ -667,19 +723,39 @@ fn a_manifest_entry_is_passed_over_only_where_describing_it_would_pass_it_over()
     let yes = || true;
     let no = || false;
     // In the pipeline library, or as a blob on disk.
-    assert!(warm_passes_over_with("graphics", false, false, true, false, yes, no));
-    assert!(warm_passes_over_with("mesh", false, false, true, false, no, yes));
-    assert!(warm_passes_over_with("graphics", false, false, false, false, no, yes));
+    assert!(warm_passes_over_with(
+        "graphics", false, false, true, false, yes, no
+    ));
+    assert!(warm_passes_over_with(
+        "mesh", false, false, true, false, no, yes
+    ));
+    assert!(warm_passes_over_with(
+        "graphics", false, false, false, false, no, yes
+    ));
     // Neither: described, so it is made and its blob written.
-    assert!(!warm_passes_over_with("graphics", false, true, true, false, no, no));
+    assert!(!warm_passes_over_with(
+        "graphics", false, true, true, false, no, no
+    ));
     // No library: only the blobs on disk count.
-    assert!(!warm_passes_over_with("graphics", false, true, false, false, yes, no));
+    assert!(!warm_passes_over_with(
+        "graphics", false, true, false, false, yes, no
+    ));
     // A library that migrates warm blobs into itself loads a blob-only one.
-    assert!(!warm_passes_over_with("graphics", false, true, true, true, no, yes));
-    assert!(warm_passes_over_with("graphics", false, true, true, true, yes, yes));
+    assert!(!warm_passes_over_with(
+        "graphics", false, true, true, true, no, yes
+    ));
+    assert!(warm_passes_over_with(
+        "graphics", false, true, true, true, yes, yes
+    ));
     // A compute pipeline is passed over for its blob only with the RAM fix.
-    assert!(!warm_passes_over_with("compute", false, false, true, false, yes, yes));
-    assert!(warm_passes_over_with("compute", false, true, true, false, yes, no));
+    assert!(!warm_passes_over_with(
+        "compute", false, false, true, false, yes, yes
+    ));
+    assert!(warm_passes_over_with(
+        "compute", false, true, true, false, yes, no
+    ));
     // A kind left to the driver's own cache is always described.
-    assert!(!warm_passes_over_with("graphics", true, true, true, false, yes, yes));
+    assert!(!warm_passes_over_with(
+        "graphics", true, true, true, false, yes, yes
+    ));
 }

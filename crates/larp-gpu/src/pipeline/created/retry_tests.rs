@@ -171,7 +171,10 @@ fn drawn_retry_keeps_complete_lines_and_replaces_only_the_fragment() {
 
     // A new draw can arrive before the failed batch is retried.
     save_draws(dir, &mut disk, &[&d, &b, &c]);
-    assert_eq!(fs::read_to_string(&path).unwrap(), format!("{a}\n{b}\n{d}\n{c}\n"));
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        format!("{a}\n{b}\n{d}\n{c}\n")
+    );
 }
 
 #[test]
@@ -190,7 +193,11 @@ fn drawn_restart_keeps_a_full_key_without_a_newline_but_drops_a_short_tail() {
         } else {
             format!("{a}\r\n{c}\n{b}\n")
         };
-        assert_eq!(fs::read_to_string(&path).unwrap(), expected, "tail of {len} bytes");
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            expected,
+            "tail of {len} bytes"
+        );
     }
 }
 
@@ -203,7 +210,10 @@ fn drawn_recovery_preserves_unfamiliar_unterminated_records() {
     for tail in ["legacy-key", &"b".repeat(33), &format!(" {key} ")] {
         fs::write(&path, tail).unwrap();
         save_draws(&scratch.0, &mut None, &[&next]);
-        assert_eq!(fs::read_to_string(&path).unwrap(), format!("{tail}\n{next}\n"));
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            format!("{tail}\n{next}\n")
+        );
     }
 }
 

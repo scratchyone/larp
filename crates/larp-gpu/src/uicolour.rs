@@ -188,8 +188,12 @@ impl Shared {
             Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
         };
         let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-        let code = crate::host::compile(SOURCE, windows::core::s!("main"), windows::core::s!("cs_5_1"))
-            .map_err(|e| format!("its shader did not compile ({e})"))?;
+        let code = crate::host::compile(
+            SOURCE,
+            windows::core::s!("main"),
+            windows::core::s!("cs_5_1"),
+        )
+        .map_err(|e| format!("its shader did not compile ({e})"))?;
         // SAFETY: the descriptions point at live parameters, ranges and code
         // through the calls; the blob's bytes are used before it is dropped.
         unsafe {
@@ -197,13 +201,20 @@ impl Shared {
             D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None)
                 .map_err(|e| format!("its root signature ({e})"))?;
             let blob = blob.ok_or("its root signature (no blob)")?;
-            let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-            let root: ID3D12RootSignature =
-                device.CreateRootSignature(0, bytes).map_err(|e| format!("its root signature ({e})"))?;
+            let bytes = std::slice::from_raw_parts(
+                blob.GetBufferPointer().cast::<u8>(),
+                blob.GetBufferSize(),
+            );
+            let root: ID3D12RootSignature = device
+                .CreateRootSignature(0, bytes)
+                .map_err(|e| format!("its root signature ({e})"))?;
             let pso: ID3D12PipelineState = device
                 .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
                     pRootSignature: std::mem::transmute_copy(&root),
-                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: code.as_ptr().cast(),
+                        BytecodeLength: code.len(),
+                    },
                     ..Default::default()
                 })
                 .map_err(|e| format!("its pipeline ({e})"))?;
@@ -268,9 +279,13 @@ pub(crate) fn record(
     under: Option<&ID3D12Resource>,
     output: &ID3D12Resource,
 ) -> bool {
-    let Some(host) = crate::host::host() else { return false };
+    let Some(host) = crate::host::host() else {
+        return false;
+    };
     let device = &host.device;
-    let Ok(shared) = shared(device) else { return false };
+    let Ok(shared) = shared(device) else {
+        return false;
+    };
     // With no interface, the view of what lies under it is never read: the
     // frame as shown stands in its place.
     let pictures = [shown, bare, under.unwrap_or(shown)];
@@ -289,7 +304,9 @@ pub(crate) fn record(
         return false;
     }
     let slot = shared.next.fetch_add(1, Relaxed) % TABLES * TABLE;
-    let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: shared.cpu + ((slot + at) * shared.step) as usize };
+    let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE {
+        ptr: shared.cpu + ((slot + at) * shared.step) as usize,
+    };
     for (k, (picture, desc)) in pictures.iter().zip(descs.iter()).enumerate() {
         let format = crate::planes::view(desc).unwrap_or(desc.Format);
         let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -297,7 +314,11 @@ pub(crate) fn record(
             ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
             Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
             Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
+                Texture2D: D3D12_TEX2D_SRV {
+                    MostDetailedMip: 0,
+                    MipLevels: 1,
+                    ..Default::default()
+                },
             },
         };
         // SAFETY: a live texture and a slot of our heap.
@@ -306,11 +327,25 @@ pub(crate) fn record(
     let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
         Format: FORMAT,
         ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
-        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 } },
+        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+            Texture2D: D3D12_TEX2D_UAV {
+                MipSlice: 0,
+                PlaneSlice: 0,
+            },
+        },
     };
     // SAFETY: a live texture and a slot of our heap.
-    unsafe { device.CreateUnorderedAccessView(output, None::<&ID3D12Resource>, Some(&uav), cpu(TABLE - 1)) };
-    let table = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: shared.gpu + u64::from(slot * shared.step) };
+    unsafe {
+        device.CreateUnorderedAccessView(
+            output,
+            None::<&ID3D12Resource>,
+            Some(&uav),
+            cpu(TABLE - 1),
+        )
+    };
+    let table = D3D12_GPU_DESCRIPTOR_HANDLE {
+        ptr: shared.gpu + u64::from(slot * shared.step),
+    };
     // SAFETY: an open list; our heap, root signature and pipeline live for
     // the run; the table was written above; the caller's resources live
     // until the list has run.
@@ -353,14 +388,23 @@ pub(crate) fn merge(
     output: &ID3D12Resource,
     placed: &[crate::overlay::Placed],
 ) -> bool {
-    let rects: Vec<_> = placed.iter().filter_map(|p| clipped(p.at, p.size, size).map(|r| (r, p))).collect();
+    let rects: Vec<_> = placed
+        .iter()
+        .filter_map(|p| clipped(p.at, p.size, size).map(|r| (r, p)))
+        .collect();
     if rects.is_empty() {
         return false;
     }
-    let Some(host) = crate::host::host() else { return false };
+    let Some(host) = crate::host::host() else {
+        return false;
+    };
     let device = &host.device;
-    let Ok(shared) = shared(device) else { return false };
-    let Some(pso) = shared.merge.as_ref() else { return false };
+    let Ok(shared) = shared(device) else {
+        return false;
+    };
+    let Some(pso) = shared.merge.as_ref() else {
+        return false;
+    };
     // SAFETY: live resources.
     let descs = [final_, bare].map(|p| unsafe { p.GetDesc() });
     if !sizes_match(size, &descs.map(|d| [d.Width as u32, d.Height])) {
@@ -375,14 +419,20 @@ pub(crate) fn merge(
     }
     for (k, ((left, top, wide, high), p)) in rects.into_iter().enumerate() {
         let slot = shared.next.fetch_add(1, Relaxed) % TABLES * TABLE;
-        let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: shared.cpu + ((slot + at) * shared.step) as usize };
+        let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: shared.cpu + ((slot + at) * shared.step) as usize,
+        };
         for (at, (picture, desc)) in [final_, bare].iter().zip(descs.iter()).enumerate() {
             let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: crate::planes::view(desc).unwrap_or(desc.Format),
                 ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
                 Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
                 Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                    Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
+                    Texture2D: D3D12_TEX2D_SRV {
+                        MostDetailedMip: 0,
+                        MipLevels: 1,
+                        ..Default::default()
+                    },
                 },
             };
             // SAFETY: a live texture and a slot of our heap.
@@ -391,7 +441,10 @@ pub(crate) fn merge(
         // The picture as raw words; a copied (opaque) panel reads none, and
         // its slot holds a null view.
         // SAFETY: a live buffer.
-        let words = p.alpha.as_ref().map(|(buffer, _)| (buffer, unsafe { buffer.GetDesc() }.Width / 4));
+        let words = p
+            .alpha
+            .as_ref()
+            .map(|(buffer, _)| (buffer, unsafe { buffer.GetDesc() }.Width / 4));
         let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: DXGI_FORMAT_R32_TYPELESS,
             ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
@@ -410,11 +463,25 @@ pub(crate) fn merge(
         let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
             Format: FORMAT,
             ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
-            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 } },
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_UAV {
+                    MipSlice: 0,
+                    PlaneSlice: 0,
+                },
+            },
         };
         // SAFETY: a live texture and a slot of our heap.
-        unsafe { device.CreateUnorderedAccessView(output, None::<&ID3D12Resource>, Some(&uav), cpu(TABLE - 1)) };
-        let table = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: shared.gpu + u64::from(slot * shared.step) };
+        unsafe {
+            device.CreateUnorderedAccessView(
+                output,
+                None::<&ID3D12Resource>,
+                Some(&uav),
+                cpu(TABLE - 1),
+            )
+        };
+        let table = D3D12_GPU_DESCRIPTOR_HANDLE {
+            ptr: shared.gpu + u64::from(slot * shared.step),
+        };
         // The picture's rows start at the panel's top left: a cut at the
         // output's left or top edge does not happen (`clipped` keeps `at`).
         let pitch = p.alpha.as_ref().map_or(0, |(_, pitch)| *pitch);
@@ -547,7 +614,15 @@ mod tests {
     #[test]
     fn every_alpha_recomposes_to_the_shown_frame() {
         let bare = [0.25, 0.5, 0.125];
-        for alpha in [1.0 / 2048.0, 1.0 / 1024.0, 1.0 / 300.0, 0.1, 0.75, 0.999, 1.0] {
+        for alpha in [
+            1.0 / 2048.0,
+            1.0 / 1024.0,
+            1.0 / 300.0,
+            0.1,
+            0.75,
+            0.999,
+            1.0,
+        ] {
             let colour = [0.2 * alpha, 0.4 * alpha, 0.9 * alpha];
             let shown = blend(colour, alpha, bare);
             let ui = interface_of(shown, bare, under_of(alpha));
@@ -612,12 +687,20 @@ mod tests {
         let (ui_colour, ui_alpha) = ([0.25, 0.25, 0.3], 0.5);
         let (title_shown, title) = title_over(bare, ui_colour, ui_alpha);
         assert!(recomposes(title, bare, title_shown));
-        for (colour, over) in [([0.9, 0.1, 0.1], 0.6), ([0.0, 0.0, 0.0], 0.35), ([1.0, 1.0, 1.0], 1.0), ([0.5, 0.5, 0.5], 1.0 / 255.0)] {
+        for (colour, over) in [
+            ([0.9, 0.1, 0.1], 0.6),
+            ([0.0, 0.0, 0.0], 0.35),
+            ([1.0, 1.0, 1.0], 1.0),
+            ([0.5, 0.5, 0.5], 1.0 / 255.0),
+        ] {
             let shown = panel(colour, over, title_shown);
             let ui = merged(shown, bare, title, over);
             assert!(near(ui[3], over + (1.0 - over) * ui_alpha), "over {over}");
             for c in 0..3 {
-                assert!(near(ui[c], colour[c] * over + (1.0 - over) * ui_colour[c]), "over {over} channel {c}");
+                assert!(
+                    near(ui[c], colour[c] * over + (1.0 - over) * ui_colour[c]),
+                    "over {over} channel {c}"
+                );
             }
             assert!(recomposes(ui, bare, shown), "over {over}");
         }
@@ -636,8 +719,14 @@ mod tests {
 
     #[test]
     fn a_panel_is_cut_at_the_outputs_edges() {
-        assert_eq!(clipped((10, 20), (300, 40), [3840, 2160]), Some((10, 20, 300, 40)));
-        assert_eq!(clipped((3800, 2150), (300, 40), [3840, 2160]), Some((3800, 2150, 40, 10)));
+        assert_eq!(
+            clipped((10, 20), (300, 40), [3840, 2160]),
+            Some((10, 20, 300, 40))
+        );
+        assert_eq!(
+            clipped((3800, 2150), (300, 40), [3840, 2160]),
+            Some((3800, 2150, 40, 10))
+        );
         assert_eq!(clipped((3840, 0), (300, 40), [3840, 2160]), None);
         assert_eq!(clipped((0, 0), (0, 40), [3840, 2160]), None);
     }
@@ -645,6 +734,9 @@ mod tests {
     #[test]
     fn the_pass_reads_only_pictures_of_the_back_buffers_size() {
         assert!(sizes_match([3840, 2160], &[[3840, 2160]; 3]));
-        assert!(!sizes_match([3840, 2160], &[[3840, 2160], [3840, 2160], [1920, 1080]]));
+        assert!(!sizes_match(
+            [3840, 2160],
+            &[[3840, 2160], [3840, 2160], [1920, 1080]]
+        ));
     }
 }

@@ -162,7 +162,8 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     // a layout shaders read it in, which holds a copy's read
     // (`crate::barriers`); the view's own texture is one the title does
     // not track, in the common layout, which holds the copy's write.
-    let written = crate::resource::host_side(source).is_some_and(|(copy, _)| list.uses(source, &copy, COPY_SOURCE));
+    let written = crate::resource::host_side(source)
+        .is_some_and(|(copy, _)| list.uses(source, &copy, COPY_SOURCE));
     if !first && !written {
         return true;
     }
@@ -220,7 +221,11 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                 crate::host::heap_kind(&through.buffer),
                 side(to),
                 through.parts.len(),
-                if first { "the list's first read of the view" } else { "the source was used another way since the last copy" }
+                if first {
+                    "the list's first read of the view"
+                } else {
+                    "the source was used another way since the last copy"
+                }
             ),
         );
     }
@@ -257,13 +262,27 @@ pub(crate) fn host_written(resource: This) {
     // the title reads that memory through ([`placed_in_host_written`]).
     if new && let Some((at, desc)) = crate::resource::texture_memory(resource) {
         // SAFETY: 56 bytes in the description's layout.
-        let words = unsafe { std::ptr::from_ref(&desc).cast::<[u32; 14]>().read_unaligned() };
+        let words = unsafe {
+            std::ptr::from_ref(&desc)
+                .cast::<[u32; 14]>()
+                .read_unaligned()
+        };
         let bytes = crate::resource::placed_bytes(&words).unwrap_or(0);
         if !at.is_null() && bytes > 0 {
             HOST_WRITTEN_AT
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(at as u64, (bytes, words[4], words[6], words[7], words[8], resource as usize));
+                .insert(
+                    at as u64,
+                    (
+                        bytes,
+                        words[4],
+                        words[6],
+                        words[7],
+                        words[8],
+                        resource as usize,
+                    ),
+                );
         }
     }
 }
@@ -321,7 +340,10 @@ pub(crate) fn forget(resource: usize) {
     // Its memory may be given to other textures now (one run: most of the
     // lines of `placed_in_host_written` were views in memory a released
     // texture had held).
-    HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, d| d.5 != resource);
+    HOST_WRITTEN_AT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|_, d| d.5 != resource);
     let mut through = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(through) = through.as_mut() {
         through.remove(&resource);
@@ -332,7 +354,8 @@ pub(crate) fn forget(resource: usize) {
 /// the title fills whose host copy no statement fed and no list wrote
 /// ([`used`]).
 #[cfg(feature = "diagnostics")]
-static UNFED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+static UNFED: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// Diagnostics: a use of title texture `resource`, one the title fills
 /// ([`title_written`]): a table's read, a copy's source, the upscaler's
@@ -352,7 +375,9 @@ pub(crate) fn used(resource: This) {
         n.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-    let Some((memory, desc)) = crate::resource::texture_memory(resource) else { return };
+    let Some((memory, desc)) = crate::resource::texture_memory(resource) else {
+        return;
+    };
     let (width, height, slices, levels, format) = desc.brief();
     let shape = format!("{width}x{height}x{slices}, {levels} levels, format {format}");
     {
@@ -406,15 +431,28 @@ pub(crate) struct Part {
 /// `tiled` (its memory from the start, at least as far as the levels named
 /// reach) into upload memory at `data`. False if one could not be detiled
 /// (said once).
-pub(crate) fn detile_into(layout: &larp_formats::texture::Layout, tiled: &[u8], data: *mut u8, parts: &[Part]) -> bool {
+pub(crate) fn detile_into(
+    layout: &larp_formats::texture::Layout,
+    tiled: &[u8],
+    data: *mut u8,
+    parts: &[Part],
+) -> bool {
     let _zone = larp_tracy::zone!("texture: detile");
     for p in parts {
         let f = p.footprint.Footprint;
         let pitch = f.RowPitch as usize;
         let len = pitch * p.rows as usize * f.Depth as usize;
         // SAFETY: the caller's upload memory holds every part's footprint.
-        let linear = unsafe { std::slice::from_raw_parts_mut(data.add(p.footprint.Offset as usize), len) };
-        if let Err(e) = layout.detile(tiled, p.mip, p.slice, linear, pitch, pitch * p.rows as usize) {
+        let linear =
+            unsafe { std::slice::from_raw_parts_mut(data.add(p.footprint.Offset as usize), len) };
+        if let Err(e) = layout.detile(
+            tiled,
+            p.mip,
+            p.slice,
+            linear,
+            pitch,
+            pitch * p.rows as usize,
+        ) {
             once!(?e, mip = p.mip, slice = p.slice, desc = ?layout.desc, "texture of a title event not detiled");
             return false;
         }
@@ -449,7 +487,9 @@ pub(crate) fn committed(at: *const u8, len: usize) -> bool {
 /// A page that is committed and may not be read counts as not there, which
 /// is what the callers ask for: they read or write the memory next.
 fn readable(at: usize, len: usize, all: bool) -> (usize, usize) {
-    use windows_sys::Win32::System::ProcessStatus::{K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION};
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION,
+    };
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     const KERNEL_PAGE: usize = 4096;
     let (first, last) = (at / KERNEL_PAGE, at.saturating_add(len - 1) / KERNEL_PAGE);
@@ -494,7 +534,9 @@ fn readable(at: usize, len: usize, all: bool) -> (usize, usize) {
 /// answer is none without a look at the pages between (two queries).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
-    use windows_sys::Win32::System::ProcessStatus::{K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION};
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION,
+    };
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     if len == 0 {
         return 0;

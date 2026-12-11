@@ -68,7 +68,14 @@ pub fn csv(rows: &[Row]) -> String {
         field(&mut out, &r.pass);
         out.push(',');
         field(&mut out, &r.name);
-        let _ = writeln!(out, ",{},{:.3},{:.3},{:.4}", r.calls, r.begin_us, r.end_us, r.ms());
+        let _ = writeln!(
+            out,
+            ",{},{:.3},{:.3},{:.4}",
+            r.calls,
+            r.begin_us,
+            r.end_us,
+            r.ms()
+        );
     }
     out
 }
@@ -143,21 +150,36 @@ pub fn parse(text: &str) -> anyhow::Result<Vec<Row>> {
             continue;
         }
         if line == 1 {
-            anyhow::ensure!(f.join(",") == HEADER, "timing.csv: the first line is not the header {HEADER:?}");
+            anyhow::ensure!(
+                f.join(",") == HEADER,
+                "timing.csv: the first line is not the header {HEADER:?}"
+            );
             continue;
         }
-        anyhow::ensure!(f.len() == 10, "timing.csv line {line}: {} fields, not 10", f.len());
+        anyhow::ensure!(
+            f.len() == 10,
+            "timing.csv line {line}: {} fields, not 10",
+            f.len()
+        );
         let n = |i: usize| -> anyhow::Result<f64> {
-            f[i].parse::<f64>().map_err(|_| anyhow::anyhow!("timing.csv line {line}: field {} is not a number", i + 1))
+            f[i].parse::<f64>().map_err(|_| {
+                anyhow::anyhow!("timing.csv line {line}: field {} is not a number", i + 1)
+            })
         };
         rows.push(Row {
-            frame: f[0].parse().map_err(|_| anyhow::anyhow!("timing.csv line {line}: bad frame"))?,
-            repeat: f[1].parse().map_err(|_| anyhow::anyhow!("timing.csv line {line}: bad repeat"))?,
+            frame: f[0]
+                .parse()
+                .map_err(|_| anyhow::anyhow!("timing.csv line {line}: bad frame"))?,
+            repeat: f[1]
+                .parse()
+                .map_err(|_| anyhow::anyhow!("timing.csv line {line}: bad repeat"))?,
             queue: f[2].clone(),
             list: f[3].clone(),
             pass: f[4].clone(),
             name: f[5].clone(),
-            calls: f[6].parse().map_err(|_| anyhow::anyhow!("timing.csv line {line}: bad calls"))?,
+            calls: f[6]
+                .parse()
+                .map_err(|_| anyhow::anyhow!("timing.csv line {line}: bad calls"))?,
             begin_us: n(7)?,
             end_us: n(8)?,
         });
@@ -179,7 +201,8 @@ pub(crate) fn rows(c: &crate::gpuprof::report::Capture, frame: u64, repeat: u32)
             _ => i128::from(t) * 1_000_000_000 / i128::from(hz),
         }
     };
-    let calibrated = (0..2).all(|q| c.calibration.get(q).copied().flatten().is_some()) && c.cpu_hz != 0;
+    let calibrated =
+        (0..2).all(|q| c.calibration.get(q).copied().flatten().is_some()) && c.cpu_hz != 0;
     // Where each queue's time starts: one origin for both when they share
     // the CPU's clock, else each its own first.
     let mut origin = [i128::MAX; 2];
@@ -203,7 +226,11 @@ pub(crate) fn rows(c: &crate::gpuprof::report::Capture, frame: u64, repeat: u32)
                 repeat,
                 queue: QUEUES.get(run.queue).copied().unwrap_or("?").to_string(),
                 list: run.list.to_string(),
-                pass: s.scope.map(str::to_string).or_else(|| s.pass.clone()).unwrap_or_default(),
+                pass: s
+                    .scope
+                    .map(str::to_string)
+                    .or_else(|| s.pass.clone())
+                    .unwrap_or_default(),
                 name: s.name.clone(),
                 calls: s.calls,
                 begin_us: (to_ns(run.queue, s.start) - origin[q]) as f64 / 1000.0,
@@ -211,7 +238,11 @@ pub(crate) fn rows(c: &crate::gpuprof::report::Capture, frame: u64, repeat: u32)
             })
         })
         .collect();
-    rows.sort_by(|a, b| a.begin_us.total_cmp(&b.begin_us).then_with(|| a.queue.cmp(&b.queue)));
+    rows.sort_by(|a, b| {
+        a.begin_us
+            .total_cmp(&b.begin_us)
+            .then_with(|| a.queue.cmp(&b.queue))
+    });
     rows
 }
 
@@ -220,7 +251,13 @@ mod tests {
     use super::*;
     use crate::gpuprof::report::{Capture, Run, Stretch};
 
-    fn stretch(name: &str, scope: Option<&'static str>, pass: Option<&str>, start: u64, end: u64) -> Stretch {
+    fn stretch(
+        name: &str,
+        scope: Option<&'static str>,
+        pass: Option<&str>,
+        start: u64,
+        end: u64,
+    ) -> Stretch {
         Stretch {
             name: name.into(),
             kind: None,
@@ -260,9 +297,18 @@ mod tests {
             },
         ];
         let text = format!("{HEADER}\n{}", csv(&rows));
-        assert!(text.contains(",\"Frame/Shadows, cascades\",\"ps 0123 \"\"tex\"\"\",12,0.000,1500.250,1.5003\n"), "{text}");
+        assert!(
+            text.contains(
+                ",\"Frame/Shadows, cascades\",\"ps 0123 \"\"tex\"\"\",12,0.000,1500.250,1.5003\n"
+            ),
+            "{text}"
+        );
         assert_eq!(parse(&text).unwrap(), rows);
-        assert_eq!(parse(&text.replace('\n', "\r\n")).unwrap().len(), 2, "CRLF too");
+        assert_eq!(
+            parse(&text.replace('\n', "\r\n")).unwrap().len(),
+            2,
+            "CRLF too"
+        );
     }
 
     #[test]
@@ -302,7 +348,15 @@ mod tests {
         let rows = rows(&c, 3, 0);
         let got: Vec<(&str, &str, &str, f64, f64)> = rows
             .iter()
-            .map(|r| (r.queue.as_str(), r.pass.as_str(), r.name.as_str(), r.begin_us, r.end_us))
+            .map(|r| {
+                (
+                    r.queue.as_str(),
+                    r.pass.as_str(),
+                    r.name.as_str(),
+                    r.begin_us,
+                    r.end_us,
+                )
+            })
             .collect();
         assert_eq!(
             got,
@@ -312,15 +366,26 @@ mod tests {
                 ("compute", "Frame/Lighting", "cs a", 2000.0, 3000.0),
             ]
         );
-        assert!(rows.iter().all(|r| r.frame == 3 && r.repeat == 0 && r.calls == 3));
+        assert!(
+            rows.iter()
+                .all(|r| r.frame == 3 && r.repeat == 0 && r.calls == 3)
+        );
     }
 
     #[test]
     fn an_uncalibrated_capture_counts_each_queue_from_its_first() {
         let c = Capture {
             runs: vec![
-                Run { queue: 0, list: "a", stretches: vec![stretch("x", None, None, 5000, 6000)] },
-                Run { queue: 1, list: "b", stretches: vec![stretch("y", None, None, 90_000, 91_000)] },
+                Run {
+                    queue: 0,
+                    list: "a",
+                    stretches: vec![stretch("x", None, None, 5000, 6000)],
+                },
+                Run {
+                    queue: 1,
+                    list: "b",
+                    stretches: vec![stretch("y", None, None, 90_000, 91_000)],
+                },
             ],
             hz: [1_000_000, 1_000_000],
             ..Default::default()

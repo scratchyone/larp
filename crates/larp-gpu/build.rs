@@ -13,7 +13,12 @@ fn main() {
         return;
     }
     let mut build = cc::Build::new();
-    build.cpp(true).std("c++17").include("d3d12ma").file("d3d12ma/D3D12MemAlloc.cpp").file("d3d12ma/shim.cpp");
+    build
+        .cpp(true)
+        .std("c++17")
+        .include("d3d12ma")
+        .file("d3d12ma/D3D12MemAlloc.cpp")
+        .file("d3d12ma/shim.cpp");
     // The tests' helpers (`test-shim`: on for this crate's tests only, see Cargo.toml).
     if std::env::var_os("CARGO_FEATURE_TEST_SHIM").is_some() {
         build.file("d3d12ma/test_shim.cpp");

@@ -97,8 +97,15 @@ pub(super) fn native_windows_dir(root: &Path, identity: WindowsIdentity) -> Path
     // Blobs made with the samplers in the order of the cache's list, named
     // without their places (`super::samplers::listed_at`), apart from those
     // named with the title's places.
-    let mode = if super::samplers::listed_at(root) { format!("{mode}-so1") } else { mode.to_owned() };
-    root.join(format!("blobs-windows-v1-{adapter}-{:016x}-{mode}", identity.driver))
+    let mode = if super::samplers::listed_at(root) {
+        format!("{mode}-so1")
+    } else {
+        mode.to_owned()
+    };
+    root.join(format!(
+        "blobs-windows-v1-{adapter}-{:016x}-{mode}",
+        identity.driver
+    ))
 }
 
 /// The native Windows scoped directory for pipeline libraries, when blobs are
@@ -172,7 +179,13 @@ fn retained_cap(value: Option<&str>) -> u64 {
 
 fn retained_cap_now() -> u64 {
     static CAP: OnceLock<u64> = OnceLock::new();
-    *CAP.get_or_init(|| retained_cap(std::env::var("LARP_PIPELINE_BLOBS_MEMORY_MB").ok().as_deref()))
+    *CAP.get_or_init(|| {
+        retained_cap(
+            std::env::var("LARP_PIPELINE_BLOBS_MEMORY_MB")
+                .ok()
+                .as_deref(),
+        )
+    })
 }
 
 /// Retains `blob` under `name` in `map` for this process, the oldest
@@ -180,7 +193,13 @@ fn retained_cap_now() -> u64 {
 /// `name` (a refused blob replaced) leaves first, so each name is counted
 /// once. A blob larger than `cap` is not retained (and with `cap` 0 none
 /// is): it is made again when asked for.
-fn retain(map: &mut HashMap<String, Arc<[u8]>>, retained: &mut Retained, name: &str, blob: Arc<[u8]>, cap: u64) {
+fn retain(
+    map: &mut HashMap<String, Arc<[u8]>>,
+    retained: &mut Retained,
+    name: &str,
+    blob: Arc<[u8]>,
+    cap: u64,
+) {
     if map.remove(name).is_some()
         && let Some(at) = retained.order.iter().position(|(n, _)| n == name)
         && let Some((_, len)) = retained.order.remove(at)
@@ -195,14 +214,18 @@ fn retain(map: &mut HashMap<String, Arc<[u8]>>, retained: &mut Retained, name: &
     retained.order.push_back((name.to_owned(), len));
     retained.bytes += len as u64;
     while retained.bytes > cap {
-        let Some((oldest, len)) = retained.order.pop_front() else { break };
+        let Some((oldest, len)) = retained.order.pop_front() else {
+            break;
+        };
         map.remove(&oldest);
         retained.bytes -= len as u64;
     }
 }
 
 fn is_lower_hex(s: &str, expected_len: usize) -> bool {
-    s.len() == expected_len && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    s.len() == expected_len
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 pub(super) fn parse_hex_key_16(name: &str) -> Option<[u8; 16]> {
@@ -252,7 +275,10 @@ fn scan_known_on_disk(dir: &Path) -> HashSet<[u8; 16]> {
             if !is_lower_hex(rest, 30) {
                 continue;
             }
-            if !file.metadata().is_ok_and(|m| m.is_file() && m.len() > HEADER as u64) {
+            if !file
+                .metadata()
+                .is_ok_and(|m| m.is_file() && m.len() > HEADER as u64)
+            {
                 continue;
             }
             let mut full = [0u8; 32];
@@ -273,10 +299,19 @@ impl Store {
             Scope::NativeWindows(Some(identity)) => Some(native_windows_dir(root, identity)),
             Scope::NativeWindows(None) => None,
             Scope::Wine { pix: true, .. } => Some(root.join("blobs-pix")),
-            Scope::Wine { pix: false, vkd3d: Some(host) } => Some(root.join(format!("blobs-{host}"))),
-            Scope::Wine { pix: false, vkd3d: None } => Some(root.join("blobs")),
+            Scope::Wine {
+                pix: false,
+                vkd3d: Some(host),
+            } => Some(root.join(format!("blobs-{host}"))),
+            Scope::Wine {
+                pix: false,
+                vkd3d: None,
+            } => Some(root.join("blobs")),
         };
-        let known_on_disk = entries.as_deref().map(scan_known_on_disk).unwrap_or_default();
+        let known_on_disk = entries
+            .as_deref()
+            .map(scan_known_on_disk)
+            .unwrap_or_default();
         Self {
             entries,
             pending: Arc::default(),
@@ -297,7 +332,11 @@ impl Store {
 
     pub(super) fn on_disk(&self, name: &str) -> bool {
         if self.pending_len.load(Relaxed) > 0
-            && self.pending.lock().unwrap_or_else(|e| e.into_inner()).contains_key(name)
+            && self
+                .pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(name)
         {
             return true;
         }
@@ -316,7 +355,11 @@ pub(super) fn store() -> Option<&'static Store> {
     if !blobs_on() {
         return None;
     }
-    let native = if crate::host::on_wine() { None } else { Some(WINDOWS_IDENTITY.get()?) };
+    let native = if crate::host::on_wine() {
+        None
+    } else {
+        Some(WINDOWS_IDENTITY.get()?)
+    };
     Some(STORE.get_or_init(|| {
         let scope = match native {
             Some(identity) => Scope::NativeWindows(*identity),
@@ -347,7 +390,9 @@ pub(super) fn blobs_on() -> bool {
     *ON.get_or_init(|| {
         let on = blobs_switch(std::env::var("LARP_PIPELINE_BLOBS").ok().as_deref());
         if !on {
-            tracing::info!("pipeline blobs: off (LARP_PIPELINE_BLOBS=0), every pipeline is made anew");
+            tracing::info!(
+                "pipeline blobs: off (LARP_PIPELINE_BLOBS=0), every pipeline is made anew"
+            );
         }
         on
     })
@@ -356,7 +401,9 @@ pub(super) fn blobs_on() -> bool {
 /// `LARP_PIPELINE_BLOBS`: `0` or `off` turns the blobs off; unset or any
 /// other value keeps them.
 fn blobs_switch(value: Option<&str>) -> bool {
-    !value.map(str::trim).is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off"))
+    !value
+        .map(str::trim)
+        .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off"))
 }
 
 /// Builds a byte slice from a raw blob pointer/length pair, returning empty on null/zero.
@@ -444,11 +491,15 @@ pub(crate) fn save_created() {
         Some(Ok((new, listed))) if new > 0 => {
             tracing::debug!(new, listed, "pipeline creations: listed for the next start")
         }
-        Some(Err(e)) => tracing::warn!(error = %e, "pipeline creations: the list for the next start is not saved"),
+        Some(Err(e)) => {
+            tracing::warn!(error = %e, "pipeline creations: the list for the next start is not saved")
+        }
         _ => {}
     }
     match super::manifest::flush() {
-        Some(Ok(entries)) => tracing::debug!(entries, "pipeline warm manifest: saved for the next start"),
+        Some(Ok(entries)) => {
+            tracing::debug!(entries, "pipeline warm manifest: saved for the next start")
+        }
         Some(Err(e)) => tracing::warn!(error = %e, "pipeline warm manifest: not saved"),
         None => {}
     }
@@ -488,7 +539,11 @@ pub(crate) fn prepare_host() {
     if config.split([',', ';']).any(|o| o.trim() == APP_CACHE) {
         return;
     }
-    let config = if config.trim().is_empty() { APP_CACHE.to_owned() } else { format!("{config},{APP_CACHE}") };
+    let config = if config.trim().is_empty() {
+        APP_CACHE.to_owned()
+    } else {
+        format!("{config},{APP_CACHE}")
+    };
     // SAFETY: on Windows the standard library sets the variable under its
     // own lock with SetEnvironmentVariableW, which is safe to call while
     // other threads run; nothing holds a pointer into the environment.
@@ -533,10 +588,12 @@ pub(super) fn call(what: &'static str, name: &str) -> Call {
         _ => larp_tracy::location!("pipeline: create"),
     });
     zone.text(format_args!("{label}"));
-    CALLS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push((thread, what, format!("{name} {label}"), since));
+    CALLS.lock().unwrap_or_else(|e| e.into_inner()).push((
+        thread,
+        what,
+        format!("{name} {label}"),
+        since,
+    ));
     Call(thread, since, zone)
 }
 
@@ -574,7 +631,11 @@ pub(crate) fn removal_note() -> String {
 /// description holds.
 pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> String {
     let mut h = blake3::Hasher::new();
-    for part in [kind.as_bytes(), root].into_iter().chain(code.iter().copied()).chain([state.as_bytes()]) {
+    for part in [kind.as_bytes(), root]
+        .into_iter()
+        .chain(code.iter().copied())
+        .chain([state.as_bytes()])
+    {
         h.update(&(part.len() as u64).to_le_bytes());
         h.update(part);
     }
@@ -642,7 +703,10 @@ fn note_last_name(name: &str) {
 /// library (primary or previous), or on disk or queued for the writer
 /// unless a library migrates warm blobs into itself.
 pub(crate) fn warm_passes_over(name: &str, kind: &str) -> bool {
-    let kind_idx = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
+    let kind_idx = KINDS
+        .iter()
+        .position(|&k| k == kind)
+        .unwrap_or(KINDS.len() - 1);
     let library = super::library::backend().is_some();
     warm_passes_over_with(
         kind,
@@ -650,7 +714,10 @@ pub(crate) fn warm_passes_over(name: &str, kind: &str) -> bool {
         super::ram_fix_enabled(),
         library,
         library && super::library::migrate_on_warm(),
-        || parse_hex_key_16(name).is_some_and(|id| super::library::has_stored_in_domain(kind != "compute", &id)),
+        || {
+            parse_hex_key_16(name)
+                .is_some_and(|id| super::library::has_stored_in_domain(kind != "compute", &id))
+        },
         || on_disk(name),
     )
 }
@@ -733,7 +800,10 @@ pub(crate) fn mark_passed_over() {
 /// Returns `true` if `name` is already stored in `.plib` (primary or `.prev`)
 /// or in the legacy `VICBLOB1` store for `kind`.
 pub(crate) fn has_on_disk_or_library(name: &str, kind: &str) -> bool {
-    let kind_idx = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
+    let kind_idx = KINDS
+        .iter()
+        .position(|&k| k == kind)
+        .unwrap_or(KINDS.len() - 1);
     if driver_cache_only(kind_idx) {
         return false;
     }
@@ -753,7 +823,10 @@ pub(crate) fn try_load_cached_only(
     load: LibraryLoad<'_>,
     create_with_blob: impl Fn(&[u8]) -> windows::core::Result<ID3D12PipelineState>,
 ) -> Option<ID3D12PipelineState> {
-    let kind_idx = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
+    let kind_idx = KINDS
+        .iter()
+        .position(|&k| k == kind)
+        .unwrap_or(KINDS.len() - 1);
     if driver_cache_only(kind_idx) {
         return None;
     }
@@ -811,7 +884,10 @@ pub(crate) fn pass_over_if_on_disk(name: &str) -> bool {
 }
 
 pub(crate) fn record_compiled(name: &str, kind: &str, blob: Arc<[u8]>, took: Duration) {
-    let kind_idx = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
+    let kind_idx = KINDS
+        .iter()
+        .position(|&k| k == kind)
+        .unwrap_or(KINDS.len() - 1);
     COUNTS.absent.fetch_add(1, Relaxed);
     COUNTS.without[kind_idx].add(took);
     MADE.fetch_add(1, Relaxed);
@@ -871,11 +947,17 @@ pub(super) enum Found {
 /// The entry named `name`: still in the writer's queue, or on disk.
 pub(super) fn read(store: &Store, name: &str) -> Found {
     if store.pending_len.load(Relaxed) > 0
-        && let Some(blob) = store.pending.lock().unwrap_or_else(|e| e.into_inner()).get(name)
+        && let Some(blob) = store
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(name)
     {
         return Found::Blob(blob.clone());
     }
-    let Some(dir) = &store.entries else { return Found::Absent };
+    let Some(dir) = &store.entries else {
+        return Found::Absent;
+    };
     if !store.known_has(name) {
         return Found::Absent;
     }
@@ -888,9 +970,14 @@ pub(super) fn read(store: &Store, name: &str) -> Found {
         Ok(bytes) => {
             let whole = bytes.len() > HEADER
                 && &bytes[..8] == TAG
-                && u64::from_le_bytes(bytes[8..16].try_into().unwrap_or_default()) == (bytes.len() - HEADER) as u64
+                && u64::from_le_bytes(bytes[8..16].try_into().unwrap_or_default())
+                    == (bytes.len() - HEADER) as u64
                 && bytes[16..HEADER] == blake3::hash(&bytes[HEADER..]).as_bytes()[..16];
-            if whole { Found::Blob(Arc::from(&bytes[HEADER..])) } else { Found::Damaged }
+            if whole {
+                Found::Blob(Arc::from(&bytes[HEADER..]))
+            } else {
+                Found::Damaged
+            }
         }
     };
     COUNTS.read.add(began.elapsed());
@@ -1030,7 +1117,10 @@ pub(crate) fn in_play_counts() -> (InPlay, InPlay) {
         total_ms: timed.0[1].load(Relaxed) as f64 / 1e3,
         longest_ms: timed.0[2].load(Relaxed) as f64 / 1e3,
     };
-    (one(&COUNTS.in_play_from_blob), one(&COUNTS.in_play_compiled))
+    (
+        one(&COUNTS.in_play_from_blob),
+        one(&COUNTS.in_play_compiled),
+    )
 }
 
 /// Blobs the host refused at creation, by result code.
@@ -1058,7 +1148,10 @@ pub(crate) fn pipeline_with_library(
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
     note_last_name(name);
-    let kind_idx = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
+    let kind_idx = KINDS
+        .iter()
+        .position(|&k| k == kind)
+        .unwrap_or(KINDS.len() - 1);
     if !driver_cache_only(kind_idx)
         && let Some(backend) = super::library::backend()
         && let Some(name_id) = parse_hex_key_16(name)
@@ -1076,7 +1169,9 @@ pub(crate) fn pipeline_with_library(
             && store_opt.is_some_and(|s| s.on_disk(name))
         {
             mark_passed_over();
-            return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
+            return Err(windows::core::Error::from(
+                windows::Win32::Foundation::E_ABORT,
+            ));
         }
         let outcome = super::library::execute_with_library(
             backend,
@@ -1092,7 +1187,9 @@ pub(crate) fn pipeline_with_library(
         match outcome {
             super::library::LibraryOutcome::PassedOver => {
                 mark_passed_over();
-                return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
+                return Err(windows::core::Error::from(
+                    windows::Win32::Foundation::E_ABORT,
+                ));
             }
             super::library::LibraryOutcome::LoadedFromLibrary { pso, elapsed } => {
                 HOW.set("library");
@@ -1107,7 +1204,11 @@ pub(crate) fn pipeline_with_library(
                 });
                 return Ok(pso);
             }
-            super::library::LibraryOutcome::MigratedFromBlob { pso, blob_len, elapsed } => {
+            super::library::LibraryOutcome::MigratedFromBlob {
+                pso,
+                blob_len,
+                elapsed,
+            } => {
                 HOW.set("blob->library");
                 COUNTS.with_blob[kind_idx].add(elapsed);
                 COUNTS.blob_bytes[kind_idx].fetch_add(blob_len as u64, Relaxed);
@@ -1198,9 +1299,14 @@ pub(super) fn pipeline_in<T>(
         && store.is_some_and(|store| store.on_disk(name))
     {
         mark_passed_over();
-        return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
+        return Err(windows::core::Error::from(
+            windows::Win32::Foundation::E_ABORT,
+        ));
     }
-    let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
+    let kind = KINDS
+        .iter()
+        .position(|&k| k == kind)
+        .unwrap_or(KINDS.len() - 1);
     if driver_cache_only(kind) && store.is_some_and(|store| store.on_disk(name)) {
         let created = Instant::now();
         let pso = {
@@ -1333,11 +1439,16 @@ const QUEUE_RESUME_BYTES: u64 = 32 * 1024 * 1024;
 /// Publishes the blob for this process and, when scoped, for later runs;
 /// with no folder for them, retained in process within a cap ([`retain`]).
 fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
-    if super::ram_fix_enabled() && store.entries.is_some() && COUNTS.queue_bytes.load(Relaxed) > QUEUE_MAX_BYTES {
+    if super::ram_fix_enabled()
+        && store.entries.is_some()
+        && COUNTS.queue_bytes.load(Relaxed) > QUEUE_MAX_BYTES
+    {
         let (lock, cvar) = &QUEUE_DRAINED;
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         let began = Instant::now();
-        while COUNTS.queue_bytes.load(Relaxed) > QUEUE_RESUME_BYTES && began.elapsed() < Duration::from_secs(5) {
+        while COUNTS.queue_bytes.load(Relaxed) > QUEUE_RESUME_BYTES
+            && began.elapsed() < Duration::from_secs(5)
+        {
             guard = cvar
                 .wait_timeout(guard, Duration::from_millis(50))
                 .unwrap_or_else(|e| e.into_inner())
@@ -1359,7 +1470,9 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
     if let Some(prev) = prev {
         COUNTS.queue_bytes.fetch_sub(prev.len() as u64, Relaxed);
     } else {
-        COUNTS.queue_peak.fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
+        COUNTS
+            .queue_peak
+            .fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
     }
     COUNTS.queue_bytes.fetch_add(bytes, Relaxed);
     if !send(Job::Entry {
@@ -1390,7 +1503,10 @@ pub(crate) fn queue_peak() -> u64 {
 /// Removes a completed job's blob if a later job has not replaced it.
 fn forget(pending: &Pending, pending_len: &AtomicUsize, name: &str, blob: &Arc<[u8]>) {
     let mut pending = pending.lock().unwrap_or_else(|e| e.into_inner());
-    if pending.get(name).is_some_and(|entry| Arc::ptr_eq(entry, blob)) {
+    if pending
+        .get(name)
+        .is_some_and(|entry| Arc::ptr_eq(entry, blob))
+    {
         if let Some(removed) = pending.remove(name) {
             pending_len.fetch_sub(1, Relaxed);
             let bytes = removed.len() as u64;
@@ -1449,9 +1565,13 @@ fn send(job: Job) -> bool {
             }
         }
     });
-    writer
-        .as_ref()
-        .is_some_and(|sender| sender.lock().unwrap_or_else(|e| e.into_inner()).send(job).is_ok())
+    writer.as_ref().is_some_and(|sender| {
+        sender
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .send(job)
+            .is_ok()
+    })
 }
 
 /// Renames `tmp` over `path`, again a few times while another thread
@@ -1517,7 +1637,9 @@ pub(super) fn write_with_index(
                 known.write().unwrap_or_else(|e| e.into_inner()).insert(key);
             }
             COUNTS.written.fetch_add(1, Relaxed);
-            COUNTS.written_bytes.fetch_add((HEADER + blob.len()) as u64, Relaxed);
+            COUNTS
+                .written_bytes
+                .fetch_add((HEADER + blob.len()) as u64, Relaxed);
         }
         Err(e) => {
             let _ = std::fs::remove_file(&tmp);
@@ -1556,7 +1678,11 @@ pub(crate) fn save_soon() {
     let lib_flush_due = super::library::any_periodic_flush_due();
     let rolling_dirty = super::rolling::any_dirty();
     let written = COUNTS.written.load(Relaxed);
-    if !lib_flush_due && !rolling_dirty && !super::created::waiting() && WRITTEN.load(Relaxed) == written {
+    if !lib_flush_due
+        && !rolling_dirty
+        && !super::created::waiting()
+        && WRITTEN.load(Relaxed) == written
+    {
         return;
     }
     LAST.store(now, Relaxed);
@@ -1591,11 +1717,23 @@ fn say(at: &str) {
     let refused = {
         let refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
         let n: u64 = refused.values().sum();
-        let codes: Vec<String> = refused.iter().map(|(code, n)| format!("{n} with {:#x}", *code as u32)).collect();
-        if codes.is_empty() { "0".to_owned() } else { format!("{n} ({})", codes.join(", ")) }
+        let codes: Vec<String> = refused
+            .iter()
+            .map(|(code, n)| format!("{n} with {:#x}", *code as u32))
+            .collect();
+        if codes.is_empty() {
+            "0".to_owned()
+        } else {
+            format!("{n} ({})", codes.join(", "))
+        }
     };
     let by_kind = |timed: &[Timed; 3]| {
-        KINDS.iter().zip(timed).map(|(kind, t)| format!("{kind} {}", t.text())).collect::<Vec<_>>().join("; ")
+        KINDS
+            .iter()
+            .zip(timed)
+            .map(|(kind, t)| format!("{kind} {}", t.text()))
+            .collect::<Vec<_>>()
+            .join("; ")
     };
     let blob_mb = KINDS
         .iter()

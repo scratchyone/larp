@@ -15,7 +15,8 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
 };
 
 #[derive(Default)]
@@ -56,7 +57,12 @@ fn with(resource: usize, desc: &D3D12_RESOURCE_DESC, f: impl FnOnce(&mut Seen, u
     }
     let frame = crate::frame::current();
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    f(seen.get_or_insert_with(HashMap::new).entry(resource).or_default(), frame);
+    f(
+        seen.get_or_insert_with(HashMap::new)
+            .entry(resource)
+            .or_default(),
+        frame,
+    );
 }
 
 /// A draw or dispatch reads texture `resource` (the title's object) through

@@ -13,7 +13,8 @@ const TOP_MOST: usize = 2000;
 /// `LARP_GPU_PROFILE_TOP`: a row count from [`TOP`] to [`TOP_MOST`]
 /// (clamped); unset or not a number keeps [`TOP`].
 fn parse_rows(raw: Option<&str>) -> usize {
-    raw.and_then(|v| v.trim().parse::<usize>().ok()).map_or(TOP, |n| n.clamp(TOP, TOP_MOST))
+    raw.and_then(|v| v.trim().parse::<usize>().ok())
+        .map_or(TOP, |n| n.clamp(TOP, TOP_MOST))
 }
 
 /// Rows each "top" table shows in this run, read once.
@@ -193,12 +194,21 @@ pub(crate) struct Overlap {
 
 /// A queue's stretches as nanoseconds on the CPU's performance counter,
 /// through its calibration pair `(card, cpu)`.
-fn on_cpu_clock(spans: &[(u64, u64)], hz: u64, (card, cpu): (u64, u64), cpu_hz: u64) -> Vec<(i128, i128)> {
+fn on_cpu_clock(
+    spans: &[(u64, u64)],
+    hz: u64,
+    (card, cpu): (u64, u64),
+    cpu_hz: u64,
+) -> Vec<(i128, i128)> {
     let at = |t: u64| {
         (i128::from(cpu) * 1_000_000_000 / i128::from(cpu_hz.max(1)))
             + (i128::from(t) - i128::from(card)) * 1_000_000_000 / i128::from(hz.max(1))
     };
-    spans.iter().filter(|(a, b)| b > a).map(|&(a, b)| (at(a), at(b))).collect()
+    spans
+        .iter()
+        .filter(|(a, b)| b > a)
+        .map(|&(a, b)| (at(a), at(b)))
+        .collect()
 }
 
 /// Sorted, disjoint cover of `spans`.
@@ -234,7 +244,9 @@ pub(crate) fn both_and_either(a: Vec<(i128, i128)>, b: Vec<(i128, i128)>) -> (i1
 /// [`Overlap`] of a capture, where both queues ran lists and were
 /// calibrated (each queue's timestamps count on a clock of its own).
 pub(crate) fn overlap(c: &Capture) -> Option<Overlap> {
-    let [Some(cal0), Some(cal1)] = c.calibration else { return None };
+    let [Some(cal0), Some(cal1)] = c.calibration else {
+        return None;
+    };
     if c.cpu_hz == 0 || c.hz.contains(&0) {
         return None;
     }
@@ -249,7 +261,10 @@ pub(crate) fn overlap(c: &Capture) -> Option<Overlap> {
         on_cpu_clock(&spans(0), c.hz[0], cal0, c.cpu_hz),
         on_cpu_clock(&spans(1), c.hz[1], cal1, c.cpu_hz),
     );
-    Some(Overlap { both_ms: both as f64 / 1e6, either_ms: either as f64 / 1e6 })
+    Some(Overlap {
+        both_ms: both as f64 / 1e6,
+        either_ms: either as f64 / 1e6,
+    })
 }
 
 pub(crate) const QUEUES: [&str; 2] = ["direct", "compute"];
@@ -339,7 +354,11 @@ fn run_edge_label(run: &Run, last: bool) -> String {
     if !run.list.is_empty() {
         return run.list.to_owned();
     }
-    let stretch = if last { run.stretches.last() } else { run.stretches.first() };
+    let stretch = if last {
+        run.stretches.last()
+    } else {
+        run.stretches.first()
+    };
     match stretch {
         Some(st) => st.pass.clone().unwrap_or_else(|| st.name.clone()),
         None => "-".to_owned(),
@@ -561,7 +580,11 @@ pub(crate) fn render(c: &Capture) -> String {
 fn render_rows(c: &Capture, top: usize) -> String {
     let s = sum(c);
     let total = s.measured_ms;
-    let mut o = c.retro.as_ref().map(super::retro::render).unwrap_or_default();
+    let mut o = c
+        .retro
+        .as_ref()
+        .map(super::retro::render)
+        .unwrap_or_default();
     let _ = writeln!(
         o,
         "=== gpu_profile: one-frame GPU timestamp capture (frame {}) ===",
@@ -588,7 +611,10 @@ fn render_rows(c: &Capture, top: usize) -> String {
             let _ = writeln!(o, "queue overlap: none (the compute queue ran no lists)");
         }
         None => {
-            let _ = writeln!(o, "queue overlap: unknown (no clock calibration of both queues)");
+            let _ = writeln!(
+                o,
+                "queue overlap: unknown (no clock calibration of both queues)"
+            );
         }
     }
     let _ = writeln!(
@@ -745,7 +771,11 @@ fn render_rows(c: &Capture, top: usize) -> String {
 const BY_CALLS: usize = 15;
 
 fn compute_by_calls(o: &mut String, s: &Sums) {
-    let mut by_calls: Vec<&PipelineRow> = s.pipelines.iter().filter(|r| r.kind == Some(Kind::Compute)).collect();
+    let mut by_calls: Vec<&PipelineRow> = s
+        .pipelines
+        .iter()
+        .filter(|r| r.kind == Some(Kind::Compute))
+        .collect();
     if by_calls.is_empty() {
         return;
     }
@@ -757,10 +787,22 @@ fn compute_by_calls(o: &mut String, s: &Sums) {
         "-- Top {BY_CALLS} compute pipelines by dispatch count ({all} dispatches across {} compute pipelines) --",
         by_calls.len()
     );
-    let _ = writeln!(o, "{:>3} {:>7} {:>6} {:>6} {:>10} {:>10}  programs", "#", "calls", "%", "runs", "total ms", "avg us");
+    let _ = writeln!(
+        o,
+        "{:>3} {:>7} {:>6} {:>6} {:>10} {:>10}  programs",
+        "#", "calls", "%", "runs", "total ms", "avg us"
+    );
     for (i, r) in by_calls.iter().take(BY_CALLS).enumerate() {
-        let avg = if r.calls > 0 { r.ms * 1e3 / r.calls as f64 } else { 0.0 };
-        let share = if all > 0 { r.calls as f64 * 100.0 / all as f64 } else { 0.0 };
+        let avg = if r.calls > 0 {
+            r.ms * 1e3 / r.calls as f64
+        } else {
+            0.0
+        };
+        let share = if all > 0 {
+            r.calls as f64 * 100.0 / all as f64
+        } else {
+            0.0
+        };
         let _ = writeln!(
             o,
             "{:>3} {:>7} {:>5.1}% {:>6} {:>10.3} {:>10.2}  {}",
@@ -781,9 +823,18 @@ mod tests {
 
     #[test]
     fn the_titles_work_after_its_upscaler_is_not_counted_as_dlss() {
-        assert_eq!(Category::of(None, crate::cardzones::AFTER_UPSCALER), Category::Other);
-        assert_eq!(Category::of(None, "layer: upscaler (DLSS-RR)"), Category::Upscale);
-        assert_eq!(Category::of(None, crate::dlss::CARD_UPSCALING), Category::Upscale);
+        assert_eq!(
+            Category::of(None, crate::cardzones::AFTER_UPSCALER),
+            Category::Other
+        );
+        assert_eq!(
+            Category::of(None, "layer: upscaler (DLSS-RR)"),
+            Category::Upscale
+        );
+        assert_eq!(
+            Category::of(None, crate::dlss::CARD_UPSCALING),
+            Category::Upscale
+        );
     }
 
     fn draw(pass: &str, ps: &str, calls: u32, start: u64, end: u64) -> Stretch {
@@ -1058,8 +1109,18 @@ mod tests {
             stretches.push(dispatch("tiny", 25, at, at + 25));
         }
         stretches.push(dispatch("mid", 7, 20_000, 20_070));
-        stretches.push(draw("draws 1920x1080, 1 target", "p1", 5_000, 30_000, 31_000));
-        let text = render(&capture(vec![Run { queue: 0, list: "title", stretches }]));
+        stretches.push(draw(
+            "draws 1920x1080, 1 target",
+            "p1",
+            5_000,
+            30_000,
+            31_000,
+        ));
+        let text = render(&capture(vec![Run {
+            queue: 0,
+            list: "title",
+            stretches,
+        }]));
         let rows: Vec<&str> = text
             .lines()
             .skip_while(|l| !l.starts_with("-- Top 15 compute pipelines by dispatch count"))
@@ -1070,7 +1131,14 @@ mod tests {
             "{text}"
         );
         assert_eq!(rows.len(), 2 + 3, "{text}");
-        assert!(rows[2].contains("1000") && rows[2].contains("99.2%") && rows[2].contains(" 40 ") && rows[2].ends_with("cs tiny"), "{}", rows[2]);
+        assert!(
+            rows[2].contains("1000")
+                && rows[2].contains("99.2%")
+                && rows[2].contains(" 40 ")
+                && rows[2].ends_with("cs tiny"),
+            "{}",
+            rows[2]
+        );
         assert!(rows[2].contains("1.00"), "{}", rows[2]);
         assert!(rows[3].contains("cs mid"), "{}", rows[3]);
         assert!(rows[4].contains("cs heavy"), "{}", rows[4]);
@@ -1110,7 +1178,9 @@ mod tests {
         assert_eq!(s.gaps[0].after, "list-b");
         assert!((s.gaps[0].ms - 3.0).abs() < 1e-6);
         let text = render(&c);
-        assert!(text.contains("-- Top 15 inter-list GPU gaps (direct total 4.000 ms across 2 gaps"));
+        assert!(
+            text.contains("-- Top 15 inter-list GPU gaps (direct total 4.000 ms across 2 gaps")
+        );
         assert!(text.contains("list-a"));
         assert!(text.contains("list-b"));
     }
@@ -1120,8 +1190,16 @@ mod tests {
         // Direct 0..10 ms; compute 5..15 ms but its counter runs 3,000
         // ticks ahead of the direct queue's, at 2 MHz instead of 1 MHz.
         let mut c = capture(vec![
-            Run { queue: 0, list: "g", stretches: vec![draw("pass", "p1", 1, 0, 10_000)] },
-            Run { queue: 1, list: "c", stretches: vec![dispatch("cs", 1, 16_000, 36_000)] },
+            Run {
+                queue: 0,
+                list: "g",
+                stretches: vec![draw("pass", "p1", 1, 0, 10_000)],
+            },
+            Run {
+                queue: 1,
+                list: "c",
+                stretches: vec![dispatch("cs", 1, 16_000, 36_000)],
+            },
         ]);
         c.hz = [1_000_000, 2_000_000];
         // Both counters read at CPU tick 0 (10 MHz): direct 0, compute 6,000.
@@ -1132,7 +1210,10 @@ mod tests {
         assert!((v.either_ms - 15.0).abs() < 1e-9, "{v:?}");
         let text = render(&c);
         assert!(text.contains("queue overlap: 5.000 ms with both queues running lists (50% of the compute queue's busy time)"), "{text}");
-        assert!(text.contains("15.000 ms with either; 5.000 ms of the two queues' busy time saved"), "{text}");
+        assert!(
+            text.contains("15.000 ms with either; 5.000 ms of the two queues' busy time saved"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -1142,12 +1223,22 @@ mod tests {
         // a covers 0..12, 20..30; b 8..22, 25..26, 40..41.
         assert_eq!(both_and_either(a, b), (4 + 2 + 1, 12 + 10 + 14 + 1 + 1 - 7));
         assert_eq!(both_and_either(vec![], vec![(1, 2)]), (0, 1));
-        let mut c = capture(vec![Run { queue: 0, list: "g", stretches: vec![draw("pass", "p1", 1, 0, 10)] }]);
+        let mut c = capture(vec![Run {
+            queue: 0,
+            list: "g",
+            stretches: vec![draw("pass", "p1", 1, 0, 10)],
+        }]);
         assert_eq!(overlap(&c), None);
         assert!(render(&c).contains("queue overlap: unknown"));
         c.calibration = [Some((0, 0)); 2];
         c.cpu_hz = 1_000_000;
-        assert_eq!(overlap(&c), Some(Overlap { both_ms: 0.0, either_ms: 0.01 }));
+        assert_eq!(
+            overlap(&c),
+            Some(Overlap {
+                both_ms: 0.0,
+                either_ms: 0.01
+            })
+        );
         assert!(render(&c).contains("queue overlap: none (the compute queue ran no lists)"));
     }
 }

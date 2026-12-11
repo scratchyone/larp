@@ -649,7 +649,10 @@ mod tests {
             "{text}"
         );
         let calm = ring.iter().next().copied().unwrap();
-        assert_eq!((calm.title_waits, calm.title_wait_us, calm.title_sleeps), (0, 0, 0));
+        assert_eq!(
+            (calm.title_waits, calm.title_wait_us, calm.title_sleeps),
+            (0, 0, 0)
+        );
     }
 
     #[test]
@@ -663,7 +666,11 @@ mod tests {
         })
         .join()
         .unwrap();
-        assert!(std::thread::spawn(on_submitting_thread).join().is_ok_and(|on| !on));
+        assert!(
+            std::thread::spawn(on_submitting_thread)
+                .join()
+                .is_ok_and(|on| !on)
+        );
     }
 
     #[test]

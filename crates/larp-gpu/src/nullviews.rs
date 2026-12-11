@@ -91,7 +91,8 @@ const PATH_NAMES: [&str; PATHS] = [
     "root views",
 ];
 /// Buffer views made null since the last line, by path and why.
-static MADE_NULL: [[AtomicU64; REASONS]; PATHS] = [const { [const { AtomicU64::new(0) }; REASONS] }; PATHS];
+static MADE_NULL: [[AtomicU64; REASONS]; PATHS] =
+    [const { [const { AtomicU64::new(0) }; REASONS] }; PATHS];
 
 thread_local! {
     /// Why the last placed texture view this thread made reads nothing.
@@ -154,7 +155,10 @@ pub(crate) fn buffer_why(why: u8) -> u8 {
 
 /// The words for why `why` ([`NO_ENTRY`] and the others).
 pub(crate) fn name(why: u8) -> &'static str {
-    NAMES.get(usize::from(why)).copied().unwrap_or("an unknown reason")
+    NAMES
+        .get(usize::from(why))
+        .copied()
+        .unwrap_or("an unknown reason")
 }
 
 /// The stage bind about to make its tables.
@@ -185,7 +189,12 @@ pub(crate) fn note(why: u8, slot: u8, offset: u32, view: &View) {
     }
     STAGE.with_borrow_mut(|s| {
         if s.len() < 64 {
-            s.push(Seen { why, slot, offset, view: view.clone() });
+            s.push(Seen {
+                why,
+                slot,
+                offset,
+                view: view.clone(),
+            });
         }
     });
 }
@@ -225,7 +234,8 @@ pub(crate) const MADE_AS_FLOAT: usize = 2;
 /// likewise; a structured view left structured as its bytes do not start
 /// on 16 ([`MISMATCH`]; none is, any start on 4 is made raw); one left
 /// structured for its stride or size; a typed view.
-pub(crate) static BUFFER_HOW: [[AtomicU64; HOWS]; 2] = [const { [const { AtomicU64::new(0) }; HOWS] }; 2];
+pub(crate) static BUFFER_HOW: [[AtomicU64; HOWS]; 2] =
+    [const { [const { AtomicU64::new(0) }; HOWS] }; 2];
 /// The first of four, by shift / 4.
 pub(crate) const HOW_STRUCTURED_RAW: usize = 0;
 /// The first of four, by shift / 4.
@@ -257,8 +267,9 @@ pub(crate) fn root_made(stage: &str, hash: &str) {
         return;
     }
     let mut t = ROOT_TOTALS.lock().unwrap_or_else(|e| e.into_inner());
-    t.get_or_insert_with(HashMap::new).entry(format!("{stage} {hash}")).or_default()
-        [usize::from(why).min(REASONS - 1)] += 1;
+    t.get_or_insert_with(HashMap::new)
+        .entry(format!("{stage} {hash}"))
+        .or_default()[usize::from(why).min(REASONS - 1)] += 1;
 }
 /// Stage binds counted, for the line's denominator.
 static BINDS: AtomicU64 = AtomicU64::new(0);
@@ -270,7 +281,9 @@ pub(crate) fn end(stage: &str, hash: &str) {
     let mismatched = MISMATCH_STAGE.replace(0);
     if mismatched > 0 {
         let mut t = MISMATCH_TOTALS.lock().unwrap_or_else(|e| e.into_inner());
-        *t.get_or_insert_with(HashMap::new).entry(format!("{stage} {hash}")).or_default() += mismatched;
+        *t.get_or_insert_with(HashMap::new)
+            .entry(format!("{stage} {hash}"))
+            .or_default() += mismatched;
     }
     let buffers = BUFFER_STAGE.with_borrow_mut(std::mem::take);
     if !buffers.is_empty() {
@@ -304,7 +317,10 @@ pub(crate) fn end(stage: &str, hash: &str) {
         counts[why] += 1;
         any[why] = true;
     }
-    for (why, s) in seen.iter().map(|s| (usize::from(s.why).min(REASONS - 1), s)) {
+    for (why, s) in seen
+        .iter()
+        .map(|s| (usize::from(s.why).min(REASONS - 1), s))
+    {
         t.entries[why] += 1;
         let each = t.logged_by.entry(program.clone()).or_default();
         if t.logged < LOGGED && *each < LOGGED_EACH {
@@ -338,7 +354,9 @@ pub(crate) fn line(frames: f64) {
         (
             std::mem::take(&mut t.entries),
             std::mem::take(&mut t.binds),
-            std::mem::take(&mut t.programs).into_iter().collect::<Vec<_>>(),
+            std::mem::take(&mut t.programs)
+                .into_iter()
+                .collect::<Vec<_>>(),
         )
     };
     let by_why = |n: &[u64; REASONS], per: f64| -> String {
@@ -348,7 +366,12 @@ pub(crate) fn line(frames: f64) {
             .collect::<Vec<_>>()
             .join(", ")
     };
-    programs.sort_unstable_by(|a, b| b.1.iter().sum::<u64>().cmp(&a.1.iter().sum::<u64>()).then_with(|| a.0.cmp(&b.0)));
+    programs.sort_unstable_by(|a, b| {
+        b.1.iter()
+            .sum::<u64>()
+            .cmp(&a.1.iter().sum::<u64>())
+            .then_with(|| a.0.cmp(&b.0))
+    });
     let top: Vec<String> = programs
         .iter()
         .take(16)
@@ -368,16 +391,25 @@ pub(crate) fn line(frames: f64) {
         (
             std::mem::take(&mut t.entries),
             std::mem::take(&mut t.binds),
-            std::mem::take(&mut t.programs).into_iter().collect::<Vec<_>>(),
+            std::mem::take(&mut t.programs)
+                .into_iter()
+                .collect::<Vec<_>>(),
         )
     };
-    programs.sort_unstable_by(|a, b| b.1.iter().sum::<u64>().cmp(&a.1.iter().sum::<u64>()).then_with(|| a.0.cmp(&b.0)));
+    programs.sort_unstable_by(|a, b| {
+        b.1.iter()
+            .sum::<u64>()
+            .cmp(&a.1.iter().sum::<u64>())
+            .then_with(|| a.0.cmp(&b.0))
+    });
     let top: Vec<String> = programs
         .iter()
         .take(16)
         .map(|(p, n)| format!("{p}: {}", by_why(n, frames)))
         .collect();
-    let made = BUFFER_MADE.each_ref().map(|n| n.swap(0, Relaxed) as f64 / frames);
+    let made = BUFFER_MADE
+        .each_ref()
+        .map(|n| n.swap(0, Relaxed) as f64 / frames);
     tracing::debug!(
         "  buffer views stages read as null, per frame: entries by why [{}]; stage binds with one, by why [{}]; by \
          program, most first ({} programs) [{}]; typed views not on an element of their copy made on a buffer on its \
@@ -410,7 +442,13 @@ pub(crate) fn line(frames: f64) {
     );
     let how = |unordered: usize| -> String {
         (0..HOWS)
-            .map(|i| format!("{} {:.1}", HOW_NAMES[i], BUFFER_HOW[unordered][i].swap(0, Relaxed) as f64 / frames))
+            .map(|i| {
+                format!(
+                    "{} {:.1}",
+                    HOW_NAMES[i],
+                    BUFFER_HOW[unordered][i].swap(0, Relaxed) as f64 / frames
+                )
+            })
             .collect::<Vec<_>>()
             .join(", ")
     };
@@ -425,7 +463,12 @@ pub(crate) fn line(frames: f64) {
         let mut t = ROOT_TOTALS.lock().unwrap_or_else(|e| e.into_inner());
         t.get_or_insert_with(HashMap::new).drain().collect()
     };
-    roots.sort_unstable_by(|a, b| b.1.iter().sum::<u64>().cmp(&a.1.iter().sum::<u64>()).then_with(|| a.0.cmp(&b.0)));
+    roots.sort_unstable_by(|a, b| {
+        b.1.iter()
+            .sum::<u64>()
+            .cmp(&a.1.iter().sum::<u64>())
+            .then_with(|| a.0.cmp(&b.0))
+    });
     let top: Vec<String> = roots
         .iter()
         .take(16)

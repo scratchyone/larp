@@ -147,7 +147,9 @@ pub fn prepare(library: ffx::Library) -> Result<String, String> {
         .get_or_init(|| {
             let line = ffx::prepare(library)?;
             if ffx::versions(library, ffx::CREATE_UPSCALE).is_empty() {
-                return Err(format!("the FidelityFX runtime offers no upscaler on this device ({line})"));
+                return Err(format!(
+                    "the FidelityFX runtime offers no upscaler on this device ({line})"
+                ));
             }
             Ok(line)
         })
@@ -165,9 +167,19 @@ static RUNNING: [Mutex<Option<String>>; 2] = [const { Mutex::new(None) }; 2];
 /// The version that answers: the one the last context made runs, else the
 /// newest the runtime offers (the one it picks).
 pub fn version(library: ffx::Library) -> Option<String> {
-    let running = RUNNING[library as usize].lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let running = RUNNING[library as usize]
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     running.or_else(|| {
-        if ready(library) { ffx::versions(library, ffx::CREATE_UPSCALE).into_iter().next().map(|v| v.1) } else { None }
+        if ready(library) {
+            ffx::versions(library, ffx::CREATE_UPSCALE)
+                .into_iter()
+                .next()
+                .map(|v| v.1)
+        } else {
+            None
+        }
     })
 }
 
@@ -189,12 +201,18 @@ unsafe impl Sync for Runtime {}
 
 impl Drop for Runtime {
     fn drop(&mut self) {
-        let Some(api) = ffx::api(self.library) else { return };
+        let Some(api) = ffx::api(self.library) else {
+            return;
+        };
         let context = self.context.get_mut().unwrap_or_else(|e| e.into_inner());
         // SAFETY: a context the runtime made, used by nothing still to run.
         let result = unsafe { (api.destroy)(context, std::ptr::null()) };
         if result != ffx::OK {
-            tracing::warn!(result, upscaler = self.library.name(), "upscaler: a FidelityFX context could not be destroyed");
+            tracing::warn!(
+                result,
+                upscaler = self.library.name(),
+                "upscaler: a FidelityFX context could not be destroyed"
+            );
         }
         DESTROYED.fetch_add(1, Relaxed);
     }
@@ -229,7 +247,11 @@ unsafe extern "C" fn message(kind: u32, text: *const u16) {
     // SAFETY: `len` characters, read above.
     let text = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text, len) });
     let kind = if kind == 0 { "error" } else { "warning" };
-    tracing::warn!(kind, "upscaler: the FidelityFX runtime says: {}", text.trim_end());
+    tracing::warn!(
+        kind,
+        "upscaler: the FidelityFX runtime says: {}",
+        text.trim_end()
+    );
 }
 
 /// The version description in the chain of the title's creation, if it has
@@ -270,17 +292,34 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
             "{name}: the title's upscaler context was not made: {why}; its dispatches record nothing and the output \
              keeps what it had"
         );
-        (Context { runtime: None }, if result == ffx::OK { ffx::ERROR } else { result })
+        (
+            Context { runtime: None },
+            if result == ffx::OK {
+                ffx::ERROR
+            } else {
+                result
+            },
+        )
     };
-    let Some(api) = ffx::api(library) else { return refused("no FidelityFX runtime", ffx::ERROR) };
-    let Some(mut backend) = ffx::backend() else { return refused("no host device", ffx::ERROR) };
+    let Some(api) = ffx::api(library) else {
+        return refused("no FidelityFX runtime", ffx::ERROR);
+    };
+    let Some(mut backend) = ffx::backend() else {
+        return refused("no host device", ffx::ERROR);
+    };
     let version = title_version(desc);
-    let mut version_desc = UpscaleVersion { header: Header::new(ffx::CREATE_UPSCALE_VERSION), version: version.unwrap_or(0) };
+    let mut version_desc = UpscaleVersion {
+        header: Header::new(ffx::CREATE_UPSCALE_VERSION),
+        version: version.unwrap_or(0),
+    };
     if version.is_some() {
         backend.header.next = &mut version_desc.header;
     }
     let mut create = CreateUpscale {
-        header: Header { kind: ffx::CREATE_UPSCALE, next: &mut backend.header },
+        header: Header {
+            kind: ffx::CREATE_UPSCALE,
+            next: &mut backend.header,
+        },
         flags: if library == ffx::Library::Amd && without_auto_exposure() {
             title.flags & !AUTO_EXPOSURE
         } else {
@@ -319,12 +358,27 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
         },
         max_render = format_args!("{}x{}", title.max_render[0], title.max_render[1]),
         max_upscale = format_args!("{}x{}", title.max_upscale[0], title.max_upscale[1]),
-        headers = version.map_or("none".to_owned(), |v| format!("{}.{}.{}", v >> 22, (v >> 12) & 0x3FF, v & 0xFFF)),
+        headers = version.map_or("none".to_owned(), |v| format!(
+            "{}.{}.{}",
+            v >> 22,
+            (v >> 12) & 0x3FF,
+            v & 0xFFF
+        )),
         runs = running.as_deref().unwrap_or("?"),
         "{name}: the title's upscaler context made"
     );
-    *RUNNING[library as usize].lock().unwrap_or_else(|e| e.into_inner()) = running;
-    (Context { runtime: Some(Arc::new(Runtime { library, context: Mutex::new(context) })) }, ffx::OK)
+    *RUNNING[library as usize]
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = running;
+    (
+        Context {
+            runtime: Some(Arc::new(Runtime {
+                library,
+                context: Mutex::new(context),
+            })),
+        },
+        ffx::OK,
+    )
 }
 
 /// `ffxQuery` on an FSR context: the jitter phase count, jitter offset and
@@ -345,7 +399,9 @@ pub(crate) fn query(ctx: &Context, desc: *mut u8) -> Option<u32> {
     };
     let mut copy = [0u64; 5];
     // SAFETY: the title's description of `size` bytes, into ours of 40.
-    unsafe { std::ptr::copy_nonoverlapping(desc.cast_const(), copy.as_mut_ptr().cast::<u8>(), size) };
+    unsafe {
+        std::ptr::copy_nonoverlapping(desc.cast_const(), copy.as_mut_ptr().cast::<u8>(), size)
+    };
     copy[1] = 0;
     let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: the runtime's context and a description of the type it names.
@@ -358,15 +414,17 @@ fn legacy_state(state: u32) -> u32 {
     const MAP: [(u32, u32); 9] = [
         (ffx::STATE_UNORDERED_ACCESS, 0x8),
         (ffx::STATE_COMPUTE_READ, 0x40),
-        (1 << 3, 0x80),   // pixel read
-        (1 << 4, 0x800),  // copy source
-        (1 << 5, 0x400),  // copy destination
-        (1 << 6, 0x200),  // indirect argument
-        (1 << 8, 0x4),    // render target
-        (1 << 9, 0x10),   // depth attachment
-        (1 << 0, 0),      // common
+        (1 << 3, 0x80),  // pixel read
+        (1 << 4, 0x800), // copy source
+        (1 << 5, 0x400), // copy destination
+        (1 << 6, 0x200), // indirect argument
+        (1 << 8, 0x4),   // render target
+        (1 << 9, 0x10),  // depth attachment
+        (1 << 0, 0),     // common
     ];
-    MAP.iter().filter(|(bit, _)| state & bit != 0).fold(0, |s, (_, legacy)| s | legacy)
+    MAP.iter()
+        .filter(|(bit, _)| state & bit != 0)
+        .fold(0, |s, (_, legacy)| s | legacy)
 }
 
 fn once_failed(what: &str, result: u32) {
@@ -403,7 +461,9 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         SKIPPED.fetch_add(1, Relaxed);
         return ffx::ERROR;
     };
-    let Some(api) = ffx::api(runtime.library) else { return ffx::ERROR };
+    let Some(api) = ffx::api(runtime.library) else {
+        return ffx::ERROR;
+    };
     let mut code = ffx::ERROR;
     let mut ran = false;
     crate::list::with_state_foreign(title_list, |list, state| {
@@ -415,11 +475,23 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         let named = title.resources.map(|r| r.resource as This);
         // Each resource stated as the title states it, where that holds
         // the runtime's use; else moved for the dispatch (module comment).
-        let needs = |i: usize| if i == OUTPUT { ffx::STATE_UNORDERED_ACCESS } else { ffx::STATE_COMPUTE_READ };
+        let needs = |i: usize| {
+            if i == OUTPUT {
+                ffx::STATE_UNORDERED_ACCESS
+            } else {
+                ffx::STATE_COMPUTE_READ
+            }
+        };
         let moved: Vec<(usize, u32, u32)> = (0..7)
             .filter(|&i| !named[i].is_null() && crate::resource::host_side(named[i]).is_some())
             .filter(|&i| title.resources[i].state & needs(i) == 0)
-            .map(|i| (i, legacy_state(title.resources[i].state), legacy_state(needs(i))))
+            .map(|i| {
+                (
+                    i,
+                    legacy_state(title.resources[i].state),
+                    legacy_state(needs(i)),
+                )
+            })
             .collect();
         let transitions = |back: bool| -> Vec<crate::barriers::Transition> {
             moved
@@ -439,14 +511,22 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 _ => crate::dlss::input_resource(list, named[i]),
             })
             .collect();
-        let missing: Vec<usize> = REQUIRED.into_iter().chain([OUTPUT]).filter(|&i| host[i].is_none()).collect();
+        let missing: Vec<usize> = REQUIRED
+            .into_iter()
+            .chain([OUTPUT])
+            .filter(|&i| host[i].is_none())
+            .collect();
         let mut result = None;
         if missing.is_empty() {
             let mut d = title;
             d.header.next = std::ptr::null_mut();
             d.command_list = list.list.as_raw();
             for (i, resource) in d.resources.iter_mut().enumerate() {
-                let stated = if moved.iter().any(|m| m.0 == i) { needs(i) } else { title.resources[i].state };
+                let stated = if moved.iter().any(|m| m.0 == i) {
+                    needs(i)
+                } else {
+                    title.resources[i].state
+                };
                 *resource = match host[i] {
                     Some(h) => ffx::resource(h, stated),
                     None => ffx::Resource::NONE,
@@ -532,7 +612,6 @@ pub(crate) fn report(frames: f64) -> String {
         REFUSED.load(Relaxed),
     )
 }
-
 
 #[cfg(test)]
 mod tests {

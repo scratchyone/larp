@@ -35,7 +35,9 @@ const PATIENCE: Duration = Duration::from_secs(5);
 /// `LARP_REPLAY_CARD=1`.
 fn card_hashes() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !super::replaying() || std::env::var("LARP_REPLAY_CARD").is_ok_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        !super::replaying() || std::env::var("LARP_REPLAY_CARD").is_ok_and(|v| v == "1")
+    })
 }
 
 /// How long a frame's end waits for its lists' times. The title records a
@@ -45,7 +47,10 @@ fn card_hashes() -> bool {
 fn timing_patience() -> Duration {
     static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     Duration::from_millis(*MS.get_or_init(|| {
-        std::env::var("LARP_REPLAY_TIMING_WAIT_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(250)
+        std::env::var("LARP_REPLAY_TIMING_WAIT_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(250)
     }))
 }
 
@@ -66,12 +71,21 @@ pub enum Mode {
 /// capture's golden oracle is always correctness.
 pub fn mode() -> Mode {
     static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| match std::env::var("LARP_REPLAY_MODE").ok().as_deref().map(str::trim) {
-        Some("timing") => Mode::Timing,
-        Some("correctness" | "") | None => Mode::Correctness,
-        Some(other) => {
-            tracing::warn!(value = other, "replay: LARP_REPLAY_MODE is timing or correctness; correctness");
-            Mode::Correctness
+    *MODE.get_or_init(|| {
+        match std::env::var("LARP_REPLAY_MODE")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+        {
+            Some("timing") => Mode::Timing,
+            Some("correctness" | "") | None => Mode::Correctness,
+            Some(other) => {
+                tracing::warn!(
+                    value = other,
+                    "replay: LARP_REPLAY_MODE is timing or correctness; correctness"
+                );
+                Mode::Correctness
+            }
         }
     })
 }
@@ -126,7 +140,10 @@ impl Shots {
         for part in text.split(',').map(str::trim).filter(|p| !p.is_empty()) {
             let bad = || format!("LARP_REPLAY_SHOTS: {part:?} is not a frame or `a:b`");
             let (a, b) = match part.split_once(':') {
-                Some((a, b)) => (a.trim().parse::<u64>().map_err(|_| bad())?, b.trim().parse::<u64>().map_err(|_| bad())?),
+                Some((a, b)) => (
+                    a.trim().parse::<u64>().map_err(|_| bad())?,
+                    b.trim().parse::<u64>().map_err(|_| bad())?,
+                ),
                 None => {
                     let a = part.parse::<u64>().map_err(|_| bad())?;
                     (a, a + 1)
@@ -153,15 +170,13 @@ impl Shots {
 /// mode, none in timing mode.
 pub fn shots() -> &'static Shots {
     static SHOTS: std::sync::OnceLock<Shots> = std::sync::OnceLock::new();
-    SHOTS.get_or_init(|| {
-        match std::env::var("LARP_REPLAY_SHOTS") {
-            Ok(v) => Shots::parse(&v).unwrap_or_else(|e| {
-                tracing::warn!(error = %e, "replay: no frame's picture is taken");
-                Shots::None
-            }),
-            Err(_) if mode() == Mode::Timing => Shots::None,
-            Err(_) => Shots::All,
-        }
+    SHOTS.get_or_init(|| match std::env::var("LARP_REPLAY_SHOTS") {
+        Ok(v) => Shots::parse(&v).unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "replay: no frame's picture is taken");
+            Shots::None
+        }),
+        Err(_) if mode() == Mode::Timing => Shots::None,
+        Err(_) => Shots::All,
     })
 }
 
@@ -202,14 +217,25 @@ impl Bench {
     /// replaced).
     pub fn open(out: &Path) -> anyhow::Result<Bench> {
         use anyhow::Context;
-        std::fs::create_dir_all(out.join("present")).with_context(|| format!("making {}", out.display()))?;
+        std::fs::create_dir_all(out.join("present"))
+            .with_context(|| format!("making {}", out.display()))?;
         let mut timing = std::fs::File::create(out.join("timing.csv")).context("timing.csv")?;
         writeln!(timing, "{}", super::timing::HEADER)?;
         let mut present = std::fs::File::create(out.join("present.tsv")).context("present.tsv")?;
         writeln!(present, "frame\trepeat\twidth\theight\tpixels_blake3")?;
         let mut oracle = std::fs::File::create(out.join("oracle.tsv")).context("oracle.tsv")?;
         writeln!(oracle, "{}", super::oracle::HEADER)?;
-        Ok(Bench { out: out.to_path_buf(), timing, present, oracle, shot: None, timed: false, timing_on: true, settling: None, spent: EndTimes::default() })
+        Ok(Bench {
+            out: out.to_path_buf(),
+            timing,
+            present,
+            oracle,
+            shot: None,
+            timed: false,
+            timing_on: true,
+            settling: None,
+            spent: EndTimes::default(),
+        })
     }
 
     /// Before frame `frame`'s calls play, time `repeat`.
@@ -221,7 +247,11 @@ impl Bench {
         } else {
             self.timed = self.timing_on && crate::gpuprof::replay_frame_begin();
             if self.timing_on && !self.timed {
-                tracing::warn!(frame, repeat, "replay: the frame's lists are not timed (no device yet, a capture under way, or no timestamp heap)");
+                tracing::warn!(
+                    frame,
+                    repeat,
+                    "replay: the frame's lists are not timed (no device yet, a capture under way, or no timestamp heap)"
+                );
             }
         }
         self.shot = shot_taken(frame).then(crate::screenshot::request);
@@ -230,7 +260,9 @@ impl Bench {
     /// Timing mode: the settling frame's times (waiting at most the
     /// patience for lists still on the card), as rows.
     fn read_settled(&mut self) -> anyhow::Result<()> {
-        let Some((frame, repeat)) = self.settling.take() else { return Ok(()) };
+        let Some((frame, repeat)) = self.settling.take() else {
+            return Ok(());
+        };
         let started = std::time::Instant::now();
         if let Some(capture) = crate::gpuprof::replay_frame_end(timing_patience()) {
             self.timing_rows(&capture, frame, repeat)?;
@@ -239,7 +271,12 @@ impl Bench {
         Ok(())
     }
 
-    fn timing_rows(&mut self, capture: &crate::gpuprof::report::Capture, frame: u64, repeat: u32) -> anyhow::Result<()> {
+    fn timing_rows(
+        &mut self,
+        capture: &crate::gpuprof::report::Capture,
+        frame: u64,
+        repeat: u32,
+    ) -> anyhow::Result<()> {
         if capture.lists_missing != 0 || capture.marks_dropped != 0 {
             tracing::warn!(
                 frame,
@@ -250,7 +287,8 @@ impl Bench {
             );
         }
         let rows = super::timing::rows(capture, frame, repeat);
-        self.timing.write_all(super::timing::csv(&rows).as_bytes())?;
+        self.timing
+            .write_all(super::timing::csv(&rows).as_bytes())?;
         Ok(())
     }
 
@@ -297,7 +335,8 @@ impl Bench {
                             checkpoint: String::new(),
                         })
                         .collect();
-                    self.oracle.write_all(super::oracle::lines(&entries).as_bytes())?;
+                    self.oracle
+                        .write_all(super::oracle::lines(&entries).as_bytes())?;
                     checked = entries;
                 }
                 Err(e) => {
@@ -312,7 +351,11 @@ impl Bench {
             match crate::screenshot::wait(ticket, PATIENCE) {
                 Ok(shot) => {
                     let hash = super::png::pixels_hash(&shot.png).unwrap_or_default();
-                    writeln!(self.present, "{frame}\t{repeat}\t{}\t{}\t{hash}", shot.width, shot.height)?;
+                    writeln!(
+                        self.present,
+                        "{frame}\t{repeat}\t{}\t{}\t{hash}",
+                        shot.width, shot.height
+                    )?;
                     if repeat == 0 {
                         if let Some(raw) = crate::screenshot::take_raw(ticket) {
                             write_raw(&self.out.join("present"), frame, &raw, &hash)?;
@@ -327,7 +370,8 @@ impl Bench {
                             meta_hash: "-".into(),
                             checkpoint: String::new(),
                         };
-                        self.oracle.write_all(super::oracle::lines(std::slice::from_ref(&e)).as_bytes())?;
+                        self.oracle
+                            .write_all(super::oracle::lines(std::slice::from_ref(&e)).as_bytes())?;
                         checked.push(e);
                         let path = self.out.join("present").join(format!("{frame:06}.png"));
                         std::fs::write(&path, &shot.png)?;
@@ -380,9 +424,17 @@ pub fn color_space_name(space: i32) -> &'static str {
 /// `row_pitch` apart) and `<frame>.json` (what they are), for
 /// `perc-verify`. `pixels_blake3` is the PNG's pixel hash (`present.tsv`);
 /// `blake3` is the raw bytes'.
-fn write_raw(dir: &Path, frame: u64, raw: &crate::screenshot::Raw, pixels: &str) -> anyhow::Result<()> {
+fn write_raw(
+    dir: &Path,
+    frame: u64,
+    raw: &crate::screenshot::Raw,
+    pixels: &str,
+) -> anyhow::Result<()> {
     std::fs::write(dir.join(format!("{frame:06}.bin")), &raw.bytes)?;
-    std::fs::write(dir.join(format!("{frame:06}.json")), raw_json(frame, raw, pixels))?;
+    std::fs::write(
+        dir.join(format!("{frame:06}.json")),
+        raw_json(frame, raw, pixels),
+    )?;
     Ok(())
 }
 
@@ -464,8 +516,18 @@ impl Clock {
         {
             let s = (last - since).as_secs_f64();
             let n = self.frames.saturating_sub(1).max(1);
-            tracing::info!(frames = self.frames, seconds = format_args!("{s:.3}"), "replay: {what}: {:.1} frames/s ({:.2} ms a frame)", n as f64 / s.max(1e-9), s * 1e3 / n as f64);
-            println!("replay: {what}: {} frames in {s:.3} s, {:.1} frames/s", self.frames, n as f64 / s.max(1e-9));
+            tracing::info!(
+                frames = self.frames,
+                seconds = format_args!("{s:.3}"),
+                "replay: {what}: {:.1} frames/s ({:.2} ms a frame)",
+                n as f64 / s.max(1e-9),
+                s * 1e3 / n as f64
+            );
+            println!(
+                "replay: {what}: {} frames in {s:.3} s, {:.1} frames/s",
+                self.frames,
+                n as f64 / s.max(1e-9)
+            );
         }
         self.frames = 0;
         self.since = None;
@@ -503,7 +565,17 @@ impl Active {
 /// Opens the output in `out` for a play that times `frames` (all when
 /// `None`) as repeat `repeat`, and begins frame 0. Before the player runs.
 pub fn start(out: &Path, frames: Option<(u64, u64)>, repeat: u32) -> anyhow::Result<()> {
-    let mut a = Active { bench: Bench::open(out)?, frames, repeat, frame: 0, open: false, failed: None, follows_window: false, window_most: None, clock: Clock::default() };
+    let mut a = Active {
+        bench: Bench::open(out)?,
+        frames,
+        repeat,
+        frame: 0,
+        open: false,
+        failed: None,
+        follows_window: false,
+        window_most: None,
+        clock: Clock::default(),
+    };
     a.begin();
     *active() = Some(a);
     Ok(())
@@ -557,7 +629,11 @@ pub(crate) fn window_opens(frame: u64, count: u64) {
     }
     let count = a.window_most.map_or(count, |most| most.min(count));
     a.frames = Some((frame, frame.saturating_add(count)));
-    tracing::info!(first = frame, end = frame.saturating_add(count), "replay capture: the golden oracle takes the window's frames");
+    tracing::info!(
+        first = frame,
+        end = frame.saturating_add(count),
+        "replay capture: the golden oracle takes the window's frames"
+    );
     if !a.open && a.frame == frame {
         a.begin();
     }
@@ -601,7 +677,8 @@ pub(crate) fn presented() {
         a.failed.get_or_insert(format!("frame {}: {e:#}", a.frame));
     }
     if super::replaying() {
-        a.clock.presented(a.frame, a.repeat, spent, started.elapsed());
+        a.clock
+            .presented(a.frame, a.repeat, spent, started.elapsed());
     }
     a.frame += 1;
     a.begin();
@@ -612,7 +689,11 @@ pub(crate) fn presented() {
 pub(crate) fn pass_begins(frame: u64, repeat: u32) {
     let mut guard = active();
     let Some(a) = guard.as_mut() else { return };
-    let what = if a.repeat == 0 { "the first pass of the loop".to_owned() } else { format!("loop pass {}", a.repeat) };
+    let what = if a.repeat == 0 {
+        "the first pass of the loop".to_owned()
+    } else {
+        format!("loop pass {}", a.repeat)
+    };
     a.clock.pass_line(&what);
     a.frame = frame;
     a.repeat = repeat;
@@ -632,8 +713,14 @@ pub(crate) fn window_begins() {
 pub fn finish() -> anyhow::Result<()> {
     LIVE.store(false, std::sync::atomic::Ordering::Relaxed);
     LIVE_TIMING.store(false, std::sync::atomic::Ordering::Relaxed);
-    let Some(mut a) = active().take() else { return Ok(()) };
-    let what = if a.repeat == 0 { "the play".to_owned() } else { format!("loop pass {}", a.repeat) };
+    let Some(mut a) = active().take() else {
+        return Ok(());
+    };
+    let what = if a.repeat == 0 {
+        "the play".to_owned()
+    } else {
+        format!("loop pass {}", a.repeat)
+    };
     a.clock.pass_line(&what);
     if a.open {
         crate::screenshot::cancel(a.bench.shot.take().unwrap_or(0));
@@ -711,7 +798,10 @@ mod tests {
         let a = pass_scope(&["Frame".into(), "Shadows".into()]).unwrap();
         assert_eq!(*a, "Frame/Shadows");
         let b = pass_scope(&["Frame".into(), "Shadows".into()]).unwrap();
-        assert!(std::ptr::eq(*a, *b), "one name per path: marks tell scopes apart by address");
+        assert!(
+            std::ptr::eq(*a, *b),
+            "one name per path: marks tell scopes apart by address"
+        );
         assert!(std::ptr::eq(a, b));
     }
 }

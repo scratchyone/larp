@@ -78,7 +78,11 @@ impl SeedCheck {
 
     /// One line for the log.
     pub fn line(&self) -> String {
-        let mut s = if self.holds() { "holds:".to_owned() } else { "FAILS:".to_owned() };
+        let mut s = if self.holds() {
+            "holds:".to_owned()
+        } else {
+            "FAILS:".to_owned()
+        };
         for (v, n) in &self.counts {
             s += &format!(" {v} {n}");
         }
@@ -104,7 +108,13 @@ impl SeedCheck {
 
 /// A key as the oracle writes it: `kind address sub variant`.
 pub fn key_text(k: &Key) -> String {
-    format!("{} {:#x} {} {:016x}", card::kind::name(k.kind), k.address, k.sub, k.variant)
+    format!(
+        "{} {:#x} {} {:016x}",
+        card::kind::name(k.kind),
+        k.address,
+        k.sub,
+        k.variant
+    )
 }
 
 /// Holds what the player's card has after the seed (`got`, a snapshot into
@@ -132,7 +142,12 @@ pub fn check_seed(expected: &dyn Source, got: &HashSink) -> anyhow::Result<SeedC
         }
     }
     let held: std::collections::BTreeSet<Key> = keys.into_iter().collect();
-    out.extra = got.hashes.keys().filter(|k| !held.contains(k)).copied().collect();
+    out.extra = got
+        .hashes
+        .keys()
+        .filter(|k| !held.contains(k))
+        .copied()
+        .collect();
     Ok(out)
 }
 
@@ -141,7 +156,9 @@ pub fn check_seed(expected: &dyn Source, got: &HashSink) -> anyhow::Result<SeedC
 /// anything else is lost.
 fn missing_verdict(key: &Key, meta: &[u8]) -> Verdict {
     match (key.kind, Meta::decode(meta)) {
-        (card::kind::BUFFER | card::kind::WINDOW, Ok(Meta::Buffer(b))) if b.flags & card::flag::CARD_ONLY == 0 => {
+        (card::kind::BUFFER | card::kind::WINDOW, Ok(Meta::Buffer(b)))
+            if b.flags & card::flag::CARD_ONLY == 0 =>
+        {
             Verdict::Derived
         }
         _ => Verdict::Missing,
@@ -201,18 +218,28 @@ impl FrameCheck {
             "frame\t{}\t{}\t{}\tsame={} differ={} only_golden={} only_play={} picture={}\n",
             self.frame,
             if self.holds() { "holds" } else { "differs" },
-            self.first.as_ref().map_or("-".to_owned(), |(k, why)| format!("{why}: {}", oracle_key_text(k))),
+            self.first
+                .as_ref()
+                .map_or("-".to_owned(), |(k, why)| format!(
+                    "{why}: {}",
+                    oracle_key_text(k)
+                )),
             self.same,
             self.differ,
             self.only_golden,
             self.only_play,
-            self.picture.map_or("-", |p| if p { "same" } else { "differs" })
+            self.picture
+                .map_or("-", |p| if p { "same" } else { "differs" })
         )
     }
 }
 
 fn oracle_key_text(&(kind, address, sub, variant): &OracleKey) -> String {
-    let name = if kind == super::oracle::PRESENT_KIND { "presented" } else { card::kind::name(kind) };
+    let name = if kind == super::oracle::PRESENT_KIND {
+        "presented"
+    } else {
+        card::kind::name(kind)
+    };
     format!("{name} {address:#x} {sub} {variant:016x}")
 }
 
@@ -229,7 +256,15 @@ fn by_key<'a>(entries: impl Iterator<Item = &'a Entry>) -> BTreeMap<OracleKey, &
 pub fn check_frame(frame: u64, golden: &[Entry], play: &[Entry]) -> FrameCheck {
     let g = by_key(golden.iter().filter(|e| e.frame == frame));
     let p = by_key(play.iter().filter(|e| e.frame == frame));
-    let mut c = FrameCheck { frame, same: 0, differ: 0, only_golden: 0, only_play: 0, first: None, picture: None };
+    let mut c = FrameCheck {
+        frame,
+        same: 0,
+        differ: 0,
+        only_golden: 0,
+        only_play: 0,
+        first: None,
+        picture: None,
+    };
     let mut note = |c: &mut FrameCheck, k: &OracleKey, why: &'static str| {
         if c.first.as_ref().is_none_or(|(f, _)| k < f) {
             c.first = Some((*k, why));
@@ -293,7 +328,10 @@ pub fn start(out: &Path, capture: &Path) -> anyhow::Result<()> {
         }
     };
     std::fs::write(out.join("verify.tsv"), "what\tresult\tfirst\tdetail\n")?;
-    *active() = Some(Active { out: out.to_path_buf(), golden });
+    *active() = Some(Active {
+        out: out.to_path_buf(),
+        golden,
+    });
     Ok(())
 }
 
@@ -303,7 +341,10 @@ pub fn on() -> bool {
 }
 
 fn append(out: &Path, text: &str) {
-    let written = std::fs::OpenOptions::new().append(true).open(out.join("verify.tsv")).and_then(|mut f| f.write_all(text.as_bytes()));
+    let written = std::fs::OpenOptions::new()
+        .append(true)
+        .open(out.join("verify.tsv"))
+        .and_then(|mut f| f.write_all(text.as_bytes()));
     if let Err(e) = written {
         tracing::warn!(error = %e, "replay verify: verify.tsv not written");
     }
@@ -311,7 +352,9 @@ fn append(out: &Path, text: &str) {
 
 /// Right after the seed: the card's state against the pack.
 pub(crate) fn after_seed(pack: &dyn Source) {
-    let Some(out) = active().as_ref().map(|a| a.out.clone()) else { return };
+    let Some(out) = active().as_ref().map(|a| a.out.clone()) else {
+        return;
+    };
     let mut got = HashSink::default();
     let result = card::snapshot(&mut got).and_then(|()| check_seed(pack, &got));
     match result {
@@ -323,7 +366,14 @@ pub(crate) fn after_seed(pack: &dyn Source) {
                 tracing::error!(check = %line, "replay verify: the seed");
             }
             eprintln!("replay verify: the seed {line}");
-            append(&out, &format!("seed\t{}\t-\t{line}\n{}", if check.holds() { "holds" } else { "fails" }, check.tsv()));
+            append(
+                &out,
+                &format!(
+                    "seed\t{}\t-\t{line}\n{}",
+                    if check.holds() { "holds" } else { "fails" },
+                    check.tsv()
+                ),
+            );
         }
         Err(e) => {
             tracing::error!(error = %e, "replay verify: the card's state could not be read after the seed");
@@ -338,7 +388,10 @@ pub(crate) fn frame(frame: u64, lines: &[Entry]) {
     let Some(a) = guard.as_ref() else { return };
     let Some(golden) = &a.golden else { return };
     let Some(g) = golden.get(&frame) else {
-        append(&a.out, &format!("frame\t{frame}\tno-golden\t-\tthe golden oracle has no line of this frame\n"));
+        append(
+            &a.out,
+            &format!("frame\t{frame}\tno-golden\t-\tthe golden oracle has no line of this frame\n"),
+        );
         return;
     };
     let check = check_frame(frame, g, lines);
@@ -358,20 +411,40 @@ mod tests {
     use card::{BufferMeta, Pack, Sink, TextureMeta, flag, kind};
 
     fn key(kind: u16, address: u64, sub: u32) -> Key {
-        Key { kind, address, sub, variant: 7 }
+        Key {
+            kind,
+            address,
+            sub,
+            variant: 7,
+        }
     }
 
     fn buffer_meta(flags: u32) -> Vec<u8> {
-        Meta::Buffer(BufferMeta { start: 0x1000, len: 0x10000, placement: 0, flags, stale: vec![false] }).encode()
+        Meta::Buffer(BufferMeta {
+            start: 0x1000,
+            len: 0x10000,
+            placement: 0,
+            flags,
+            stale: vec![false],
+        })
+        .encode()
     }
 
     fn texture_meta(layout: u32) -> Vec<u8> {
-        Meta::Texture(TextureMeta { layout, row_bytes: 4, rows: 1, depth: 1, ..Default::default() }).encode()
+        Meta::Texture(TextureMeta {
+            layout,
+            row_bytes: 4,
+            rows: 1,
+            depth: 1,
+            ..Default::default()
+        })
+        .encode()
     }
 
     #[test]
     fn a_seed_check_sorts_every_key_of_a_synthetic_pack() {
-        let path = std::env::temp_dir().join(format!("larp-verify-pack-{}.bin", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("larp-verify-pack-{}.bin", std::process::id()));
         let same = key(kind::TEXTURE, 0x10, 0);
         let meta_only = key(kind::TEXTURE, 0x10, 1);
         let differs = key(kind::TWIN, 0x10, 0);
@@ -383,7 +456,8 @@ mod tests {
             p.put(&same, &texture_meta(2), b"same").unwrap();
             p.put(&meta_only, &texture_meta(2), b"bytes").unwrap();
             p.put(&differs, &texture_meta(2), b"run").unwrap();
-            p.put(&lost, &buffer_meta(flag::CARD_ONLY), b"owned").unwrap();
+            p.put(&lost, &buffer_meta(flag::CARD_ONLY), b"owned")
+                .unwrap();
             p.put(&derived, &buffer_meta(0), b"mirrored").unwrap();
             p.put(&window, &buffer_meta(0), b"window").unwrap();
         }
@@ -410,14 +484,22 @@ mod tests {
         assert!(!check.holds());
         let line = check.line();
         assert!(line.starts_with("FAILS:"), "{line}");
-        assert!(line.contains("first differs at twin 0x10 0 0000000000000007"), "{line}");
-        assert!(check.tsv().contains("seed\tmissing\tbuffer 0x2000 0 0000000000000007\n"));
+        assert!(
+            line.contains("first differs at twin 0x10 0 0000000000000007"),
+            "{line}"
+        );
+        assert!(
+            check
+                .tsv()
+                .contains("seed\tmissing\tbuffer 0x2000 0 0000000000000007\n")
+        );
         std::fs::remove_file(&path).unwrap();
     }
 
     #[test]
     fn a_seed_that_put_everything_back_holds() {
-        let path = std::env::temp_dir().join(format!("larp-verify-pack-ok-{}.bin", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("larp-verify-pack-ok-{}.bin", std::process::id()));
         let t = key(kind::TEXTURE, 0x10, 0);
         let undefined = key(kind::TEXTURE, 0x10, 1);
         {
@@ -437,7 +519,16 @@ mod tests {
     }
 
     fn e(frame: u64, kind: u16, address: u64, hash: &str) -> Entry {
-        Entry { frame, kind, address, sub: 0, variant: 0, hash: hash.into(), meta_hash: "-".into(), checkpoint: String::new() }
+        Entry {
+            frame,
+            kind,
+            address,
+            sub: 0,
+            variant: 0,
+            hash: hash.into(),
+            meta_hash: "-".into(),
+            checkpoint: String::new(),
+        }
     }
 
     #[test]
@@ -461,11 +552,22 @@ mod tests {
         assert_eq!(c.first, Some(((kind::TEXTURE, 0x20, 0, 0), "bytes differ")));
         assert_eq!(c.picture, Some(true));
         assert!(!c.holds());
-        assert!(c.line().contains("first bytes differ: texture 0x20 0"), "{}", c.line());
+        assert!(
+            c.line().contains("first bytes differ: texture 0x20 0"),
+            "{}",
+            c.line()
+        );
         let mut checkpoint = e(6, kind::TEXTURE, 0x20, "other");
         checkpoint.checkpoint = "Frame/Shadows".into();
         let c6 = check_frame(6, &golden, &[e(6, kind::TEXTURE, 0x20, "zz"), checkpoint]);
-        assert!(c6.holds(), "checkpoint lines are not the frame's end: {}", c6.line());
-        assert_eq!(c6.tsv(), "frame\t6\tholds\t-\tsame=1 differ=0 only_golden=0 only_play=0 picture=-\n");
+        assert!(
+            c6.holds(),
+            "checkpoint lines are not the frame's end: {}",
+            c6.line()
+        );
+        assert_eq!(
+            c6.tsv(),
+            "frame\t6\tholds\t-\tsame=1 differ=0 only_golden=0 only_play=0 picture=-\n"
+        );
     }
 }

@@ -94,7 +94,14 @@ static ROWS: Mutex<Option<HashMap<Tex, Row>>> = Mutex::new(None);
 /// first level is finer than `held`, the first the host texture holds.
 /// `present`: the first level whose bytes were all there at the texture's
 /// last read (registry; [`NEVER_READ`], [`NONE_THERE`]; 0 for objects).
-pub(crate) fn bound(kind: usize, clamped: bool, tex: impl FnOnce() -> Tex, viewed: (u32, u32), held: u32, present: u32) {
+pub(crate) fn bound(
+    kind: usize,
+    clamped: bool,
+    tex: impl FnOnce() -> Tex,
+    viewed: (u32, u32),
+    held: u32,
+    present: u32,
+) {
     BOUND[kind.min(KINDS - 1)].fetch_add(1, Relaxed);
     if clamped {
         BOUND[CLAMPED].fetch_add(1, Relaxed);
@@ -104,7 +111,10 @@ pub(crate) fn bound(kind: usize, clamped: bool, tex: impl FnOnce() -> Tex, viewe
     }
     let tex = tex();
     let mut rows = ROWS.lock().unwrap_or_else(|e| e.into_inner());
-    let row = rows.get_or_insert_with(HashMap::new).entry(tex).or_default();
+    let row = rows
+        .get_or_insert_with(HashMap::new)
+        .entry(tex)
+        .or_default();
     row.binds[kind.min(KINDS - 1)] += 1;
     if clamped {
         row.binds[CLAMPED] += 1;
@@ -134,7 +144,10 @@ const CLASS_NAMES: [&str; CLASSES] = [
 pub(crate) const BEFORE_OWN: u8 = 0;
 pub(crate) const BEFORE_COPIED: u8 = 1;
 const BEFORES: usize = 2;
-const BEFORE_NAMES: [&str; BEFORES] = ["the slot's own record (an event's)", "a record copied into it"];
+const BEFORE_NAMES: [&str; BEFORES] = [
+    "the slot's own record (an event's)",
+    "a record copied into it",
+];
 
 /// Since the last line: makings at once while exposed, by class, and of
 /// them bound by a list in flight ([0], [1]); holds begun while exposed,
@@ -151,7 +164,8 @@ static HELD: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// flight.
 static HELD_SAME_LEVELS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static MOVED: [[AtomicU64; 2]; 2] = [const { [const { AtomicU64::new(0) }; 2] }; 2];
-static NOTHING_BEFORE: [[AtomicU64; 2]; BEFORES] = [const { [const { AtomicU64::new(0) }; 2] }; BEFORES];
+static NOTHING_BEFORE: [[AtomicU64; 2]; BEFORES] =
+    [const { [const { AtomicU64::new(0) }; 2] }; BEFORES];
 /// Since the start: makings at once bound in flight, for the first named.
 static NAMED: AtomicU64 = AtomicU64::new(0);
 
@@ -163,7 +177,14 @@ static NAMED: AtomicU64 = AtomicU64::new(0);
 /// "nothing", what it was made from before; `in_flight`: a list of a
 /// submission not finished at the write bound the slot ([`in_flight`]).
 /// The first 16 made at once and bound in flight are named (`name`).
-pub(crate) fn exposed(class: usize, held: bool, moved: Option<bool>, before: u8, in_flight: bool, name: impl FnOnce() -> String) {
+pub(crate) fn exposed(
+    class: usize,
+    held: bool,
+    moved: Option<bool>,
+    before: u8,
+    in_flight: bool,
+    name: impl FnOnce() -> String,
+) {
     let i = usize::from(in_flight);
     if held {
         HELD[0].fetch_add(1, Relaxed);
@@ -213,7 +234,10 @@ static BINDS: Mutex<Option<HashMap<usize, Vec<u64>>>> = Mutex::new(None);
 /// later write to the title's slot does not reach it.)
 pub(crate) fn bind(list: usize, handle: u64) {
     let mut binds = BINDS.lock().unwrap_or_else(|e| e.into_inner());
-    let v = binds.get_or_insert_with(HashMap::new).entry(list).or_default();
+    let v = binds
+        .get_or_insert_with(HashMap::new)
+        .entry(list)
+        .or_default();
     if v.last() != Some(&handle) {
         v.push(handle);
     }
@@ -229,8 +253,14 @@ pub(crate) fn reset(list: usize) {
 /// The list `list` runs in submission `number`: the slots its table entries
 /// bound are stamped with it.
 pub(crate) fn submitted(list: usize, number: u64) {
-    let handles = BINDS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|b| b.get(&list).cloned());
-    let Some(handles) = handles.filter(|h| !h.is_empty()) else { return };
+    let handles = BINDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|b| b.get(&list).cloned());
+    let Some(handles) = handles.filter(|h| !h.is_empty()) else {
+        return;
+    };
     let mut stamps = STAMPS.lock().unwrap_or_else(|e| e.into_inner());
     let stamps = stamps.get_or_insert_with(HashMap::new);
     for h in handles {
@@ -247,17 +277,28 @@ pub(crate) fn submitted(list: usize, number: u64) {
 pub(crate) fn in_flight(handle: u64, before: u64) -> bool {
     let finished = crate::host::finished();
     let stamps = STAMPS.lock().unwrap_or_else(|e| e.into_inner());
-    stamps.as_ref().and_then(|s| s.get(&handle)).is_some_and(|s| s.iter().any(|&n| n > finished && n < before))
+    stamps
+        .as_ref()
+        .and_then(|s| s.get(&handle))
+        .is_some_and(|s| s.iter().any(|&n| n > finished && n < before))
 }
 
 /// The three lines, per frame.
 pub(crate) fn report(frames: f64) {
     let per = |n: u64| n as f64 / frames;
     let b = BOUND.each_ref().map(|n| n.swap(0, Relaxed));
-    let mut rows: Vec<(Tex, Row)> =
-        ROWS.lock().unwrap_or_else(|e| e.into_inner()).take().map(|r| r.into_iter().collect()).unwrap_or_default();
+    let mut rows: Vec<(Tex, Row)> = ROWS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+        .map(|r| r.into_iter().collect())
+        .unwrap_or_default();
     let total = |r: &Row| r.binds.iter().sum::<u64>();
-    rows.sort_unstable_by(|a, b| total(&b.1).cmp(&total(&a.1)).then_with(|| a.0.address.cmp(&b.0.address)));
+    rows.sort_unstable_by(|a, b| {
+        total(&b.1)
+            .cmp(&total(&a.1))
+            .then_with(|| a.0.address.cmp(&b.0.address))
+    });
     let level = |l: u32| match l {
         NEVER_READ => "(no read copied)".to_owned(),
         NONE_THERE => "none".to_owned(),
@@ -311,8 +352,12 @@ pub(crate) fn report(frames: f64) {
         let [n, f] = a.each_ref().map(|n| n.swap(0, Relaxed));
         format!("{:.2} ({:.2})", per(n), per(f))
     };
-    let at_once: Vec<String> = (0..CLASSES).map(|c| format!("{} {}", CLASS_NAMES[c], two(&AT_ONCE[c]))).collect();
-    let before: Vec<String> = (0..BEFORES).map(|c| format!("{} {}", BEFORE_NAMES[c], two(&NOTHING_BEFORE[c]))).collect();
+    let at_once: Vec<String> = (0..CLASSES)
+        .map(|c| format!("{} {}", CLASS_NAMES[c], two(&AT_ONCE[c])))
+        .collect();
+    let before: Vec<String> = (0..BEFORES)
+        .map(|c| format!("{} {}", BEFORE_NAMES[c], two(&NOTHING_BEFORE[c])))
+        .collect();
     tracing::debug!(
         "  texture events per frame, slots made at once to show a registry texture while a list that may run before \
          its copy was unfinished (what holds do not cover), and in brackets of them those a list of a submission not \

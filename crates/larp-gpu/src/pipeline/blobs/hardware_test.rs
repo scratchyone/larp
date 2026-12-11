@@ -208,7 +208,11 @@ fn native_windows_compute_blob_dispatch() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../target")
         .join(format!("pso-dispatch-{}-{stamp}", std::process::id()));
-    let store = Store::new(&dir, Scope::NativeWindows(Some(identity)), RETAINED_MB_DEFAULT << 20);
+    let store = Store::new(
+        &dir,
+        Scope::NativeWindows(Some(identity)),
+        RETAINED_MB_DEFAULT << 20,
+    );
     let root = host::root_signature_from_params(
         &device,
         &[host::root_param_descriptor(
@@ -251,7 +255,11 @@ fn native_windows_compute_blob_dispatch() {
     );
     drop(store);
 
-    let store = Store::new(&dir, Scope::NativeWindows(Some(identity)), RETAINED_MB_DEFAULT << 20);
+    let store = Store::new(
+        &dir,
+        Scope::NativeWindows(Some(identity)),
+        RETAINED_MB_DEFAULT << 20,
+    );
     let (warm, warm_attempts) = compute_pipeline(&device, &root, &code, &store, &name);
     assert_eq!(
         warm_attempts,

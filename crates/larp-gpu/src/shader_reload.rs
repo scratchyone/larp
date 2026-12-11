@@ -31,7 +31,13 @@ struct Asked {
     watch_changed: bool,
 }
 
-static ASKED: (Mutex<Asked>, Condvar) = (Mutex::new(Asked { reload: false, watch_changed: false }), Condvar::new());
+static ASKED: (Mutex<Asked>, Condvar) = (
+    Mutex::new(Asked {
+        reload: false,
+        watch_changed: false,
+    }),
+    Condvar::new(),
+);
 static WATCHING: AtomicBool = AtomicBool::new(false);
 static THREAD: OnceLock<()> = OnceLock::new();
 
@@ -60,7 +66,11 @@ pub fn start() {
 }
 
 fn watch_from(value: Option<&str>) -> bool {
-    value.map(str::trim).is_some_and(|v| ["1", "on", "true", "yes"].iter().any(|w| v.eq_ignore_ascii_case(w)))
+    value.map(str::trim).is_some_and(|v| {
+        ["1", "on", "true", "yes"]
+            .iter()
+            .any(|w| v.eq_ignore_ascii_case(w))
+    })
 }
 
 /// Asks for a reload (the key, the menu): done on the reload thread, said
@@ -78,7 +88,10 @@ pub fn set_watching(on: bool) {
         return;
     }
     let (asked, wake) = &ASKED;
-    asked.lock().unwrap_or_else(|e| e.into_inner()).watch_changed = true;
+    asked
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .watch_changed = true;
     if on {
         spawn();
     }
@@ -97,7 +110,10 @@ pub fn last() -> Option<String> {
 
 fn spawn() {
     THREAD.get_or_init(|| {
-        if let Err(e) = std::thread::Builder::new().name("larp-shader-reload".to_owned()).spawn(run) {
+        if let Err(e) = std::thread::Builder::new()
+            .name("larp-shader-reload".to_owned())
+            .spawn(run)
+        {
             tracing::warn!(error = %e, "shader replacements: no reload thread");
         }
     });
@@ -114,12 +130,17 @@ fn run() {
             let mut a = asked.lock().unwrap_or_else(|e| e.into_inner());
             if !a.reload && !a.watch_changed {
                 a = if WATCHING.load(Relaxed) {
-                    wake.wait_timeout(a, TICK).unwrap_or_else(|e| e.into_inner()).0
+                    wake.wait_timeout(a, TICK)
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0
                 } else {
                     wake.wait(a).unwrap_or_else(|e| e.into_inner())
                 };
             }
-            (std::mem::take(&mut a.reload), std::mem::take(&mut a.watch_changed))
+            (
+                std::mem::take(&mut a.reload),
+                std::mem::take(&mut a.watch_changed),
+            )
         };
         if reload {
             reload_now("key or menu");
@@ -203,7 +224,8 @@ fn reload_now(why: &str) {
 
 /// The line for a reload's outcome.
 fn line(out: &crate::pipeline::hotreload::Outcome) -> String {
-    let plural = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    let plural =
+        |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
     let mut parts = Vec::new();
     if out.shaders() > 0 || out.errors.is_empty() {
         parts.push(format!(
@@ -213,7 +235,11 @@ fn line(out: &crate::pipeline::hotreload::Outcome) -> String {
         ));
     }
     if let Some(first) = out.errors.first() {
-        let more = if out.errors.len() > 1 { format!(" (+{} more, see log)", out.errors.len() - 1) } else { String::new() };
+        let more = if out.errors.len() > 1 {
+            format!(" (+{} more, see log)", out.errors.len() - 1)
+        } else {
+            String::new()
+        };
         parts.push(format!("{}{more}", first));
     }
     let text = format!("shader-replace: {}", parts.join("; "));
@@ -227,10 +253,19 @@ fn line(out: &crate::pipeline::hotreload::Outcome) -> String {
 
 fn toast(text: String, errors: bool) {
     let mut t = TOAST_NOW.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(Toast { shown: Some((number, _)), .. }) = t.take() {
+    if let Some(Toast {
+        shown: Some((number, _)),
+        ..
+    }) = t.take()
+    {
         crate::overlay::hide_top_if(number);
     }
-    *t = Some(Toast { text, lasts: if errors { TOAST_ERRORS } else { TOAST }, asked: Instant::now(), shown: None });
+    *t = Some(Toast {
+        text,
+        lasts: if errors { TOAST_ERRORS } else { TOAST },
+        asked: Instant::now(),
+        shown: None,
+    });
     WAKE.store(true, Relaxed);
 }
 
@@ -301,21 +336,45 @@ mod tests {
 
     #[test]
     fn the_line_says_shaders_pipelines_and_the_first_error() {
-        let out = Outcome { modified: 2, added: 1, pipelines: 7, ..Outcome::default() };
-        assert_eq!(super::line(&out), "shader-replace: reloaded 3 shaders (7 PSOs)");
-        let one = Outcome { removed: 1, pipelines: 1, ..Outcome::default() };
-        assert_eq!(super::line(&one), "shader-replace: reloaded 1 shader (1 PSO)");
-        assert_eq!(super::line(&Outcome::default()), "shader-replace: reloaded 0 shaders (0 PSOs)");
+        let out = Outcome {
+            modified: 2,
+            added: 1,
+            pipelines: 7,
+            ..Outcome::default()
+        };
+        assert_eq!(
+            super::line(&out),
+            "shader-replace: reloaded 3 shaders (7 PSOs)"
+        );
+        let one = Outcome {
+            removed: 1,
+            pipelines: 1,
+            ..Outcome::default()
+        };
+        assert_eq!(
+            super::line(&one),
+            "shader-replace: reloaded 1 shader (1 PSO)"
+        );
+        assert_eq!(
+            super::line(&Outcome::default()),
+            "shader-replace: reloaded 0 shaders (0 PSOs)"
+        );
         let bad = Outcome {
             kept: 1,
-            errors: vec!["0123456789abcdef.pixel.dxil: its container does not parse".into(), "b".into()],
+            errors: vec![
+                "0123456789abcdef.pixel.dxil: its container does not parse".into(),
+                "b".into(),
+            ],
             ..Outcome::default()
         };
         assert_eq!(
             super::line(&bad),
             "shader-replace: 0123456789abcdef.pixel.dxil: its container does not parse (+1 more, see log)"
         );
-        let long = Outcome { errors: vec!["x".repeat(400)], ..Outcome::default() };
+        let long = Outcome {
+            errors: vec!["x".repeat(400)],
+            ..Outcome::default()
+        };
         assert_eq!(super::line(&long).chars().count(), super::TOAST_CHARS);
     }
 }

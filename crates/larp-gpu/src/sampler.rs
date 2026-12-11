@@ -3,8 +3,8 @@
 //! fields. (Immediate samplers in shader code come decoded with the
 //! translation.)
 
-use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -110,7 +110,12 @@ fn parse_mip_lod_bias(value: Option<&str>) -> f32 {
 
 fn parse_force_aniso(value: Option<&str>) -> Option<u32> {
     let raw = value?.trim();
-    if raw.is_empty() || matches!(raw.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no") {
+    if raw.is_empty()
+        || matches!(
+            raw.to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        )
+    {
         return None;
     }
     let n = raw.parse::<u32>().ok()?;
@@ -137,7 +142,10 @@ fn configured_overrides() -> (f32, Option<u32>) {
 fn is_standard_mipmapped(desc: &D3D12_SAMPLER_DESC) -> bool {
     let filter = desc.Filter.0 as u32;
     let reduction = (filter >> 7) & 3;
-    reduction == 0 && desc.MaxLOD.is_finite() && desc.MinLOD.is_finite() && desc.MaxLOD > desc.MinLOD
+    reduction == 0
+        && desc.MaxLOD.is_finite()
+        && desc.MinLOD.is_finite()
+        && desc.MaxLOD > desc.MinLOD
 }
 
 fn apply_overrides(desc: &mut D3D12_SAMPLER_DESC, mip_bias_delta: f32, force_aniso: Option<u32>) {
@@ -207,7 +215,11 @@ fn record_telemetry(desc: &D3D12_SAMPLER_DESC) {
             s.max_bias = s.max_bias.max(desc.MipLODBias);
         }
         let filter = desc.Filter.0 as u32;
-        let eff_aniso = if filter == 0x55 { desc.MaxAnisotropy.clamp(1, 16) } else { 1 };
+        let eff_aniso = if filter == 0x55 {
+            desc.MaxAnisotropy.clamp(1, 16)
+        } else {
+            1
+        };
         s.max_aniso = s.max_aniso.max(eff_aniso);
         let bucket = match eff_aniso {
             0..=1 => 0,

@@ -67,7 +67,12 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Options {
-        Options { level: 3, threads: 4, block: 32 << 20, cache: (256u64 << 20) / CELL as u64 }
+        Options {
+            level: 3,
+            threads: 4,
+            block: 32 << 20,
+            cache: (256u64 << 20) / CELL as u64,
+        }
     }
 }
 
@@ -156,7 +161,16 @@ struct Shadow {
 
 impl Shadow {
     fn new(cap: u64) -> Shadow {
-        Shadow { map: HashMap::default(), chunks: Vec::new(), key: Vec::new(), prev: Vec::new(), next: Vec::new(), head: NONE, tail: NONE, cap: cap.clamp(1, u64::from(u32::MAX - 1)) }
+        Shadow {
+            map: HashMap::default(),
+            chunks: Vec::new(),
+            key: Vec::new(),
+            prev: Vec::new(),
+            next: Vec::new(),
+            head: NONE,
+            tail: NONE,
+            cap: cap.clamp(1, u64::from(u32::MAX - 1)),
+        }
     }
 
     #[inline]
@@ -180,8 +194,16 @@ impl Shadow {
 
     fn unlink(&mut self, s: u32) {
         let (p, n) = (self.prev[s as usize], self.next[s as usize]);
-        if p == NONE { self.head = n } else { self.next[p as usize] = n }
-        if n == NONE { self.tail = p } else { self.prev[n as usize] = p }
+        if p == NONE {
+            self.head = n
+        } else {
+            self.next[p as usize] = n
+        }
+        if n == NONE {
+            self.tail = p
+        } else {
+            self.prev[n as usize] = p
+        }
     }
 
     fn push_front(&mut self, s: u32) {
@@ -210,7 +232,8 @@ impl Shadow {
         let (s, gone) = if (self.key.len() as u64) < self.cap {
             let s = self.key.len() as u32;
             if s as usize % CHUNK_CELLS == 0 {
-                self.chunks.push(vec![0u8; CHUNK_CELLS * CELL].into_boxed_slice());
+                self.chunks
+                    .push(vec![0u8; CHUNK_CELLS * CELL].into_boxed_slice());
             }
             self.key.push(cell);
             self.prev.push(NONE);
@@ -237,10 +260,13 @@ fn hash_cell(b: &[u8]) -> u64 {
     for w in b.chunks_exact(32) {
         for k in 0..4 {
             let v = u64::from_le_bytes(w[k * 8..k * 8 + 8].try_into().unwrap());
-            h[k] = (h[k] ^ v).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(29);
+            h[k] = (h[k] ^ v)
+                .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                .rotate_left(29);
         }
     }
-    (h[0] ^ h[1].rotate_left(17) ^ h[2].rotate_left(31) ^ h[3].rotate_left(47)).wrapping_mul(0xff51_afd7_ed55_8ccd)
+    (h[0] ^ h[1].rotate_left(17) ^ h[2].rotate_left(31) ^ h[3].rotate_left(47))
+        .wrapping_mul(0xff51_afd7_ed55_8ccd)
 }
 
 /// Nonzero 8-byte words of `a` and of `a ^ b`.
@@ -279,7 +305,9 @@ fn pieces(at: u64, len: usize, mut f: impl FnMut(u64, usize, usize, usize)) {
 }
 
 fn is_memory(body: &[u8]) -> bool {
-    body.len() >= HEADER + MEM_HEAD && body[12] == T_EVENT && u16::from_le_bytes([body[13], body[14]]) == Ev::Memory as u16
+    body.len() >= HEADER + MEM_HEAD
+        && body[12] == T_EVENT
+        && u16::from_le_bytes([body[13], body[14]]) == Ev::Memory as u16
 }
 
 /// The packer's side of the transform.
@@ -296,7 +324,14 @@ struct Encoder {
 
 impl Encoder {
     fn new(cache: u64) -> Encoder {
-        Encoder { shadow: Shadow::new(cache), index: HashMap::default(), ops: Vec::new(), refs: Vec::new(), rest: Vec::new(), stats: Stats::default() }
+        Encoder {
+            shadow: Shadow::new(cache),
+            index: HashMap::default(),
+            ops: Vec::new(),
+            refs: Vec::new(),
+            rest: Vec::new(),
+            stats: Stats::default(),
+        }
     }
 
     /// Appends one record (`len` and body) to `out`, transformed.
@@ -315,7 +350,14 @@ impl Encoder {
         self.ops.clear();
         self.refs.clear();
         self.rest.clear();
-        let Encoder { shadow, index, ops, refs, rest, stats } = self;
+        let Encoder {
+            shadow,
+            index,
+            ops,
+            refs,
+            rest,
+            stats,
+        } = self;
         pieces(at, len, |cell, off, n, done| {
             let new = &bytes[done..done + n];
             let cur = shadow.get(cell).map(|c| &c[off..off + n]);
@@ -391,12 +433,18 @@ impl Decoder {
     /// Appends the original of each transformed record in `packed` to `out`;
     /// the records.
     fn block(&mut self, packed: &[u8], out: &mut Vec<u8>) -> io::Result<u64> {
-        let bad = |what: &str| io::Error::new(io::ErrorKind::InvalidData, format!("calls.pack: {what}"));
+        let bad =
+            |what: &str| io::Error::new(io::ErrorKind::InvalidData, format!("calls.pack: {what}"));
         let mut at = 0;
         let mut records = 0;
         while at < packed.len() {
-            let len = packed.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize).ok_or_else(|| bad("a record's length is cut"))?;
-            let body = packed.get(at + 4..at + 4 + len).ok_or_else(|| bad("a record runs past its block"))?;
+            let len = packed
+                .get(at..at + 4)
+                .map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize)
+                .ok_or_else(|| bad("a record's length is cut"))?;
+            let body = packed
+                .get(at + 4..at + 4 + len)
+                .ok_or_else(|| bad("a record runs past its block"))?;
             at += 4 + len;
             records += 1;
             if !is_memory(body) {
@@ -408,11 +456,19 @@ impl Decoder {
             let n = u32::from_le_bytes(head[8..12].try_into().unwrap()) as usize;
             out.extend_from_slice(&((HEADER + MEM_HEAD + n) as u32).to_le_bytes());
             out.extend_from_slice(&body[..HEADER + MEM_HEAD]);
-            let cells = if n == 0 { 0 } else { (((addr + n as u64 - 1) >> CELL_SHIFT) - (addr >> CELL_SHIFT) + 1) as usize };
-            let ops = body.get(HEADER + MEM_HEAD..HEADER + MEM_HEAD + cells).ok_or_else(|| bad("a memory record's ops are cut"))?;
+            let cells = if n == 0 {
+                0
+            } else {
+                (((addr + n as u64 - 1) >> CELL_SHIFT) - (addr >> CELL_SHIFT) + 1) as usize
+            };
+            let ops = body
+                .get(HEADER + MEM_HEAD..HEADER + MEM_HEAD + cells)
+                .ok_or_else(|| bad("a memory record's ops are cut"))?;
             let copies = ops.iter().filter(|&&o| o == OP_COPY).count();
             let refs_at = HEADER + MEM_HEAD + cells;
-            let refs = body.get(refs_at..refs_at + copies * 8).ok_or_else(|| bad("a memory record's copies are cut"))?;
+            let refs = body
+                .get(refs_at..refs_at + copies * 8)
+                .ok_or_else(|| bad("a memory record's copies are cut"))?;
             let mut rest = &body[refs_at + copies * 8..];
             let mut refs = refs.chunks_exact(8);
             let mut ops = ops.iter();
@@ -445,7 +501,9 @@ impl Decoder {
                         None => out.resize(start + len, 0),
                     },
                     OP_COPY => {
-                        let src = refs.next().map_or(u64::MAX, |r| u64::from_le_bytes(r.try_into().unwrap()));
+                        let src = refs
+                            .next()
+                            .map_or(u64::MAX, |r| u64::from_le_bytes(r.try_into().unwrap()));
                         match shadow.get(src) {
                             Some(c) => out.extend_from_slice(&c[off..off + len]),
                             None => {
@@ -518,7 +576,9 @@ impl Packer {
                 std::thread::Builder::new()
                     .name("larp-pack".into())
                     .spawn(move || {
-                        let mut z = match zstd::bulk::Compressor::new(level).and_then(|mut z| z.include_checksum(true).map(|()| z)) {
+                        let mut z = match zstd::bulk::Compressor::new(level)
+                            .and_then(|mut z| z.include_checksum(true).map(|()| z))
+                        {
                             Ok(z) => z,
                             Err(e) => {
                                 let _ = done_tx.send(Err(e));
@@ -528,7 +588,9 @@ impl Packer {
                         loop {
                             let job = job_rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
                             let Ok(job) = job else { return };
-                            let r = z.compress(&job.packed).map(|f| (job.index, f, job.packed.len() as u32, job.out_len));
+                            let r = z
+                                .compress(&job.packed)
+                                .map(|f| (job.index, f, job.packed.len() as u32, job.out_len));
                             if done_tx.send(r).is_err() {
                                 return;
                             }
@@ -594,12 +656,22 @@ impl Packer {
         if self.block.is_empty() {
             return Ok(());
         }
-        let packed = std::mem::replace(&mut self.block, Vec::with_capacity(self.opts.block + (1 << 20)));
+        let packed = std::mem::replace(
+            &mut self.block,
+            Vec::with_capacity(self.opts.block + (1 << 20)),
+        );
         self.enc.stats.packed_bytes += packed.len() as u64;
-        let job = Job { index: self.blocks, packed, out_len: self.block_out as u32 };
+        let job = Job {
+            index: self.blocks,
+            packed,
+            out_len: self.block_out as u32,
+        };
         self.blocks += 1;
         self.block_out = 0;
-        self.jobs.as_ref().and_then(|j| j.send(job).ok()).ok_or_else(|| io::Error::other("calls.pack: the packing threads stopped"))
+        self.jobs
+            .as_ref()
+            .and_then(|j| j.send(job).ok())
+            .ok_or_else(|| io::Error::other("calls.pack: the packing threads stopped"))
     }
 
     /// Writes what is left and the trailer.
@@ -609,7 +681,12 @@ impl Packer {
         for w in self.workers.drain(..) {
             let _ = w.join();
         }
-        let (mut out, file_bytes, blocks) = self.writer.take().unwrap().join().map_err(|_| io::Error::other("calls.pack: the writer panicked"))??;
+        let (mut out, file_bytes, blocks) = self
+            .writer
+            .take()
+            .unwrap()
+            .join()
+            .map_err(|_| io::Error::other("calls.pack: the writer panicked"))??;
         let mut stats = std::mem::take(&mut self.enc.stats);
         out.write_all(&0u32.to_le_bytes())?;
         out.write_all(&self.out_bytes.to_le_bytes())?;
@@ -635,34 +712,55 @@ impl Background {
     pub fn new(out: impl Write + Send + 'static, opts: &Options) -> io::Result<Background> {
         let mut packer = Packer::new(out, opts)?;
         let (tx, rx) = sync_channel::<Vec<u8>>(64);
-        let thread = std::thread::Builder::new().name("larp-pack-cells".into()).spawn(move || {
-            for rec in rx {
-                packer.record(&rec)?;
-            }
-            packer.finish()
-        })?;
-        Ok(Background { tx: Some(tx), thread: Some(thread) })
+        let thread = std::thread::Builder::new()
+            .name("larp-pack-cells".into())
+            .spawn(move || {
+                for rec in rx {
+                    packer.record(&rec)?;
+                }
+                packer.finish()
+            })?;
+        Ok(Background {
+            tx: Some(tx),
+            thread: Some(thread),
+        })
     }
 
     /// One record of `calls.bin`: its `len` and what follows.
     pub fn record(&self, rec: Vec<u8>) -> io::Result<()> {
-        self.tx.as_ref().and_then(|t| t.send(rec).ok()).ok_or_else(|| io::Error::other("calls.pack: the packing thread stopped"))
+        self.tx
+            .as_ref()
+            .and_then(|t| t.send(rec).ok())
+            .ok_or_else(|| io::Error::other("calls.pack: the packing thread stopped"))
     }
 
     /// Packs what is left and writes the trailer.
     pub fn finish(mut self) -> io::Result<Stats> {
         drop(self.tx.take());
-        self.thread.take().map_or_else(|| Err(io::Error::other("calls.pack: finished twice")), |t| t.join().map_err(|_| io::Error::other("calls.pack: the packing thread panicked"))?)
+        self.thread.take().map_or_else(
+            || Err(io::Error::other("calls.pack: finished twice")),
+            |t| {
+                t.join()
+                    .map_err(|_| io::Error::other("calls.pack: the packing thread panicked"))?
+            },
+        )
     }
 }
 
 /// Packs the `calls.bin` at `from` into `to`.
-pub fn pack_file(from: &std::path::Path, to: &std::path::Path, opts: &Options) -> io::Result<Stats> {
+pub fn pack_file(
+    from: &std::path::Path,
+    to: &std::path::Path,
+    opts: &Options,
+) -> io::Result<Stats> {
     let mut input = io::BufReader::with_capacity(16 << 20, std::fs::File::open(from)?);
     let mut magic = [0u8; 8];
     input.read_exact(&mut magic)?;
     if &magic != STREAM_MAGIC {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "not a replay capture stream"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "not a replay capture stream",
+        ));
     }
     let out = io::BufWriter::with_capacity(8 << 20, std::fs::File::create(to)?);
     let mut packer = Packer::new(out, opts)?;
@@ -693,7 +791,10 @@ pub struct Trailer {
 }
 
 fn bad(what: impl Into<String>) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, format!("calls.pack: {}", what.into()))
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("calls.pack: {}", what.into()),
+    )
 }
 
 /// A block of whole records from [`Unpacker`]; its buffer goes back to the
@@ -735,7 +836,9 @@ impl Unpacker {
         let version = u32::from_le_bytes(head[8..12].try_into().unwrap());
         let shift = u32::from_le_bytes(head[12..16].try_into().unwrap());
         if version != VERSION || shift != CELL_SHIFT {
-            return Err(bad(format!("version {version} cells {shift}: this player reads version {VERSION}")));
+            return Err(bad(format!(
+                "version {version} cells {shift}: this player reads version {VERSION}"
+            )));
         }
         let cache = u64::from_le_bytes(head[16..24].try_into().unwrap());
         let workers = threads.max(1);
@@ -752,135 +855,190 @@ impl Unpacker {
         let (free_tx, free_rx) = sync_channel::<Vec<u8>>(depth);
         let mut handles = Vec::new();
         let feed_raw = raw_tx.clone();
-        handles.push(std::thread::Builder::new().name("larp-unpack-read".into()).spawn(move || {
-            let mut read = || -> io::Result<(u64, Trailer)> {
-                let mut index = 0u64;
-                loop {
-                    let mut h = [0u8; 4];
-                    input.read_exact(&mut h)?;
-                    let frame_len = u32::from_le_bytes(h) as usize;
-                    if frame_len == 0 {
-                        let mut t = [0u8; 48];
-                        input.read_exact(&mut t)?;
-                        return Ok((index, Trailer {
-                            out_bytes: u64::from_le_bytes(t[..8].try_into().unwrap()),
-                            records: u64::from_le_bytes(t[8..16].try_into().unwrap()),
-                            blake3: t[16..48].try_into().unwrap(),
-                        }));
+        handles.push(
+            std::thread::Builder::new()
+                .name("larp-unpack-read".into())
+                .spawn(move || {
+                    let mut read = || -> io::Result<(u64, Trailer)> {
+                        let mut index = 0u64;
+                        loop {
+                            let mut h = [0u8; 4];
+                            input.read_exact(&mut h)?;
+                            let frame_len = u32::from_le_bytes(h) as usize;
+                            if frame_len == 0 {
+                                let mut t = [0u8; 48];
+                                input.read_exact(&mut t)?;
+                                return Ok((
+                                    index,
+                                    Trailer {
+                                        out_bytes: u64::from_le_bytes(t[..8].try_into().unwrap()),
+                                        records: u64::from_le_bytes(t[8..16].try_into().unwrap()),
+                                        blake3: t[16..48].try_into().unwrap(),
+                                    },
+                                ));
+                            }
+                            let mut lens = [0u8; 8];
+                            input.read_exact(&mut lens)?;
+                            let mut frame = vec![0u8; frame_len];
+                            input.read_exact(&mut frame)?;
+                            if ticket_rx.recv().is_err() {
+                                return Err(io::Error::other("stopped"));
+                            }
+                            let packed = u32::from_le_bytes(lens[..4].try_into().unwrap());
+                            let out = u32::from_le_bytes(lens[4..].try_into().unwrap());
+                            if job_tx.send((index, frame, packed, out)).is_err() {
+                                return Err(io::Error::other("stopped"));
+                            }
+                            index += 1;
+                        }
+                    };
+                    let r = read();
+                    if let Err(e) = &r {
+                        let _ = feed_raw.send(Err(io::Error::new(
+                            e.kind(),
+                            format!("calls.pack: reading: {e}"),
+                        )));
                     }
-                    let mut lens = [0u8; 8];
-                    input.read_exact(&mut lens)?;
-                    let mut frame = vec![0u8; frame_len];
-                    input.read_exact(&mut frame)?;
-                    if ticket_rx.recv().is_err() {
-                        return Err(io::Error::other("stopped"));
-                    }
-                    let packed = u32::from_le_bytes(lens[..4].try_into().unwrap());
-                    let out = u32::from_le_bytes(lens[4..].try_into().unwrap());
-                    if job_tx.send((index, frame, packed, out)).is_err() {
-                        return Err(io::Error::other("stopped"));
-                    }
-                    index += 1;
-                }
-            };
-            let r = read();
-            if let Err(e) = &r {
-                let _ = feed_raw.send(Err(io::Error::new(e.kind(), format!("calls.pack: reading: {e}"))));
-            }
-            let _ = trailer_tx.send(r);
-        })?);
+                    let _ = trailer_tx.send(r);
+                })?,
+        );
         for _ in 0..workers {
             let job_rx = job_rx.clone();
             let raw_tx = raw_tx.clone();
-            handles.push(std::thread::Builder::new().name("larp-unpack".into()).spawn(move || {
-                let mut z = match zstd::bulk::Decompressor::new() {
-                    Ok(z) => z,
-                    Err(e) => {
-                        let _ = raw_tx.send(Err(e));
-                        return;
-                    }
-                };
-                loop {
-                    let job = job_rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
-                    let Ok((index, frame, packed, out)) = job else { return };
-                    let r = z.decompress(&frame, packed as usize).and_then(|b| {
-                        if b.len() == packed as usize { Ok((index, b, out)) } else { Err(bad("a block decompressed to the wrong size")) }
-                    });
-                    if raw_tx.send(r).is_err() {
-                        return;
-                    }
-                }
-            })?);
+            handles.push(
+                std::thread::Builder::new()
+                    .name("larp-unpack".into())
+                    .spawn(move || {
+                        let mut z = match zstd::bulk::Decompressor::new() {
+                            Ok(z) => z,
+                            Err(e) => {
+                                let _ = raw_tx.send(Err(e));
+                                return;
+                            }
+                        };
+                        loop {
+                            let job = job_rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                            let Ok((index, frame, packed, out)) = job else {
+                                return;
+                            };
+                            let r = z.decompress(&frame, packed as usize).and_then(|b| {
+                                if b.len() == packed as usize {
+                                    Ok((index, b, out))
+                                } else {
+                                    Err(bad("a block decompressed to the wrong size"))
+                                }
+                            });
+                            if raw_tx.send(r).is_err() {
+                                return;
+                            }
+                        }
+                    })?,
+            );
         }
         drop(raw_tx);
-        handles.push(std::thread::Builder::new().name("larp-unpack-cells".into()).spawn(move || {
-            let mut dec = Decoder { shadow: Shadow::new(cache) };
-            let mut hash = verify.then(|| {
-                let mut h = blake3::Hasher::new();
-                h.update(STREAM_MAGIC);
-                h
-            });
-            let (mut next, mut records, mut bytes) = (0u64, 0u64, STREAM_MAGIC.len() as u64);
-            let mut held = BTreeMap::new();
-            let run = |held: &mut BTreeMap<u64, (Vec<u8>, u32)>, next: &mut u64, records: &mut u64, bytes: &mut u64, hash: &mut Option<blake3::Hasher>, dec: &mut Decoder| -> io::Result<bool> {
-                while let Some((packed, out_len)) = held.remove(next) {
-                    let mut out = free_rx.try_recv().unwrap_or_default();
-                    out.clear();
-                    out.reserve(out_len as usize);
-                    *records += dec.block(&packed, &mut out)?;
-                    if out.len() != out_len as usize {
-                        return Err(bad(format!("block {next} unpacked to {} bytes, not {out_len}", out.len())));
-                    }
-                    *bytes += out.len() as u64;
-                    if let Some(h) = hash.as_mut() {
-                        h.update(&out);
-                    }
-                    *next += 1;
-                    if out_tx.send(Ok(Block { bytes: out, back: free_tx.clone() })).is_err() {
-                        return Ok(false);
-                    }
-                    let _ = ticket_tx.send(());
-                }
-                Ok(true)
-            };
-            for r in raw_rx {
-                match r {
-                    Ok((i, packed, out)) => {
-                        held.insert(i, (packed, out));
-                        match run(&mut held, &mut next, &mut records, &mut bytes, &mut hash, &mut dec) {
-                            Ok(true) => {}
-                            Ok(false) => return,
+        handles.push(
+            std::thread::Builder::new()
+                .name("larp-unpack-cells".into())
+                .spawn(move || {
+                    let mut dec = Decoder {
+                        shadow: Shadow::new(cache),
+                    };
+                    let mut hash = verify.then(|| {
+                        let mut h = blake3::Hasher::new();
+                        h.update(STREAM_MAGIC);
+                        h
+                    });
+                    let (mut next, mut records, mut bytes) =
+                        (0u64, 0u64, STREAM_MAGIC.len() as u64);
+                    let mut held = BTreeMap::new();
+                    let run = |held: &mut BTreeMap<u64, (Vec<u8>, u32)>,
+                               next: &mut u64,
+                               records: &mut u64,
+                               bytes: &mut u64,
+                               hash: &mut Option<blake3::Hasher>,
+                               dec: &mut Decoder|
+                     -> io::Result<bool> {
+                        while let Some((packed, out_len)) = held.remove(next) {
+                            let mut out = free_rx.try_recv().unwrap_or_default();
+                            out.clear();
+                            out.reserve(out_len as usize);
+                            *records += dec.block(&packed, &mut out)?;
+                            if out.len() != out_len as usize {
+                                return Err(bad(format!(
+                                    "block {next} unpacked to {} bytes, not {out_len}",
+                                    out.len()
+                                )));
+                            }
+                            *bytes += out.len() as u64;
+                            if let Some(h) = hash.as_mut() {
+                                h.update(&out);
+                            }
+                            *next += 1;
+                            if out_tx
+                                .send(Ok(Block {
+                                    bytes: out,
+                                    back: free_tx.clone(),
+                                }))
+                                .is_err()
+                            {
+                                return Ok(false);
+                            }
+                            let _ = ticket_tx.send(());
+                        }
+                        Ok(true)
+                    };
+                    for r in raw_rx {
+                        match r {
+                            Ok((i, packed, out)) => {
+                                held.insert(i, (packed, out));
+                                match run(
+                                    &mut held,
+                                    &mut next,
+                                    &mut records,
+                                    &mut bytes,
+                                    &mut hash,
+                                    &mut dec,
+                                ) {
+                                    Ok(true) => {}
+                                    Ok(false) => return,
+                                    Err(e) => {
+                                        let _ = out_tx.send(Err(e));
+                                        return;
+                                    }
+                                }
+                            }
                             Err(e) => {
                                 let _ = out_tx.send(Err(e));
                                 return;
                             }
                         }
                     }
-                    Err(e) => {
-                        let _ = out_tx.send(Err(e));
-                        return;
+                    let end = match trailer_rx.recv() {
+                        Ok(Ok(t)) => t,
+                        _ => return,
+                    };
+                    let (blocks, t) = end;
+                    let fail = if blocks != next || !held.is_empty() {
+                        Some(format!("{next} of {blocks} blocks unpacked"))
+                    } else if t.records != records || t.out_bytes != bytes {
+                        Some(format!(
+                            "{records} records, {bytes} bytes unpacked; the packer wrote {} and {}",
+                            t.records, t.out_bytes
+                        ))
+                    } else if hash.is_some_and(|h| *h.finalize().as_bytes() != t.blake3) {
+                        Some("the unpacked bytes' blake3 is not the packer's".into())
+                    } else {
+                        None
+                    };
+                    if let Some(f) = fail {
+                        let _ = out_tx.send(Err(bad(f)));
                     }
-                }
-            }
-            let end = match trailer_rx.recv() {
-                Ok(Ok(t)) => t,
-                _ => return,
-            };
-            let (blocks, t) = end;
-            let fail = if blocks != next || !held.is_empty() {
-                Some(format!("{next} of {blocks} blocks unpacked"))
-            } else if t.records != records || t.out_bytes != bytes {
-                Some(format!("{records} records, {bytes} bytes unpacked; the packer wrote {} and {}", t.records, t.out_bytes))
-            } else if hash.is_some_and(|h| *h.finalize().as_bytes() != t.blake3) {
-                Some("the unpacked bytes' blake3 is not the packer's".into())
-            } else {
-                None
-            };
-            if let Some(f) = fail {
-                let _ = out_tx.send(Err(bad(f)));
-            }
-        })?);
-        Ok(Unpacker { rx, threads: handles })
+                })?,
+        );
+        Ok(Unpacker {
+            rx,
+            threads: handles,
+        })
     }
 }
 
@@ -906,13 +1064,20 @@ impl Drop for Unpacker {
 pub fn stream_path(dir: &std::path::Path) -> std::path::PathBuf {
     let bin = dir.join("calls.bin");
     let pack = dir.join("calls.pack");
-    if !bin.exists() && pack.exists() { pack } else { bin }
+    if !bin.exists() && pack.exists() {
+        pack
+    } else {
+        bin
+    }
 }
 
 /// Whether `path` is a packed stream.
 pub fn is_packed(path: &std::path::Path) -> bool {
     let mut magic = [0u8; 8];
-    std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut magic)).is_ok() && &magic == MAGIC
+    std::fs::File::open(path)
+        .and_then(|mut f| f.read_exact(&mut magic))
+        .is_ok()
+        && &magic == MAGIC
 }
 
 #[cfg(test)]
@@ -967,7 +1132,9 @@ mod tests {
             seq += 1;
             let off = 100 + (rnd() % 9000);
             let len = (rnd() % 20000) as usize;
-            let bytes: Vec<u8> = (0..len).map(|_| if rnd() % 4 == 0 { rnd() as u8 } else { 0 }).collect();
+            let bytes: Vec<u8> = (0..len)
+                .map(|_| if rnd() % 4 == 0 { rnd() as u8 } else { 0 })
+                .collect();
             s.extend(memory(seq, 0x5000_0000 + off, &bytes));
             seq += 1;
             s.extend(memory(seq, 0x6000_0000, &vec![0u8; 8192 + 17]));
@@ -981,12 +1148,20 @@ mod tests {
     }
 
     fn roundtrip(opts: &Options, threads: usize) -> Stats {
-        let dir = std::env::temp_dir().join(format!("larp-pack-test-{}-{}-{}", std::process::id(), opts.cache, opts.block));
+        let dir = std::env::temp_dir().join(format!(
+            "larp-pack-test-{}-{}-{}",
+            std::process::id(),
+            opts.cache,
+            opts.block
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         let s = stream();
         std::fs::write(dir.join("calls.bin"), &s).unwrap();
         let stats = pack_file(&dir.join("calls.bin"), &dir.join("calls.pack"), opts).unwrap();
-        assert_eq!(stats.file_bytes, std::fs::metadata(dir.join("calls.pack")).unwrap().len());
+        assert_eq!(
+            stats.file_bytes,
+            std::fs::metadata(dir.join("calls.pack")).unwrap().len()
+        );
         let mut back = STREAM_MAGIC.to_vec();
         for b in Unpacker::open(&dir.join("calls.pack"), threads, true).unwrap() {
             back.extend_from_slice(&b.unwrap());
@@ -998,20 +1173,56 @@ mod tests {
 
     #[test]
     fn packed_streams_unpack_to_the_same_bytes() {
-        let s = roundtrip(&Options { level: 3, threads: 3, block: 100_000, cache: 1 << 20 }, 3);
+        let s = roundtrip(
+            &Options {
+                level: 3,
+                threads: 3,
+                block: 100_000,
+                cache: 1 << 20,
+            },
+            3,
+        );
         assert!(s.blocks > 10);
-        assert!(s.op_cells.iter().all(|&n| n > 0), "every op used: {:?}", s.op_cells);
+        assert!(
+            s.op_cells.iter().all(|&n| n > 0),
+            "every op used: {:?}",
+            s.op_cells
+        );
         assert!(s.file_bytes * 5 < s.out_bytes, "{}", s.text());
         // A shadow too small for the pages: cells are given up and sent again.
-        roundtrip(&Options { level: 1, threads: 1, block: 1 << 20, cache: 5 }, 1);
-        roundtrip(&Options { level: 1, threads: 2, block: 1, cache: 17 }, 4);
+        roundtrip(
+            &Options {
+                level: 1,
+                threads: 1,
+                block: 1 << 20,
+                cache: 5,
+            },
+            1,
+        );
+        roundtrip(
+            &Options {
+                level: 1,
+                threads: 2,
+                block: 1,
+                cache: 17,
+            },
+            4,
+        );
     }
 
     #[test]
     fn the_recorders_packer_packs_the_same() {
         let path = std::env::temp_dir().join(format!("larp-pack-bg-{}.pack", std::process::id()));
         let s = stream();
-        let bg = Background::new(io::BufWriter::new(std::fs::File::create(&path).unwrap()), &Options { block: 70_000, threads: 2, ..Options::default() }).unwrap();
+        let bg = Background::new(
+            io::BufWriter::new(std::fs::File::create(&path).unwrap()),
+            &Options {
+                block: 70_000,
+                threads: 2,
+                ..Options::default()
+            },
+        )
+        .unwrap();
         let mut at = STREAM_MAGIC.len();
         while at < s.len() {
             let n = 4 + u32::from_le_bytes(s[at..at + 4].try_into().unwrap()) as usize;
@@ -1033,12 +1244,22 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("larp-pack-damaged-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("calls.bin"), stream()).unwrap();
-        pack_file(&dir.join("calls.bin"), &dir.join("calls.pack"), &Options { block: 50_000, ..Options::default() }).unwrap();
+        pack_file(
+            &dir.join("calls.bin"),
+            &dir.join("calls.pack"),
+            &Options {
+                block: 50_000,
+                ..Options::default()
+            },
+        )
+        .unwrap();
         let mut p = std::fs::read(dir.join("calls.pack")).unwrap();
         let n = p.len();
         p[n / 2] ^= 0x40;
         std::fs::write(dir.join("calls.pack"), &p).unwrap();
-        let failed = Unpacker::open(&dir.join("calls.pack"), 2, false).unwrap().any(|b| b.is_err());
+        let failed = Unpacker::open(&dir.join("calls.pack"), 2, false)
+            .unwrap()
+            .any(|b| b.is_err());
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(failed);
     }

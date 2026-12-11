@@ -50,7 +50,14 @@ fn barrier_groups_map_texture_and_buffer_records() {
     };
     let global = [7u8; 16];
     let mut groups = [0u8; 48];
-    for (i, (kind, ptr)) in [(1u32, tex.as_ptr()), (2, buf.as_ptr()), (0, global.as_ptr())].into_iter().enumerate() {
+    for (i, (kind, ptr)) in [
+        (1u32, tex.as_ptr()),
+        (2, buf.as_ptr()),
+        (0, global.as_ptr()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
         groups[i * 16..i * 16 + 4].copy_from_slice(&kind.to_le_bytes());
         groups[i * 16 + 4..i * 16 + 8].copy_from_slice(&1u32.to_le_bytes());
         groups[i * 16 + 8..i * 16 + 16].copy_from_slice(&(ptr as u64).to_le_bytes());
@@ -121,19 +128,34 @@ fn records_parse_back() {
     }
     let r = super::rec::records(&s).unwrap();
     assert_eq!(r.len(), 2);
-    assert_eq!((r[0].seq, r[0].thread, r[0].table, r[0].slot, r[0].payload), (1, 9, 4, 30, &b"ab"[..]));
+    assert_eq!(
+        (r[0].seq, r[0].thread, r[0].table, r[0].slot, r[0].payload),
+        (1, 9, 4, 30, &b"ab"[..])
+    );
     assert_eq!(r[1].payload.len(), 0);
 }
 
 #[test]
 fn the_live_oracle_takes_a_range_or_the_window() {
     use super::bench::LiveFrames;
-    assert_eq!(super::oracle_frames("window"), Some(LiveFrames::Window { most: None }));
-    assert_eq!(super::oracle_frames("window:4"), Some(LiveFrames::Window { most: Some(4) }));
+    assert_eq!(
+        super::oracle_frames("window"),
+        Some(LiveFrames::Window { most: None })
+    );
+    assert_eq!(
+        super::oracle_frames("window:4"),
+        Some(LiveFrames::Window { most: Some(4) })
+    );
     assert_eq!(super::oracle_frames("window:0"), None);
     assert_eq!(super::oracle_frames("window:x"), None);
-    assert_eq!(super::oracle_frames("120:128"), Some(LiveFrames::Range(120, 128)));
-    assert_eq!(super::oracle_frames(" 3 : 5 "), Some(LiveFrames::Range(3, 5)));
+    assert_eq!(
+        super::oracle_frames("120:128"),
+        Some(LiveFrames::Range(120, 128))
+    );
+    assert_eq!(
+        super::oracle_frames(" 3 : 5 "),
+        Some(LiveFrames::Range(3, 5))
+    );
     assert_eq!(super::oracle_frames("arm"), None);
     assert_eq!(super::oracle_frames("1:x"), None);
 }
@@ -142,7 +164,10 @@ fn the_live_oracle_takes_a_range_or_the_window() {
 fn the_window_follows_a_route_start_after_a_delay() {
     use std::time::Duration;
     assert_eq!(super::route_delay("route"), Some(Duration::from_secs(10)));
-    assert_eq!(super::route_delay("route:2.5"), Some(Duration::from_millis(2500)));
+    assert_eq!(
+        super::route_delay("route:2.5"),
+        Some(Duration::from_millis(2500))
+    );
     assert_eq!(super::route_delay("route:0"), Some(Duration::ZERO));
     assert_eq!(super::route_delay("routes"), None);
     assert_eq!(super::route_delay("route:-1"), None);
@@ -152,24 +177,41 @@ fn the_window_follows_a_route_start_after_a_delay() {
 #[test]
 fn a_journal_of_title_reads_round_trips() {
     use super::side::Journal;
-    let j = Journal(vec![(0x2000_0000, vec![1, 2, 3]), (0x2000_1000, vec![9; 80])]);
+    let j = Journal(vec![
+        (0x2000_0000, vec![1, 2, 3]),
+        (0x2000_1000, vec![9; 80]),
+    ]);
     let mut r = Rec::event(super::rec::Ev::Side);
     j.put(&mut r);
     r.v(0xabcdu16);
     let mut rd = Rd::new(r.payload());
     let back = Journal::read(&mut rd);
     assert_eq!(back.0, j.0);
-    assert_eq!(rd.v::<u16>(), 0xabcd, "the reader stops at the journal's end");
+    assert_eq!(
+        rd.v::<u16>(),
+        0xabcd,
+        "the reader stops at the journal's end"
+    );
 }
 
 #[test]
 fn the_runs_arena_answers_and_read_back_cases_play_back() {
     crate::bvh::replay_answer(0, 0x5000, 0x300);
     crate::bvh::replay_answer(0, 0x5000, 0x400);
-    assert_eq!(crate::bvh::replayed_answer(0, 0x5000), 0x400, "the latest answer stands");
+    assert_eq!(
+        crate::bvh::replayed_answer(0, 0x5000),
+        0x400,
+        "the latest answer stands"
+    );
     assert_eq!(crate::bvh::replayed_answer(1, 0x5000), 0);
     use crate::copyback::buffers::Case;
-    for c in [Case::RegionMap, Case::QueryTarget, Case::WaterTarget, Case::Item, Case::ReadMap] {
+    for c in [
+        Case::RegionMap,
+        Case::QueryTarget,
+        Case::WaterTarget,
+        Case::Item,
+        Case::ReadMap,
+    ] {
         assert_eq!(Case::from_u8(c as u8), Some(c));
     }
     assert_eq!(Case::from_u8(5), None);

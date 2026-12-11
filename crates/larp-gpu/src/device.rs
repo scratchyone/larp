@@ -137,7 +137,10 @@ pub extern "system" fn create(
     }
     // SAFETY: checked non-null; the title passes its parameters and an id.
     let (version, iid) = unsafe { (parameters.read(), &*iid) };
-    tracing::info!(version = format_args!("{version:#x}"), "device: D3D12.X device made");
+    tracing::info!(
+        version = format_args!("{version:#x}"),
+        "device: D3D12.X device made"
+    );
     if version != CHECKED_VERSION {
         tracing::warn!(
             version = format_args!("{version:#x}"),
@@ -283,7 +286,11 @@ extern "system" fn check_feature_support(
         FORMAT_SUPPORT => 12,
         MULTISAMPLE => 16,
         _ => {
-            tracing::warn!(feature, size, "device: a feature query not implemented; refused");
+            tracing::warn!(
+                feature,
+                size,
+                "device: a feature query not implemented; refused"
+            );
             return E_NOTIMPL;
         }
     };

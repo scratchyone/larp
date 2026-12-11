@@ -102,7 +102,10 @@ impl Ask {
     #[cfg(feature = "diagnostics")]
     #[inline]
     pub(crate) fn new(who: Who, declared: Option<u64>) -> Ask {
-        Ask { who, declared: declared.unwrap_or(u64::MAX) }
+        Ask {
+            who,
+            declared: declared.unwrap_or(u64::MAX),
+        }
     }
 
     #[cfg(not(feature = "diagnostics"))]
@@ -288,7 +291,11 @@ mod on {
     /// Bytes of `[a, b)` inside `v` (sorted and joined).
     fn over(v: &[(usize, usize)], a: usize, b: usize) -> u64 {
         let first = v.partition_point(|r| r.1 <= a);
-        v[first..].iter().take_while(|r| r.0 < b).map(|r| (r.1.min(b) - r.0.max(a)) as u64).sum()
+        v[first..]
+            .iter()
+            .take_while(|r| r.0 < b)
+            .map(|r| (r.1.min(b) - r.0.max(a)) as u64)
+            .sum()
     }
 
     // ----- The write-combined heap's buffers -----
@@ -352,11 +359,13 @@ mod on {
         use crate::bufobj::seen::Verdict;
         match d.map(|d| (d.verdict, d.start, d.len)) {
             None => E_COH_NONE,
-            Some((Verdict::Registered(_), start, len)) => match crate::bufobj::at(start).filter(|o| o.len == len) {
-                Some(o) if o.in_class() => E_COH_OBJECT,
-                Some(_) => E_COH_LEFT,
-                None => E_COH_OTHER,
-            },
+            Some((Verdict::Registered(_), start, len)) => {
+                match crate::bufobj::at(start).filter(|o| o.len == len) {
+                    Some(o) if o.in_class() => E_COH_OBJECT,
+                    Some(_) => E_COH_LEFT,
+                    None => E_COH_OTHER,
+                }
+            }
             Some((Verdict::Out(Out::GpuWrite), ..)) => E_COH_GPU,
             Some((Verdict::Out(Out::Readback), ..)) => E_COH_READBACK,
             Some((Verdict::Out(Out::ReadbackObject), ..)) => E_COH_RB_OBJECT,
@@ -371,8 +380,10 @@ mod on {
         let rest = (b - a - in_wc) as u64;
         if rest > 0 {
             let others = minus(&[(a, b)], &wc);
-            let coherent: Vec<(usize, usize)> =
-                others.into_iter().filter(|&(p, q)| crate::regions::in_coherent(p, q - p)).collect();
+            let coherent: Vec<(usize, usize)> = others
+                .into_iter()
+                .filter(|&(p, q)| crate::regions::in_coherent(p, q - p))
+                .collect();
             if !coherent.is_empty() {
                 let mut in_coherent = 0;
                 for &(p, q) in &coherent {
@@ -470,8 +481,14 @@ mod on {
     ];
     /// What a mixed one holds.
     const MIX: usize = 6;
-    const MIX_WORDS: [&str; MIX] =
-        ["beyond declared", "no CPU write", "ended by ours", "no buffer or chunk", "open lock", "other"];
+    const MIX_WORDS: [&str; MIX] = [
+        "beyond declared",
+        "no CPU write",
+        "ended by ours",
+        "no buffer or chunk",
+        "open lock",
+        "other",
+    ];
 
     // ----- Counts -----
 
@@ -556,7 +573,13 @@ mod on {
     /// A unit of `shadow` over `[from, to)` ended (`Batch::update`), its
     /// `members` the refresh steps it merged, in order. For
     /// [`Unit::Update`] what [`begin`] opened on this thread is closed.
-    pub(crate) fn end(shadow: &crate::shadow::Shadow, from: usize, to: usize, members: &[(usize, usize, Ask)], unit: Unit) {
+    pub(crate) fn end(
+        shadow: &crate::shadow::Shadow,
+        from: usize,
+        to: usize,
+        members: &[(usize, usize, Ask)],
+        unit: Unit,
+    ) {
         let record = if unit == Unit::Update {
             RECORD.with(|r| {
                 let mut r = r.borrow_mut();
@@ -577,13 +600,29 @@ mod on {
             members
                 .iter()
                 .filter(|m| m.2.declared != u64::MAX)
-                .map(|m| (m.0, m.0.saturating_add(m.2.declared.min(usize::MAX as u64) as usize)))
+                .map(|m| {
+                    (
+                        m.0,
+                        m.0.saturating_add(m.2.declared.min(usize::MAX as u64) as usize),
+                    )
+                })
                 .collect(),
         );
-        let unknown: Vec<(usize, usize)> =
-            union(members.iter().filter(|m| m.2.declared == u64::MAX).map(|m| (m.0, m.0 + m.1)).collect());
+        let unknown: Vec<(usize, usize)> = union(
+            members
+                .iter()
+                .filter(|m| m.2.declared == u64::MAX)
+                .map(|m| (m.0, m.0 + m.1))
+                .collect(),
+        );
         let unknown = minus(&unknown, &known);
-        let all = union(members.iter().map(|m| (m.0, m.0 + m.1)).chain(known.iter().copied()).collect());
+        let all = union(
+            members
+                .iter()
+                .map(|m| (m.0, m.0 + m.1))
+                .chain(known.iter().copied())
+                .collect(),
+        );
         let mut split = [0u64; 4];
         let mut by_event = [0u64; EVENTS];
         let mut asked_bytes = 0u64;
@@ -627,8 +666,13 @@ mod on {
             let open = by_event[E_OPEN];
             let other = asked_bytes.saturating_sub(never + ours + nothing + open);
             let all = asked_bytes;
-            let only = [beyond, never, ours, nothing, open].iter().position(|&v| v >= all && all > 0);
-            (only.unwrap_or(5), [beyond, never, ours, nothing, open, other].map(|v| v > 0))
+            let only = [beyond, never, ours, nothing, open]
+                .iter()
+                .position(|&v| v >= all && all > 0);
+            (
+                only.unwrap_or(5),
+                [beyond, never, ours, nothing, open, other].map(|v| v > 0),
+            )
         });
         let merged = members.len() > 1;
         let mixed = members.iter().any(|m| m.2.who != who);
@@ -700,7 +744,13 @@ mod on {
         c.asked += asked_bytes;
         c.said += record.said;
         c.who[who as usize] += 1;
-        for (e, v) in s.ever.iter_mut().zip([1, u64::from(asked), record.asked.len() as u64, record.ask_us, asked_bytes]) {
+        for (e, v) in s.ever.iter_mut().zip([
+            1,
+            u64::from(asked),
+            record.asked.len() as u64,
+            record.ask_us,
+            asked_bytes,
+        ]) {
             *e += v;
         }
     }
@@ -719,7 +769,12 @@ mod on {
         let taken = {
             let mut stats = STATS.lock().unwrap_or_else(|e| e.into_inner());
             let s = stats.get_or_insert_with(Stats::default);
-            (std::mem::take(&mut s.rows), std::mem::take(&mut s.res), std::mem::take(&mut s.copies), s.ever)
+            (
+                std::mem::take(&mut s.rows),
+                std::mem::take(&mut s.res),
+                std::mem::take(&mut s.copies),
+                s.ever,
+            )
         };
         let (rows, res, copies, ever) = taken;
         let per = |n: u64| n as f64 / frames;
@@ -734,7 +789,11 @@ mod on {
              {} refreshes, {} that asked, {} askings in {:.0} ms about {:.0} MB, {} repeats asked for nothing",
             per(units),
             per(distinct),
-            if distinct > 0 { units as f64 / distinct as f64 } else { 0.0 },
+            if distinct > 0 {
+                units as f64 / distinct as f64
+            } else {
+                0.0
+            },
             per(sum(|r| r.asking)),
             per(sum(|r| r.askings)),
             sum(|r| r.ask_us) as f64 / 1e3 / frames,
@@ -759,7 +818,12 @@ mod on {
         let mut rows: Vec<((usize, Who), Row)> = rows.into_iter().collect();
         rows.sort_by(|a, b| b.1.ask_us.cmp(&a.1.ask_us).then(b.1.units.cmp(&a.1.units)));
         let mut names: HashMap<usize, String> = HashMap::new();
-        let mut name = |base: usize| names.entry(base).or_insert_with(|| crate::regions::describe(base)).clone();
+        let mut name = |base: usize| {
+            names
+                .entry(base)
+                .or_insert_with(|| crate::regions::describe(base))
+                .clone()
+        };
         for ((base, who), r) in &rows {
             tracing::debug!(
                 "  ask-why {} | {}: {:.1} refreshes, {:.1} asking ({:.1} askings, {:.2} ms); {:.2} MB refreshed, {:.2} MB \
@@ -790,9 +854,17 @@ mod on {
         let mut res: Vec<(usize, Res)> = res.into_iter().collect();
         res.sort_by(|a, b| b.1.units.cmp(&a.1.units));
         let list = |words: &[&str], v: &[u64]| -> String {
-            let parts: Vec<String> =
-                words.iter().zip(v).filter(|(_, n)| **n > 0).map(|(w, n)| format!("{w} {:.1}", per(*n))).collect();
-            if parts.is_empty() { "none".to_owned() } else { parts.join(", ") }
+            let parts: Vec<String> = words
+                .iter()
+                .zip(v)
+                .filter(|(_, n)| **n > 0)
+                .map(|(w, n)| format!("{w} {:.1}", per(*n)))
+                .collect();
+            if parts.is_empty() {
+                "none".to_owned()
+            } else {
+                parts.join(", ")
+            }
         };
         for (base, r) in &res {
             let e = |i: usize| mb(r.events[i], frames);
@@ -804,7 +876,11 @@ mod on {
                 per(r.copies),
                 list(&NONE_WORDS, &r.nones),
                 list(&REASON_WORDS, &r.reasons),
-                if r.reasons[5] > 0 { format!(" (mixed holding: {})", list(&MIX_WORDS, &r.mix)) } else { String::new() },
+                if r.reasons[5] > 0 {
+                    format!(" (mixed holding: {})", list(&MIX_WORDS, &r.mix))
+                } else {
+                    String::new()
+                },
             );
             if r.events.iter().any(|&n| n > 0) {
                 tracing::debug!(
@@ -846,7 +922,11 @@ mod on {
                 .filter(|(_, n)| **n > 0)
                 .map(|(w, n)| format!("{w} {:.3}", mb(*n, frames)))
                 .collect();
-            if parts.is_empty() { "none".to_owned() } else { parts.join(", ") }
+            if parts.is_empty() {
+                "none".to_owned()
+            } else {
+                parts.join(", ")
+            }
         };
         let object_words = |d: &Desc| -> String {
             match crate::bufobj::at(d.start).filter(|o| o.len == d.len) {
@@ -857,9 +937,17 @@ mod on {
                 },
             }
         };
-        let mut copies: Vec<(u64, CopyRow)> = copies.into_iter().filter(|c| c.1.askings > 0).collect();
-        copies.sort_by(|a, b| b.1.asked.cmp(&a.1.asked).then(b.1.askings.cmp(&a.1.askings)));
-        let listed = copies.iter().filter(|c| mb(c.1.asked, frames) >= 0.1).count();
+        let mut copies: Vec<(u64, CopyRow)> =
+            copies.into_iter().filter(|c| c.1.askings > 0).collect();
+        copies.sort_by(|a, b| {
+            b.1.asked
+                .cmp(&a.1.asked)
+                .then(b.1.askings.cmp(&a.1.askings))
+        });
+        let listed = copies
+            .iter()
+            .filter(|c| mb(c.1.asked, frames) >= 0.1)
+            .count();
         tracing::debug!(
             "  ask-why copies: {} host copies asked; the {listed} that asked about 0.1 MB a frame or more follow, then \
              every copy that asked by the creation at its start",
@@ -867,7 +955,12 @@ mod on {
         );
         let map = buffers();
         for (id, c) in copies.iter().take(listed) {
-            let (top, n) = c.who.iter().enumerate().max_by_key(|(_, n)| **n).map_or((0, 0), |(i, n)| (i, *n));
+            let (top, n) = c
+                .who
+                .iter()
+                .enumerate()
+                .max_by_key(|(_, n)| **n)
+                .map_or((0, 0), |(i, n)| (i, *n));
             let start = c.start as usize;
             let creation = match c.at_start.flatten() {
                 Some(d) => format!(
@@ -879,7 +972,11 @@ mod on {
                             "; in the heap's registry: initial data {}, {} write locks{}",
                             if b.initial_data { "yes" } else { "no" },
                             b.write_locks,
-                            if b.taken { format!(", the GPU's ({} sent up at unlocks)", b.lock_uploads) } else { String::new() },
+                            if b.taken {
+                                format!(", the GPU's ({} sent up at unlocks)", b.lock_uploads)
+                            } else {
+                                String::new()
+                            },
                         ),
                         _ => String::new(),
                     },
@@ -892,7 +989,11 @@ mod on {
                  class: {}{creation}; {} creations meet the copy",
                 c.start,
                 c.len,
-                if c.window { "a window outside buffers" } else { "a buffer" },
+                if c.window {
+                    "a window outside buffers"
+                } else {
+                    "a buffer"
+                },
                 name(c.base),
                 per(c.units),
                 per(c.askings),
@@ -900,7 +1001,11 @@ mod on {
                 mb(c.asked, frames),
                 mb(c.said, frames),
                 WHO_WORDS[top],
-                if c.units > 0 { n as f64 * 100.0 / c.units as f64 } else { 0.0 },
+                if c.units > 0 {
+                    n as f64 * 100.0 / c.units as f64
+                } else {
+                    0.0
+                },
                 class_words(&c.events),
                 c.creations,
             );
@@ -943,7 +1048,9 @@ mod on {
             }
             g.len = (g.len.0.min(c.len), g.len.1.max(c.len));
             if let Some(d) = d {
-                g.wider += u64::from(c.start < d.start as u64 || c.start + c.len > (d.start + d.len) as u64);
+                g.wider += u64::from(
+                    c.start < d.start as u64 || c.start + c.len > (d.start + d.len) as u64,
+                );
                 if let Some(o) = crate::bufobj::at(d.start).filter(|o| o.len == d.len) {
                     match o.left_words() {
                         None => g.in_class += 1,
@@ -953,13 +1060,26 @@ mod on {
             }
         }
         let mut groups: Vec<_> = groups.into_iter().collect();
-        groups.sort_by(|a, b| b.1.askings.cmp(&a.1.askings).then(b.1.asked.cmp(&a.1.asked)));
+        groups.sort_by(|a, b| {
+            b.1.askings
+                .cmp(&a.1.askings)
+                .then(b.1.asked.cmp(&a.1.asked))
+        });
         for ((base, kind), g) in &groups {
-            let (top, n) = g.who.iter().enumerate().max_by_key(|(_, n)| **n).map_or((0, 0), |(i, n)| (i, *n));
+            let (top, n) = g
+                .who
+                .iter()
+                .enumerate()
+                .max_by_key(|(_, n)| **n)
+                .map_or((0, 0), |(i, n)| (i, *n));
             let objects = if g.in_class + g.left.values().sum::<u64>() == 0 {
                 String::new()
             } else {
-                let left: Vec<String> = g.left.iter().map(|(w, n)| format!("{n} that left it by {w}")).collect();
+                let left: Vec<String> = g
+                    .left
+                    .iter()
+                    .map(|(w, n)| format!("{n} that left it by {w}"))
+                    .collect();
                 format!(
                     "; buffer objects: {} in the class{}{}",
                     g.in_class,
@@ -973,16 +1093,25 @@ mod on {
                  ({} copies span more than it)",
                 name(*base),
                 g.copies,
-                if g.len.0 == g.len.1 { format!("{} B", g.len.0) } else { format!("{} to {} B", g.len.0, g.len.1) },
+                if g.len.0 == g.len.1 {
+                    format!("{} B", g.len.0)
+                } else {
+                    format!("{} to {} B", g.len.0, g.len.1)
+                },
                 per(g.units),
                 per(g.askings),
                 mb(g.asked, frames),
                 mb(g.said, frames),
                 WHO_WORDS[top],
-                if g.units > 0 { n as f64 * 100.0 / g.units as f64 } else { 0.0 },
+                if g.units > 0 {
+                    n as f64 * 100.0 / g.units as f64
+                } else {
+                    0.0
+                },
                 class_words(&g.events),
                 match kind {
-                    Some(kind) => format!("the creation at their start: {}", Desc::kind_words(kind)),
+                    Some(kind) =>
+                        format!("the creation at their start: {}", Desc::kind_words(kind)),
                     None => "no creation seen at their start".to_owned(),
                 },
                 objects,

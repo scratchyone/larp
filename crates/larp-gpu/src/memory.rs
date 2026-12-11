@@ -115,7 +115,10 @@ impl Numbered {
     }
 
     fn key(&self) -> (usize, u64) {
-        (Arc::as_ptr(&self.shadow) as usize, self.section.map_or(u64::MAX, |s| s.0))
+        (
+            Arc::as_ptr(&self.shadow) as usize,
+            self.section.map_or(u64::MAX, |s| s.0),
+        )
     }
 }
 
@@ -138,7 +141,8 @@ static NO_NUMBER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::n
 
 /// Copies let go because only this table still held them
 /// ([`Memory::orphans`]), since the start, and their bytes.
-static ORPHANS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+static ORPHANS: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// Whether a numbered copy is let go: only this table holds it (`holders`,
 /// the strong count of its `Arc`, is 1) and nothing named it for
@@ -201,7 +205,8 @@ pub(crate) fn held() -> [u64; 6] {
 /// Per frame, what the lists of shaders that read title memory by address
 /// asked of the refreshes ([`ready`]): lists that looked over the numbered
 /// copies, then copies and bytes brought up to date, and left out as idle.
-static WHOLE: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+static WHOLE: [std::sync::atomic::AtomicU64; 5] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 const W_LISTS: usize = 0;
 const W_REFRESHED: usize = 1;
 const W_IDLE: usize = 3;
@@ -240,7 +245,9 @@ impl Memory {
         // PC's memory each was a trip over the bus.
         let directory = match host.card_mapped_buffer(crate::hostmem::Pool::Bind, dwords * 4) {
             Some((buffer, data)) => {
-                crate::host::name(&buffer, || "title memory by address: directory, in the card's memory".into());
+                crate::host::name(&buffer, || {
+                    "title memory by address: directory, in the card's memory".into()
+                });
                 // SAFETY: a fresh mapping of that many bytes.
                 unsafe { std::ptr::write_bytes(data, 0, (dwords * 4) as usize) };
                 // SAFETY: a live buffer.
@@ -257,7 +264,11 @@ impl Memory {
         };
         #[cfg(feature = "diagnostics")]
         DIRECTORY_ON_CARD.store(
-            if crate::host::heap_kind(&directory.0).contains("PC memory") { 1 } else { 2 },
+            if crate::host::heap_kind(&directory.0).contains("PC memory") {
+                1
+            } else {
+                2
+            },
             std::sync::atomic::Ordering::Relaxed,
         );
         // The faults: in the PC's memory. Shaders store to them only for a
@@ -304,7 +315,9 @@ impl Memory {
             return Err("not the title's memory");
         }
         // A piece's address is no memory of the process's (`crate::pieces`).
-        if !crate::pieces::holds(start, PAGE) && !crate::texture::committed(start as *const u8, PAGE as usize) {
+        if !crate::pieces::holds(start, PAGE)
+            && !crate::texture::committed(start as *const u8, PAGE as usize)
+        {
             self.refused.insert(page);
             return Err("not the title's memory");
         }
@@ -328,7 +341,10 @@ impl Memory {
             let at = (start - first) / SECTION * SECTION;
             (at, SECTION.min(len - at))
         });
-        let key = (Arc::as_ptr(&shadow) as usize, section.map_or(u64::MAX, |s| s.0));
+        let key = (
+            Arc::as_ptr(&shadow) as usize,
+            section.map_or(u64::MAX, |s| s.0),
+        );
         let n = match self.by_shadow.get(&key) {
             Some(&n) => usize::from(n),
             None => {
@@ -498,14 +514,21 @@ impl Memory {
             .filter(|(_, c)| orphaned(Arc::strong_count(&c.shadow), c.used.get(), now))
             .map(|(n, _)| n)
             .collect();
-        let gone: Vec<Arc<Shadow>> = numbers.into_iter().filter_map(|n| self.take_back(n)).map(|c| c.shadow).collect();
+        let gone: Vec<Arc<Shadow>> = numbers
+            .into_iter()
+            .filter_map(|n| self.take_back(n))
+            .map(|c| c.shadow)
+            .collect();
         if !gone.is_empty() {
             // No number was handed out, but the view heaps' slots of these
             // show the null view from their next look on (`ready`): a slot
             // keeps the buffer it views.
             self.handed += 1;
             ORPHANS[0].fetch_add(gone.len() as u64, std::sync::atomic::Ordering::Relaxed);
-            ORPHANS[1].fetch_add(gone.iter().map(|s| s.span().1).sum::<u64>(), std::sync::atomic::Ordering::Relaxed);
+            ORPHANS[1].fetch_add(
+                gone.iter().map(|s| s.span().1).sum::<u64>(),
+                std::sync::atomic::Ordering::Relaxed,
+            );
         }
         gone
     }
@@ -621,11 +644,16 @@ pub(crate) fn where_text() -> String {
     let copies: Vec<String> = by
         .iter()
         .map(|(p, n, len, n_now, len_now)| {
-            format!("{p} {n} ({:.1} MB; named this frame {n_now}, {:.1} MB)", *len as f64 / 1e6, *len_now as f64 / 1e6)
+            format!(
+                "{p} {n} ({:.1} MB; named this frame {n_now}, {:.1} MB)",
+                *len as f64 / 1e6,
+                *len_now as f64 / 1e6
+            )
         })
         .collect();
     let heap_kind = |r: &Option<ID3D12Resource>| {
-        r.as_ref().map_or_else(|| "none".to_owned(), crate::host::heap_kind)
+        r.as_ref()
+            .map_or_else(|| "none".to_owned(), crate::host::heap_kind)
     };
     format!(
         "directory {}, fault notes {}, numbered copies by placement: {}",
@@ -644,9 +672,18 @@ pub(crate) fn numbered() -> (usize, usize, u32, u64, u64) {
     let (now, recent) = memory().as_ref().map_or((0, 0), |m| {
         let now = crate::frame::current();
         let live = m.copies.iter().flatten();
-        (live.clone().count(), live.filter(|c| c.used.get() + IDLE_FRAMES > now).count())
+        (
+            live.clone().count(),
+            live.filter(|c| c.used.get() + IDLE_FRAMES > now).count(),
+        )
     });
-    (now, recent, COPIES, GIVEN_BACK.swap(0, Relaxed), NO_NUMBER.swap(0, Relaxed))
+    (
+        now,
+        recent,
+        COPIES,
+        GIVEN_BACK.swap(0, Relaxed),
+        NO_NUMBER.swap(0, Relaxed),
+    )
 }
 
 /// The report's line of title memory by address (diagnostics): the numbered copies and what
@@ -728,7 +765,14 @@ pub(crate) fn ready(
         // Held for the heap's life: not given back with a list's slots.
         let base = heap.dynamic(COPIES + 1)?;
         heap.null_raw_uav_at(base);
-        m.heaps.insert(key, HeapRun { base, shown: Vec::new(), handed: 0 });
+        m.heaps.insert(
+            key,
+            HeapRun {
+                base,
+                shown: Vec::new(),
+                handed: 0,
+            },
+        );
     }
     let (handed, copies) = (m.handed, &m.copies);
     let run = m.heaps.get_mut(&key)?;
@@ -803,7 +847,8 @@ pub(crate) fn ready(
             }
             if each == 2 {
                 count(W_REFRESHED, len);
-                c.shadow.refresh(list, start, len, Ask::sizeless(Who::RtWhole));
+                c.shadow
+                    .refresh(list, start, len, Ask::sizeless(Who::RtWhole));
             } else if c.shadow.uploaded() {
                 // A buffer object the title made for the CPU to write and the
                 // GPU to read: that a program storing by address could reach
@@ -823,7 +868,11 @@ pub(crate) fn ready(
             list.keep(faults);
         }
     }
-    Some(Ready { directory: m.directory.2, faults: m.faults.2, base })
+    Some(Ready {
+        directory: m.directory.2,
+        faults: m.faults.2,
+        base,
+    })
 }
 
 #[cfg(test)]
@@ -869,18 +918,29 @@ pub(crate) fn test_insert_heap(heap: &HostHeap, base: u32) {
     let key = std::ptr::from_ref(heap) as usize;
     let mut guard = memory();
     let m = guard.as_mut().expect("TestMemoryGuard must be active");
-    m.heaps.insert(key, HeapRun { base, shown: Vec::new(), handed: 0 });
+    m.heaps.insert(
+        key,
+        HeapRun {
+            base,
+            shown: Vec::new(),
+            handed: 0,
+        },
+    );
 }
 
 #[cfg(test)]
 pub(crate) fn test_has_heap_key(key: usize) -> bool {
-    memory().as_ref().is_some_and(|m| m.heaps.contains_key(&key))
+    memory()
+        .as_ref()
+        .is_some_and(|m| m.heaps.contains_key(&key))
 }
 
 #[cfg(test)]
 pub(crate) fn test_heap_base(heap: &HostHeap) -> Option<u32> {
     let key = std::ptr::from_ref(heap) as usize;
-    memory().as_ref().and_then(|m| m.heaps.get(&key).map(|r| r.base))
+    memory()
+        .as_ref()
+        .and_then(|m| m.heaps.get(&key).map(|r| r.base))
 }
 
 #[cfg(test)]
@@ -898,9 +958,18 @@ mod tests {
     #[test]
     fn a_numbered_copy_another_holder_has_keeps_its_number() {
         for holders in [2, 3, 64] {
-            assert!(!orphaned(holders, 0, 0), "{holders} holders, named this frame");
-            assert!(!orphaned(holders, 0, IDLE_FRAMES), "{holders} holders, idle");
-            assert!(!orphaned(holders, 0, u64::from(u32::MAX)), "{holders} holders, idle for a run");
+            assert!(
+                !orphaned(holders, 0, 0),
+                "{holders} holders, named this frame"
+            );
+            assert!(
+                !orphaned(holders, 0, IDLE_FRAMES),
+                "{holders} holders, idle"
+            );
+            assert!(
+                !orphaned(holders, 0, u64::from(u32::MAX)),
+                "{holders} holders, idle for a run"
+            );
         }
     }
 
@@ -911,7 +980,10 @@ mod tests {
     fn a_numbered_copy_only_the_table_holds_goes_once_idle() {
         let used = 100;
         for now in used..used + IDLE_FRAMES {
-            assert!(!orphaned(1, used, now), "named in frame {used}, asked in frame {now}");
+            assert!(
+                !orphaned(1, used, now),
+                "named in frame {used}, asked in frame {now}"
+            );
         }
         assert!(orphaned(1, used, used + IDLE_FRAMES));
         assert!(orphaned(1, used, used + 10 * IDLE_FRAMES));

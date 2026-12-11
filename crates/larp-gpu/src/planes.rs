@@ -135,7 +135,10 @@ pub(crate) struct Placement {
 }
 
 impl Placement {
-    pub(crate) const WHOLE: Self = Self { source: None, dest: None };
+    pub(crate) const WHOLE: Self = Self {
+        source: None,
+        dest: None,
+    };
 
     pub(crate) fn is_whole(self, width: u64, height: u32) -> bool {
         self.uv(width, height) == [0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0]
@@ -147,18 +150,28 @@ impl Placement {
         if self.dest.is_some_and(|dest| dest != [0.0, 0.0, 1.0, 1.0]) {
             return None;
         }
-        let (source_width, source_height) = self.source.map_or(surface, |[left, top, right, bottom]| {
-            ((right - left) as u64, (bottom - top) as u32)
-        });
+        let (source_width, source_height) =
+            self.source.map_or(surface, |[left, top, right, bottom]| {
+                ((right - left) as u64, (bottom - top) as u32)
+            });
         let (width, height) = size;
-        if source_height == 0 || source_width * 9 != u64::from(source_height) * 16 || width == 0 || height == 0 {
+        if source_height == 0
+            || source_width * 9 != u64::from(source_height) * 16
+            || width == 0
+            || height == 0
+        {
             return None;
         }
         let band = (u64::from(height) * 16 + 4) / 9;
         if band < u64::from(width) {
             let left = (u64::from(width) - band) / 2;
             return Some(Self {
-                dest: Some([left as f32 / width as f32, 0.0, (left + band) as f32 / width as f32, 1.0]),
+                dest: Some([
+                    left as f32 / width as f32,
+                    0.0,
+                    (left + band) as f32 / width as f32,
+                    1.0,
+                ]),
                 ..self
             });
         }
@@ -168,18 +181,31 @@ impl Placement {
         }
         let top = (u64::from(height) - band) / 2;
         Some(Self {
-            dest: Some([0.0, top as f32 / height as f32, 1.0, (top + band) as f32 / height as f32]),
+            dest: Some([
+                0.0,
+                top as f32 / height as f32,
+                1.0,
+                (top + band) as f32 / height as f32,
+            ]),
             ..self
         })
     }
 
     fn uv(self, width: u64, height: u32) -> [f32; 8] {
-        let source = self.source.map_or([0.0, 0.0, 1.0, 1.0], |[left, top, right, bottom]| {
-            [left as f32 / width as f32, top as f32 / height as f32,
-                right as f32 / width as f32, bottom as f32 / height as f32]
-        });
+        let source = self
+            .source
+            .map_or([0.0, 0.0, 1.0, 1.0], |[left, top, right, bottom]| {
+                [
+                    left as f32 / width as f32,
+                    top as f32 / height as f32,
+                    right as f32 / width as f32,
+                    bottom as f32 / height as f32,
+                ]
+            });
         let dest = self.dest.unwrap_or([0.0, 0.0, 1.0, 1.0]);
-        [source[0], source[1], source[2], source[3], dest[0], dest[1], dest[2], dest[3]]
+        [
+            source[0], source[1], source[2], source[3], dest[0], dest[1], dest[2], dest[3],
+        ]
     }
 }
 
@@ -208,7 +234,11 @@ static EXPOSURE_EV: AtomicU32 = AtomicU32::new(0);
 
 /// Sets the live exposure offset in EV (clamped to `-2.0..=2.0`, 0.0 = off).
 pub fn ask_exposure(ev: f64) {
-    let clamped = if ev.is_finite() { (ev as f32).clamp(-2.0, 2.0) } else { 0.0 };
+    let clamped = if ev.is_finite() {
+        (ev as f32).clamp(-2.0, 2.0)
+    } else {
+        0.0
+    };
     EXPOSURE_EV.store(clamped.to_bits(), Ordering::Relaxed);
 }
 
@@ -253,7 +283,8 @@ fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
             tracing::warn!(%error, "present planes: could not create the compositor");
             None
         }
-    }).as_ref()
+    })
+    .as_ref()
 }
 
 impl Pass {
@@ -269,7 +300,10 @@ impl Pass {
             D3D12_ROOT_PARAMETER {
                 ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
                 Anonymous: D3D12_ROOT_PARAMETER_0 {
-                    DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE { NumDescriptorRanges: 1, pDescriptorRanges: &range },
+                    DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
+                        NumDescriptorRanges: 1,
+                        pDescriptorRanges: &range,
+                    },
                 },
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
             },
@@ -310,10 +344,16 @@ impl Pass {
             let mut blob: Option<windows::Win32::Graphics::Direct3D::ID3DBlob> = None;
             D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None)?;
             let blob = blob.ok_or_else(windows::core::Error::empty)?;
-            let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+            let bytes = std::slice::from_raw_parts(
+                blob.GetBufferPointer().cast::<u8>(),
+                blob.GetBufferSize(),
+            );
             crate::pipeline::samplers::know_desc(device, &sampler);
             let root = device.CreateRootSignature(0, bytes)?;
-            Ok(Self { root, made: Mutex::default() })
+            Ok(Self {
+                root,
+                made: Mutex::default(),
+            })
         }
     }
 
@@ -333,11 +373,18 @@ impl Pass {
         pipeline
     }
 
-    fn make(&self, device: &ID3D12Device, format: DXGI_FORMAT) -> windows::core::Result<ID3D12PipelineState> {
+    fn make(
+        &self,
+        device: &ID3D12Device,
+        format: DXGI_FORMAT,
+    ) -> windows::core::Result<ID3D12PipelineState> {
         use windows::core::s;
         let vs = crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1"))?;
         let ps = crate::host::compile(SOURCE, s!("texel"), s!("ps_5_1"))?;
-        let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() };
+        let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE {
+            pShaderBytecode: bytes.as_ptr().cast(),
+            BytecodeLength: bytes.len(),
+        };
         let mut blending = D3D12_BLEND_DESC::default();
         blending.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
         let mut targets = [DXGI_FORMAT_UNKNOWN; 8];
@@ -359,7 +406,10 @@ impl Pass {
                 PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
                 NumRenderTargets: 1,
                 RTVFormats: targets,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
                 ..Default::default()
             })
         }
@@ -383,7 +433,9 @@ impl Composer {
             views: Self::views(device, 1)?,
             capacity: 1,
             // SAFETY: a live device and a defined heap type.
-            step: unsafe { device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) },
+            step: unsafe {
+                device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+            },
             scratch: Vec::new(),
             sources: Vec::new(),
             size: [0, 0],
@@ -391,7 +443,9 @@ impl Composer {
     }
 
     fn views(device: &ID3D12Device, draws: usize) -> windows::core::Result<ID3D12DescriptorHeap> {
-        let count = u32::try_from(draws).ok().and_then(|draws| draws.checked_mul(2))
+        let count = u32::try_from(draws)
+            .ok()
+            .and_then(|draws| draws.checked_mul(2))
             .ok_or_else(windows::core::Error::empty)?;
         // SAFETY: a new descriptor heap, owned by this command-list slot.
         unsafe {
@@ -404,7 +458,12 @@ impl Composer {
         }
     }
 
-    fn prepare(&mut self, device: &ID3D12Device, size: [u32; 2], overlays: usize) -> windows::core::Result<()> {
+    fn prepare(
+        &mut self,
+        device: &ID3D12Device,
+        size: [u32; 2],
+        overlays: usize,
+    ) -> windows::core::Result<()> {
         let draws = overlays.max(1);
         if draws > self.capacity {
             self.views = Self::views(device, draws)?;
@@ -422,7 +481,10 @@ impl Composer {
             // SAFETY: a fresh single-sample render target of the output size.
             unsafe {
                 device.CreateCommittedResource(
-                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                    &D3D12_HEAP_PROPERTIES {
+                        Type: D3D12_HEAP_TYPE_DEFAULT,
+                        ..Default::default()
+                    },
                     D3D12_HEAP_FLAG_NONE,
                     &D3D12_RESOURCE_DESC {
                         Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
@@ -431,7 +493,10 @@ impl Composer {
                         DepthOrArraySize: 1,
                         MipLevels: 1,
                         Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
-                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        SampleDesc: DXGI_SAMPLE_DESC {
+                            Count: 1,
+                            Quality: 0,
+                        },
                         Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
                         ..Default::default()
                     },
@@ -440,7 +505,8 @@ impl Composer {
                     &mut texture,
                 )?;
             }
-            self.scratch.push(texture.ok_or_else(windows::core::Error::empty)?);
+            self.scratch
+                .push(texture.ok_or_else(windows::core::Error::empty)?);
         }
         Ok(())
     }
@@ -463,10 +529,16 @@ impl Composer {
         if size.contains(&0) || !matches!(output_color_space.0, 0 | 1 | 12) {
             return false;
         }
-        let Some(pass) = pass(&host.device) else { return false };
-        let Some(pipeline) = pass.pipeline(&host.device, format) else { return false };
+        let Some(pass) = pass(&host.device) else {
+            return false;
+        };
+        let Some(pipeline) = pass.pipeline(&host.device, format) else {
+            return false;
+        };
         let intermediate_pipeline = if overlays.len() > 1 {
-            let Some(pipeline) = pass.pipeline(&host.device, DXGI_FORMAT_R16G16B16A16_FLOAT) else { return false };
+            let Some(pipeline) = pass.pipeline(&host.device, DXGI_FORMAT_R16G16B16A16_FLOAT) else {
+                return false;
+            };
             Some(pipeline)
         } else {
             None
@@ -477,7 +549,8 @@ impl Composer {
         }
         self.sources.clear();
         self.sources.push(base.texture.clone());
-        self.sources.extend(overlays.iter().map(|plane| plane.texture.clone()));
+        self.sources
+            .extend(overlays.iter().map(|plane| plane.texture.clone()));
         let output_space = output_color_space.0 as u32;
         let intermediate_space = u32::from(output_space != 0);
         let draws = overlays.len().max(1);
@@ -493,29 +566,53 @@ impl Composer {
                     color_space: Some(intermediate_space),
                 }
             };
-            let target = if final_draw { back } else { &self.scratch[draw % 2] };
-            let target_pipeline = if final_draw { &pipeline } else { intermediate_pipeline.as_ref().unwrap() };
+            let target = if final_draw {
+                back
+            } else {
+                &self.scratch[draw % 2]
+            };
+            let target_pipeline = if final_draw {
+                &pipeline
+            } else {
+                intermediate_pipeline.as_ref().unwrap()
+            };
             // SAFETY: intermediate targets rest in shader-resource state;
             // the caller owns the back buffer's transitions.
             unsafe {
                 if !final_draw {
                     list.ResourceBarrier(&[crate::host::transition(
-                        target, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                        target,
+                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                        D3D12_RESOURCE_STATE_RENDER_TARGET,
                     )]);
                 }
             }
             self.draw(
-                host, list, pass, target_pipeline, draw, target, size,
-                if final_draw { output_space } else { intermediate_space },
-                source, overlays.get(draw).copied(),
-                if draw == 0 { exposure_ev().exp2() } else { 1.0 }, final_draw,
+                host,
+                list,
+                pass,
+                target_pipeline,
+                draw,
+                target,
+                size,
+                if final_draw {
+                    output_space
+                } else {
+                    intermediate_space
+                },
+                source,
+                overlays.get(draw).copied(),
+                if draw == 0 { exposure_ev().exp2() } else { 1.0 },
+                final_draw,
             );
             // SAFETY: this draw has finished writing the intermediate target;
             // the next draw samples it, or it remains ready for the next frame.
             unsafe {
                 if !final_draw {
                     list.ResourceBarrier(&[crate::host::transition(
-                        target, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                        target,
+                        D3D12_RESOURCE_STATE_RENDER_TARGET,
+                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
                     )]);
                 }
             }
@@ -545,30 +642,46 @@ impl Composer {
         unsafe {
             let start = self.views.GetCPUDescriptorHandleForHeapStart();
             let gpu = D3D12_GPU_DESCRIPTOR_HANDLE {
-                ptr: self.views.GetGPUDescriptorHandleForHeapStart().ptr + (draw * 2) as u64 * u64::from(self.step),
+                ptr: self.views.GetGPUDescriptorHandleForHeapStart().ptr
+                    + (draw * 2) as u64 * u64::from(self.step),
             };
             for (index, plane) in [Some(base), overlay].into_iter().enumerate() {
-                let cpu = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start.ptr + (draw * 2 + index) * self.step as usize };
-                let (texture, format) = plane.map_or((None, DXGI_FORMAT_R8G8B8A8_UNORM), |plane| (Some(plane.texture), plane.format));
+                let cpu = D3D12_CPU_DESCRIPTOR_HANDLE {
+                    ptr: start.ptr + (draw * 2 + index) * self.step as usize,
+                };
+                let (texture, format) = plane.map_or((None, DXGI_FORMAT_R8G8B8A8_UNORM), |plane| {
+                    (Some(plane.texture), plane.format)
+                });
                 let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
                     Format: format,
                     ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
                     Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
                     Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                        Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
+                        Texture2D: D3D12_TEX2D_SRV {
+                            MipLevels: 1,
+                            ..Default::default()
+                        },
                     },
                 };
-                host.device.CreateShaderResourceView(texture, Some(&view), cpu);
+                host.device
+                    .CreateShaderResourceView(texture, Some(&view), cpu);
                 crate::shows::wrote(cpu, texture, "as a pass's view of a plane");
                 if let Some(plane) = plane {
                     let desc = plane.texture.GetDesc();
                     let mut placement = plane.placement;
-                    if index == 1 && !crate::hud_layout::active()
+                    if index == 1
+                        && !crate::hud_layout::active()
                         && larp_core::NATIVE_OUTPUT.get() == Some(&(size[0], size[1]))
                     {
-                        placement = placement.center_legacy_ui((desc.Width, desc.Height), (size[0], size[1])).unwrap_or(placement);
+                        placement = placement
+                            .center_legacy_ui((desc.Width, desc.Height), (size[0], size[1]))
+                            .unwrap_or(placement);
                     }
-                    for (offset, value) in placement.uv(desc.Width, desc.Height).into_iter().enumerate() {
+                    for (offset, value) in placement
+                        .uv(desc.Width, desc.Height)
+                        .into_iter()
+                        .enumerate()
+                    {
                         constants[index * 8 + offset] = value.to_bits();
                     }
                 }
@@ -596,8 +709,15 @@ impl Composer {
                 MaxDepth: 1.0,
                 ..Default::default()
             })]);
-            list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: size[0] as i32, bottom: size[1] as i32 }]);
-            list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            list.RSSetScissorRects(&[RECT {
+                left: 0,
+                top: 0,
+                right: size[0] as i32,
+                bottom: size[1] as i32,
+            }]);
+            list.IASetPrimitiveTopology(
+                windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+            );
             list.DrawInstanced(3, 1, 0, 0);
         }
     }
@@ -606,8 +726,12 @@ impl Composer {
 /// A legal float-sampled view of a present plane. sRGB resources are read
 /// as UNORM because their declared PresentX colour space controls decoding.
 pub(crate) fn view(desc: &D3D12_RESOURCE_DESC) -> Option<DXGI_FORMAT> {
-    if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.DepthOrArraySize != 1
-        || desc.SampleDesc.Count != 1 || desc.Flags.contains(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)
+    if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        || desc.DepthOrArraySize != 1
+        || desc.SampleDesc.Count != 1
+        || desc
+            .Flags
+            .contains(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)
     {
         return None;
     }

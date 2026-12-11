@@ -52,18 +52,18 @@ pub mod bench;
 pub(crate) mod card;
 mod custom;
 mod gate;
-mod methods;
 pub(crate) mod mem;
+mod methods;
+pub mod oracle;
 pub mod pack;
 pub mod play;
+pub mod png;
+pub mod probe;
+pub mod ranges;
 pub(crate) mod rec;
 pub(crate) mod side;
 #[cfg(test)]
 mod tests;
-pub mod oracle;
-pub mod probe;
-pub mod png;
-pub mod ranges;
 pub mod timing;
 pub mod verify;
 
@@ -193,14 +193,21 @@ struct Config {
     index: std::sync::atomic::AtomicU32,
 }
 
-static FENCES: std::sync::Mutex<std::collections::BTreeSet<u64>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+static FENCES: std::sync::Mutex<std::collections::BTreeSet<u64>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
 
 pub(crate) fn fences_made(fence: u64) {
-    FENCES.lock().unwrap_or_else(|e| e.into_inner()).insert(fence);
+    FENCES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(fence);
 }
 
 pub(crate) fn fences_gone(fence: u64) {
-    FENCES.lock().unwrap_or_else(|e| e.into_inner()).remove(&fence);
+    FENCES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&fence);
 }
 
 /// The window opens: the card's state (`card.pack`) and every live fence's
@@ -209,7 +216,8 @@ fn open_window(config: &Config, frame: u64) {
     let started = std::time::Instant::now();
     mem::window_opens();
     let index = config.index.load(Ordering::Relaxed);
-    let tally = card::Pack::create(&config.dir.join(pack_name(index))).and_then(|mut pack| card::snapshot_counted(&mut pack));
+    let tally = card::Pack::create(&config.dir.join(pack_name(index)))
+        .and_then(|mut pack| card::snapshot_counted(&mut pack));
     for &f in FENCES.lock().unwrap_or_else(|e| e.into_inner()).iter() {
         let mut r = rec::Rec::event(rec::Ev::Fence);
         r.v(f).v(crate::fence::value(f as crate::object::This));
@@ -225,15 +233,23 @@ fn open_window(config: &Config, frame: u64) {
     }
     route_window_taken();
     match tally {
-        Ok(t) => tracing::info!(frame, ms = started.elapsed().as_millis() as u64, tally = ?t, "replay capture: the window opens"),
-        Err(e) => tracing::error!(%e, frame, "replay capture: the card's state could not be taken; a trimmed play of this capture will differ"),
+        Ok(t) => {
+            tracing::info!(frame, ms = started.elapsed().as_millis() as u64, tally = ?t, "replay capture: the window opens")
+        }
+        Err(e) => {
+            tracing::error!(%e, frame, "replay capture: the card's state could not be taken; a trimmed play of this capture will differ")
+        }
     }
 }
 
 /// Window `index`'s card state file: `card.pack` for the first (as
 /// single-window captures have it), `card-<n>.pack` after.
 pub(crate) fn pack_name(index: u32) -> String {
-    if index == 0 { "card.pack".into() } else { format!("card-{index}.pack") }
+    if index == 0 {
+        "card.pack".into()
+    } else {
+        format!("card-{index}.pack")
+    }
 }
 
 static CONFIG: std::sync::OnceLock<Option<Config>> = std::sync::OnceLock::new();
@@ -326,7 +342,12 @@ pub(crate) fn reserved(base: usize, len: usize, kind: u32, flags: u64, protect: 
         return;
     }
     let mut r = rec::Rec::event(rec::Ev::Reserved);
-    r.v(base as u64).v(len as u64).v(kind).v(flags).v(protect).v(u8::from(placed));
+    r.v(base as u64)
+        .v(len as u64)
+        .v(kind)
+        .v(flags)
+        .v(protect)
+        .v(u8::from(placed));
     r.finish();
     mem::reserved_seen(base, len, kind & 0x0020_0000 != 0);
 }
@@ -368,7 +389,10 @@ pub(crate) fn frame_presented() {
         {
             config.opened.store(frame, Ordering::Relaxed);
             open_window(config, frame);
-            bench::window_opens(frame, config.after.unwrap_or(config.last.saturating_sub(frame)));
+            bench::window_opens(
+                frame,
+                config.after.unwrap_or(config.last.saturating_sub(frame)),
+            );
         }
     };
     if reads && capturing() {
@@ -378,7 +402,9 @@ pub(crate) fn frame_presented() {
     }
     let Some(config) = config else { return };
     let opened = config.opened.load(Ordering::Relaxed);
-    let window_ends = config.after.is_some_and(|after| opened != 0 && frame >= opened + after);
+    let window_ends = config
+        .after
+        .is_some_and(|after| opened != 0 && frame >= opened + after);
     if window_ends {
         let index = config.index.fetch_add(1, Ordering::Relaxed);
         let mut r = rec::Rec::event(rec::Ev::WindowEnd);
@@ -411,7 +437,13 @@ fn finish(config: &Config) {
         tracing::error!(%e, "replay capture: ranges.tsv not written");
     }
     let (pages, saved) = mem::unchanged();
-    tracing::info!(bytes, frames = FRAME.load(Ordering::Relaxed), unchanged_pages = pages, unchanged_mb = saved >> 20, "replay capture: done");
+    tracing::info!(
+        bytes,
+        frames = FRAME.load(Ordering::Relaxed),
+        unchanged_pages = pages,
+        unchanged_mb = saved >> 20,
+        "replay capture: done"
+    );
 }
 
 /// `route` or `route:<seconds>`: the delay after a bench route's start.
@@ -436,7 +468,10 @@ pub fn route_started() {
 }
 
 fn route_due(delay: std::time::Duration) -> bool {
-    ROUTE_STARTED.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|at| at.elapsed() >= delay)
+    ROUTE_STARTED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some_and(|at| at.elapsed() >= delay)
 }
 
 /// A window opened: the route that armed it is spent.
@@ -453,10 +488,15 @@ fn oracle_frames(text: &str) -> Option<bench::LiveFrames> {
         return Some(bench::LiveFrames::Window { most: None });
     }
     if let Some(n) = text.strip_prefix("window:") {
-        return Some(bench::LiveFrames::Window { most: Some(n.trim().parse().ok().filter(|&n| n > 0)?) });
+        return Some(bench::LiveFrames::Window {
+            most: Some(n.trim().parse().ok().filter(|&n| n > 0)?),
+        });
     }
     let (a, b) = text.split_once(':')?;
-    Some(bench::LiveFrames::Range(a.trim().parse().ok()?, b.trim().parse().ok()?))
+    Some(bench::LiveFrames::Range(
+        a.trim().parse().ok()?,
+        b.trim().parse().ok()?,
+    ))
 }
 
 /// Ends recording at once (the stream failed).

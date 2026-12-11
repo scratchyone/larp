@@ -153,7 +153,10 @@ pub(crate) fn agnostic_layouts() -> bool {
 }
 
 fn env_count(name: &str, default: u32) -> u32 {
-    std::env::var(name).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default)
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(default)
 }
 
 /// The fewest dispatches a key's last span had for its next to be moved
@@ -210,7 +213,11 @@ const COMPUTE_ONLY_AFTER: u32 =
 /// A title sync value as it orders: NONE with an access is malformed and
 /// taken as ALL (as `crate::barriers` records it).
 pub(crate) const fn effective_sync(sync: u32, access: u32) -> u32 {
-    if sync == SYNC_NONE && access != ACCESS_NO_ACCESS { SYNC_ALL } else { sync }
+    if sync == SYNC_NONE && access != ACCESS_NO_ACCESS {
+        SYNC_ALL
+    } else {
+        sync
+    }
 }
 
 /// An entry with this SyncBefore waits for work a span may have run.
@@ -239,7 +246,11 @@ pub(crate) struct BarrierClass {
 
 impl BarrierClass {
     /// A call the splitter cannot read: never in a span, always a join.
-    pub(crate) const UNKNOWN: Self = Self { compute_ok: false, waits_span: true, orders_beyond_compute: true };
+    pub(crate) const UNKNOWN: Self = Self {
+        compute_ok: false,
+        waits_span: true,
+        orders_beyond_compute: true,
+    };
 
     /// Adds one entry: its two syncs and accesses, and whether it may
     /// stand in a compute list.
@@ -259,7 +270,11 @@ impl BarrierClass {
 
     /// A call with no entries yet: compute-legal, ordering nothing.
     pub(crate) const fn empty() -> Self {
-        Self { compute_ok: true, waits_span: false, orders_beyond_compute: false }
+        Self {
+            compute_ok: true,
+            waits_span: false,
+            orders_beyond_compute: false,
+        }
     }
 }
 
@@ -314,7 +329,11 @@ pub(crate) struct Steps([Option<Step>; 2]);
 
 impl Steps {
     fn push(&mut self, cut: Cut, apply: bool) {
-        let slot = self.0.iter_mut().find(|s| s.is_none()).expect("at most two cuts per command");
+        let slot = self
+            .0
+            .iter_mut()
+            .find(|s| s.is_none())
+            .expect("at most two cuts per command");
         *slot = Some(Step { cut, apply });
     }
 
@@ -470,7 +489,13 @@ impl Splitter {
             && can_open
         {
             let apply = decide(key);
-            self.phase = Phase::Span(Span { key, apply, dispatches: 1, draws: 0, must_join: false });
+            self.phase = Phase::Span(Span {
+                key,
+                apply,
+                dispatches: 1,
+                draws: 0,
+                must_join: false,
+            });
             steps.push(Cut::OpenSpan, apply);
         }
         steps
@@ -478,7 +503,8 @@ impl Splitter {
 }
 
 /// The last span of each key: its dispatches and the draws beside it.
-static LEARNED: std::sync::Mutex<Option<std::collections::HashMap<usize, (u32, u32)>>> = std::sync::Mutex::new(None);
+static LEARNED: std::sync::Mutex<Option<std::collections::HashMap<usize, (u32, u32)>>> =
+    std::sync::Mutex::new(None);
 
 /// Whether a span keyed `key` is moved now.
 pub(crate) fn decide(key: usize) -> bool {
@@ -489,11 +515,18 @@ pub(crate) fn decide(key: usize) -> bool {
     learned
         .as_ref()
         .and_then(|m| m.get(&key))
-        .is_some_and(|&(dispatches, draws)| qualifies(dispatches, draws, min_dispatches(), min_draws()))
+        .is_some_and(|&(dispatches, draws)| {
+            qualifies(dispatches, draws, min_dispatches(), min_draws())
+        })
 }
 
 /// Whether a span of `dispatches` with `draws` beside it is worth moving.
-pub(crate) const fn qualifies(dispatches: u32, draws: u32, min_dispatches: u32, min_draws: u32) -> bool {
+pub(crate) const fn qualifies(
+    dispatches: u32,
+    draws: u32,
+    min_dispatches: u32,
+    min_draws: u32,
+) -> bool {
     dispatches >= min_dispatches && draws >= min_draws
 }
 
@@ -524,7 +557,11 @@ pub(crate) fn finished(span: Span, why: Ended) {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
-            .map_or(0, |m| m.values().filter(|&&(d, w)| qualifies(d, w, min_dispatches(), min_draws())).count());
+            .map_or(0, |m| {
+                m.values()
+                    .filter(|&&(d, w)| qualifies(d, w, min_dispatches(), min_draws()))
+                    .count()
+            });
         tracing::info!(
             mode = ?mode(),
             spans,
@@ -555,7 +592,11 @@ mod tests {
 
     fn compute_barrier() -> Op {
         let mut c = BarrierClass::empty();
-        c.entry([SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING], [0x10, 0x80], true);
+        c.entry(
+            [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+            [0x10, 0x80],
+            true,
+        );
         Op::Barrier(c)
     }
 
@@ -564,7 +605,10 @@ mod tests {
         let mut steps = Vec::new();
         let mut ended = Vec::new();
         for &op in ops {
-            steps.extend(s.step(op, true, |_| decide, |span, why| ended.push((span, why))).iter());
+            steps.extend(
+                s.step(op, true, |_| decide, |span, why| ended.push((span, why)))
+                    .iter(),
+            );
         }
         assert!(!s.unjoined(), "every list ends joined");
         (steps, ended)
@@ -592,7 +636,10 @@ mod tests {
         use std::ffi::OsStr;
         let (one, zero) = (Some(OsStr::new("1")), Some(OsStr::new("0")));
         assert_eq!(parse_mode(requested(None, one)), Mode::Split);
-        assert_eq!(parse_mode(requested(None, Some(OsStr::new("census")))), Mode::Census);
+        assert_eq!(
+            parse_mode(requested(None, Some(OsStr::new("census")))),
+            Mode::Census
+        );
         assert_eq!(parse_mode(requested(zero, one)), Mode::Off);
         assert_eq!(parse_mode(requested(one, zero)), Mode::Split);
         assert_eq!(parse_mode(requested(None, None)), Mode::Off);
@@ -600,17 +647,38 @@ mod tests {
 
     #[test]
     fn sync_scopes() {
-        for s in [SYNC_ALL, SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING, SYNC_NON_PIXEL_SHADING, SYNC_COPY, SYNC_RAYTRACING, SYNC_SPLIT] {
+        for s in [
+            SYNC_ALL,
+            SYNC_COMPUTE_SHADING,
+            SYNC_ALL_SHADING,
+            SYNC_NON_PIXEL_SHADING,
+            SYNC_COPY,
+            SYNC_RAYTRACING,
+            SYNC_SPLIT,
+        ] {
             assert!(waits_span(s), "{s:#x} names span work");
         }
         for s in [SYNC_NONE, PIXEL, RT, DEPTH, DRAW, 0x4, 0x8, 0x400] {
             assert!(!waits_span(s), "{s:#x} names graphics work only");
         }
         assert!(!orders_beyond_compute(SYNC_COMPUTE_SHADING));
-        assert!(!orders_beyond_compute(SYNC_COMPUTE_SHADING | SYNC_RAYTRACING));
+        assert!(!orders_beyond_compute(
+            SYNC_COMPUTE_SHADING | SYNC_RAYTRACING
+        ));
         assert!(!orders_beyond_compute(SYNC_NONE));
-        for s in [SYNC_ALL, PIXEL, SYNC_ALL_SHADING, SYNC_NON_PIXEL_SHADING, SYNC_COPY, SYNC_EXECUTE_INDIRECT, DRAW] {
-            assert!(orders_beyond_compute(s), "{s:#x} orders work a span does not run");
+        for s in [
+            SYNC_ALL,
+            PIXEL,
+            SYNC_ALL_SHADING,
+            SYNC_NON_PIXEL_SHADING,
+            SYNC_COPY,
+            SYNC_EXECUTE_INDIRECT,
+            DRAW,
+        ] {
+            assert!(
+                orders_beyond_compute(s),
+                "{s:#x} orders work a span does not run"
+            );
         }
         // NONE with an access is malformed: it orders everything.
         assert_eq!(effective_sync(SYNC_NONE, 0x80), SYNC_ALL);
@@ -621,7 +689,14 @@ mod tests {
     fn barrier_class_entries() {
         let mut c = BarrierClass::empty();
         c.entry([PIXEL, SYNC_COMPUTE_SHADING], [0x80, 0x80], true);
-        assert_eq!(c, BarrierClass { compute_ok: true, waits_span: false, orders_beyond_compute: false });
+        assert_eq!(
+            c,
+            BarrierClass {
+                compute_ok: true,
+                waits_span: false,
+                orders_beyond_compute: false
+            }
+        );
         c.entry([SYNC_COMPUTE_SHADING, PIXEL], [0x10, 0x80], true);
         assert!(c.waits_span && c.orders_beyond_compute);
         let mut d = BarrierClass::empty();
@@ -664,7 +739,10 @@ mod tests {
         assert!(steps.iter().all(|s| s.apply));
         assert_eq!(ended.len(), 1);
         let (span, why) = ended[0];
-        assert_eq!((span.key, span.dispatches, span.draws, why), (7, 3, 3, Ended::Barrier));
+        assert_eq!(
+            (span.key, span.dispatches, span.draws, why),
+            (7, 3, 3, Ended::Barrier)
+        );
     }
 
     #[test]
@@ -685,14 +763,26 @@ mod tests {
     fn a_barrier_not_legal_on_a_compute_list_never_stays_in_a_span() {
         // RENDER_TARGET / DEPTH_STENCIL_WRITE / PIXEL_SHADER_RESOURCE-style
         // entries (`crate::barriers` marks them not compute_ok).
-        for sync in [[RT, PIXEL], [DEPTH, DEPTH], [PIXEL, PIXEL], [SYNC_COMPUTE_SHADING, PIXEL]] {
+        for sync in [
+            [RT, PIXEL],
+            [DEPTH, DEPTH],
+            [PIXEL, PIXEL],
+            [SYNC_COMPUTE_SHADING, PIXEL],
+        ] {
             let mut c = BarrierClass::empty();
             c.entry(sync, [0x80, 0x80], false);
             let mut s = Splitter::default();
             s.step(Op::Dispatch(1), true, |_| true, |_, _| {});
-            let out: Vec<_> = s.step(Op::Barrier(c), true, |_| true, |_, _| {}).iter().collect();
+            let out: Vec<_> = s
+                .step(Op::Barrier(c), true, |_| true, |_, _| {})
+                .iter()
+                .collect();
             assert!(!s.in_span());
-            let expect = if c.waits_span { Cut::CloseAndJoin } else { Cut::CloseSpan };
+            let expect = if c.waits_span {
+                Cut::CloseAndJoin
+            } else {
+                Cut::CloseSpan
+            };
             assert_eq!(cuts(&out), [expect], "{sync:?}");
         }
     }
@@ -700,9 +790,22 @@ mod tests {
     #[test]
     fn a_span_whose_barrier_orders_graphics_is_joined_at_its_end() {
         let mut to_pixel = BarrierClass::empty();
-        to_pixel.entry([SYNC_COMPUTE_SHADING, PIXEL | SYNC_COMPUTE_SHADING], [0x10, 0x80], true);
+        to_pixel.entry(
+            [SYNC_COMPUTE_SHADING, PIXEL | SYNC_COMPUTE_SHADING],
+            [0x10, 0x80],
+            true,
+        );
         assert!(to_pixel.compute_ok && to_pixel.orders_beyond_compute);
-        let (steps, ended) = run(&[Op::Dispatch(1), Op::Barrier(to_pixel), Op::Dispatch(1), Op::Draw, Op::End], true);
+        let (steps, ended) = run(
+            &[
+                Op::Dispatch(1),
+                Op::Barrier(to_pixel),
+                Op::Dispatch(1),
+                Op::Draw,
+                Op::End,
+            ],
+            true,
+        );
         assert_eq!(cuts(&steps), [Cut::OpenSpan, Cut::CloseAndJoin]);
         assert_eq!(ended[0].1, Ended::OwnBarrier);
         assert_eq!(ended[0].0.draws, 0);
@@ -713,7 +816,10 @@ mod tests {
         let (steps, ended) = run(&[Op::Dispatch(1), Op::Other, Op::Draw, Op::End], true);
         assert_eq!(cuts(&steps), [Cut::OpenSpan, Cut::CloseAndJoin]);
         assert_eq!(ended[0].1, Ended::Other);
-        let (steps, ended) = run(&[Op::Dispatch(1), Op::Draw, Op::Other, Op::Draw, Op::End], true);
+        let (steps, ended) = run(
+            &[Op::Dispatch(1), Op::Draw, Op::Other, Op::Draw, Op::End],
+            true,
+        );
         assert_eq!(cuts(&steps), [Cut::OpenSpan, Cut::CloseSpan, Cut::Join]);
         assert_eq!(ended[0].1, Ended::Other);
     }
@@ -731,8 +837,20 @@ mod tests {
     #[test]
     fn a_dispatch_after_an_unjoined_run_joins_then_opens_the_next_span() {
         let (steps, ended) = run(&[Op::Dispatch(1), Op::Draw, Op::Dispatch(2), Op::End], true);
-        assert_eq!(cuts(&steps), [Cut::OpenSpan, Cut::CloseSpan, Cut::Join, Cut::OpenSpan, Cut::CloseAndJoin]);
-        assert_eq!(ended.iter().map(|e| (e.0.key, e.1)).collect::<Vec<_>>(), [(1, Ended::Dispatch), (2, Ended::End)]);
+        assert_eq!(
+            cuts(&steps),
+            [
+                Cut::OpenSpan,
+                Cut::CloseSpan,
+                Cut::Join,
+                Cut::OpenSpan,
+                Cut::CloseAndJoin
+            ]
+        );
+        assert_eq!(
+            ended.iter().map(|e| (e.0.key, e.1)).collect::<Vec<_>>(),
+            [(1, Ended::Dispatch), (2, Ended::End)]
+        );
     }
 
     #[test]
@@ -794,7 +912,8 @@ mod tests {
                 }
                 if s.in_span() {
                     assert!(
-                        matches!(op, Op::Neutral | Op::Dispatch(_)) || matches!(op, Op::Barrier(c) if c.compute_ok),
+                        matches!(op, Op::Neutral | Op::Dispatch(_))
+                            || matches!(op, Op::Barrier(c) if c.compute_ok),
                         "{op:?} recorded in a span ({ops:?})"
                     );
                     if let Op::Barrier(c) = op
@@ -803,9 +922,15 @@ mod tests {
                         must_join_pending = true;
                     }
                 } else if s.unjoined() {
-                    assert!(!must_join_pending, "{op:?} beside a span whose barrier orders it ({ops:?})");
+                    assert!(
+                        !must_join_pending,
+                        "{op:?} beside a span whose barrier orders it ({ops:?})"
+                    );
                     match op {
-                        Op::Barrier(c) => assert!(!c.waits_span, "{op:?} beside the span it waits for ({ops:?})"),
+                        Op::Barrier(c) => assert!(
+                            !c.waits_span,
+                            "{op:?} beside the span it waits for ({ops:?})"
+                        ),
                         Op::Draw | Op::GraphicsState | Op::Neutral => {}
                         _ => panic!("{op:?} recorded beside a span ({ops:?})"),
                     }

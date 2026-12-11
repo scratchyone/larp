@@ -41,10 +41,12 @@ use std::ffi::c_void;
 use std::sync::OnceLock;
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_FEATURE_ARCHITECTURE, D3D12_FEATURE_DATA_ARCHITECTURE, D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATES,
-    ID3D12Resource,
+    D3D12_FEATURE_ARCHITECTURE, D3D12_FEATURE_DATA_ARCHITECTURE, D3D12_RESOURCE_DESC,
+    D3D12_RESOURCE_STATES, ID3D12Resource,
 };
-use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4,
+};
 use windows::core::{HRESULT, Interface};
 
 unsafe extern "C" {
@@ -110,7 +112,11 @@ fn adapter_is_uma(host: &crate::host::Host) -> bool {
 /// memory (#3722). Avoid treating that reservation as total capacity: preserve
 /// upstream's 64 MiB blocks on UMA unless `--card-budget` explicitly requests
 /// a `<= 10 GiB` tier.
-pub(crate) fn choose_block_sizes(dedicated_vram: Option<u64>, card_budget: Option<u64>, uma: bool) -> (u64, u64) {
+pub(crate) fn choose_block_sizes(
+    dedicated_vram: Option<u64>,
+    card_budget: Option<u64>,
+    uma: bool,
+) -> (u64, u64) {
     let effective = if uma {
         match card_budget {
             Some(b) => b,
@@ -148,7 +154,10 @@ static ALLOCATOR: OnceLock<Option<Allocator>> = OnceLock::new();
 
 /// The active transient pool block size chosen for the adapter.
 pub(crate) fn base_block() -> u64 {
-    ALLOCATOR.get().and_then(|a| a.as_ref()).map_or(LARGE_VRAM_BLOCK, |a| a.transient_block)
+    ALLOCATOR
+        .get()
+        .and_then(|a| a.as_ref())
+        .map_or(LARGE_VRAM_BLOCK, |a| a.transient_block)
 }
 
 fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
@@ -204,7 +213,11 @@ pub(crate) fn texture(
     let allocator = allocator(host)?;
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
-    let grow = crate::cardmem::may_grow(if transient { allocator.transient_block } else { allocator.perm_block });
+    let grow = crate::cardmem::may_grow(if transient {
+        allocator.transient_block
+    } else {
+        allocator.perm_block
+    });
     // SAFETY: the allocator and the device are live; `desc` is a whole
     // description the caller holds; the out pointers are ours.
     let made = unsafe {
@@ -277,7 +290,9 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
 
 #[cfg(test)]
 mod block_size_tests {
-    use super::{LARGE_VRAM_BLOCK, SMALL_VRAM_PERM_BLOCK, SMALL_VRAM_TRANSIENT_BLOCK, choose_block_sizes};
+    use super::{
+        LARGE_VRAM_BLOCK, SMALL_VRAM_PERM_BLOCK, SMALL_VRAM_TRANSIENT_BLOCK, choose_block_sizes,
+    };
 
     #[test]
     fn discrete_selects_smaller_blocks_at_or_below_10g_and_preserves_64m_above_10g() {
@@ -288,9 +303,15 @@ mod block_size_tests {
         assert_eq!(choose_block_sizes(Some(12 << 30), None, false), large);
         assert_eq!(choose_block_sizes(Some(24 << 30), None, false), large);
         // `--card-budget` simulating an 8 GiB card on a 24 GiB discrete GPU uses the smaller blocks.
-        assert_eq!(choose_block_sizes(Some(24 << 30), Some(8 << 30), false), small);
+        assert_eq!(
+            choose_block_sizes(Some(24 << 30), Some(8 << 30), false),
+            small
+        );
         // `--card-budget` higher than dedicated VRAM does not raise an 8 GiB discrete card out of the small tier.
-        assert_eq!(choose_block_sizes(Some(8 << 30), Some(12 << 30), false), small);
+        assert_eq!(
+            choose_block_sizes(Some(8 << 30), Some(12 << 30), false),
+            small
+        );
     }
 
     #[test]
@@ -304,8 +325,14 @@ mod block_size_tests {
         assert_eq!(choose_block_sizes(Some(0), None, true), large);
         assert_eq!(choose_block_sizes(None, None, true), large);
         // Explicit `--card-budget` override still selects the matching tier on UMA.
-        assert_eq!(choose_block_sizes(Some(128 << 20), Some(8 << 30), true), small);
-        assert_eq!(choose_block_sizes(Some(128 << 20), Some(16 << 30), true), large);
+        assert_eq!(
+            choose_block_sizes(Some(128 << 20), Some(8 << 30), true),
+            small
+        );
+        assert_eq!(
+            choose_block_sizes(Some(128 << 20), Some(16 << 30), true),
+            large
+        );
     }
 
     #[test]
@@ -383,7 +410,11 @@ mod search_tests {
         assert_eq!(heap.refused(PIECE, 64), 0);
         assert_eq!(heap.refused(PIECE + 1, 64), 64);
         assert_eq!(heap.refused(2 * PIECE, 64), 64);
-        assert_eq!(heap.refused(PIECE, 64), 0, "a refusal leaves the heap as it was");
+        assert_eq!(
+            heap.refused(PIECE, 64),
+            0,
+            "a refusal leaves the heap as it was"
+        );
     }
 
     /// The search still goes on to the lists of larger pieces when the
@@ -398,13 +429,26 @@ mod search_tests {
         let heap = Fragmented(unsafe { larp_d3d12ma_test_heap_of(sizes.as_ptr(), 5, 0b01010) });
         assert!(!heap.0.is_null());
         // SAFETY: the heap is live until drop.
-        let place = |bytes, align, flags| unsafe { larp_d3d12ma_test_place(heap.0, bytes, align, flags) };
-        assert_eq!(place(96 * K, 1, MIN_MEMORY), 64 * K, "the first hole is where the test means it to be");
+        let place =
+            |bytes, align, flags| unsafe { larp_d3d12ma_test_place(heap.0, bytes, align, flags) };
+        assert_eq!(
+            place(96 * K, 1, MIN_MEMORY),
+            64 * K,
+            "the first hole is where the test means it to be"
+        );
         assert_eq!(place(128 * K, 1, MIN_MEMORY), 256 * K, "and the second");
-        for (flags, name) in [(0, "default"), (MIN_TIME, "MIN_TIME"), (MIN_MEMORY, "MIN_MEMORY")] {
+        for (flags, name) in [
+            (0, "default"),
+            (MIN_TIME, "MIN_TIME"),
+            (MIN_MEMORY, "MIN_MEMORY"),
+        ] {
             assert_eq!(place(64 * K, 256 * K, flags), 256 * K, "{name}");
         }
-        assert_eq!(place(64 * K, 512 * K, 0), u64::MAX, "no hole starts on 512 KiB");
+        assert_eq!(
+            place(64 * K, 512 * K, 0),
+            u64::MAX,
+            "no hole starts on 512 KiB"
+        );
     }
 
     /// The search gives the same answers as the released file's, so
@@ -417,6 +461,9 @@ mod search_tests {
         let (few, many) = (Fragmented::new(16), Fragmented::new(64 << 10));
         let (few, many) = (few.refusal(20_000), many.refusal(200));
         println!("a refusal by a heap of 8 free pieces {few:?}, of 32,768 free pieces {many:?}");
-        assert!(many < few * 32, "8 free pieces {few:?}, 32,768 free pieces {many:?}");
+        assert!(
+            many < few * 32,
+            "8 free pieces {few:?}, 32,768 free pieces {many:?}"
+        );
     }
 }

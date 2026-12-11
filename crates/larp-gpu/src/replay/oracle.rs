@@ -70,14 +70,33 @@ pub fn parse(text: &str) -> anyhow::Result<Vec<Entry>> {
         if i == 0 && f[0].parse::<u64>().is_err() {
             continue;
         }
-        anyhow::ensure!((7..=8).contains(&f.len()), "oracle line {n}: {} fields, not 8", f.len());
-        let hexnum = |s: &str| u64::from_str_radix(s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s), 16);
+        anyhow::ensure!(
+            (7..=8).contains(&f.len()),
+            "oracle line {n}: {} fields, not 8",
+            f.len()
+        );
+        let hexnum = |s: &str| {
+            u64::from_str_radix(
+                s.strip_prefix("0x")
+                    .or_else(|| s.strip_prefix("0X"))
+                    .unwrap_or(s),
+                16,
+            )
+        };
         out.push(Entry {
-            frame: f[0].parse().map_err(|_| anyhow::anyhow!("oracle line {n}: bad frame {:?}", f[0]))?,
-            kind: f[1].parse().map_err(|_| anyhow::anyhow!("oracle line {n}: bad kind {:?}", f[1]))?,
-            address: hexnum(f[2]).map_err(|_| anyhow::anyhow!("oracle line {n}: bad address {:?}", f[2]))?,
-            sub: f[3].parse().map_err(|_| anyhow::anyhow!("oracle line {n}: bad subresource {:?}", f[3]))?,
-            variant: hexnum(f[4]).map_err(|_| anyhow::anyhow!("oracle line {n}: bad variant {:?}", f[4]))?,
+            frame: f[0]
+                .parse()
+                .map_err(|_| anyhow::anyhow!("oracle line {n}: bad frame {:?}", f[0]))?,
+            kind: f[1]
+                .parse()
+                .map_err(|_| anyhow::anyhow!("oracle line {n}: bad kind {:?}", f[1]))?,
+            address: hexnum(f[2])
+                .map_err(|_| anyhow::anyhow!("oracle line {n}: bad address {:?}", f[2]))?,
+            sub: f[3]
+                .parse()
+                .map_err(|_| anyhow::anyhow!("oracle line {n}: bad subresource {:?}", f[3]))?,
+            variant: hexnum(f[4])
+                .map_err(|_| anyhow::anyhow!("oracle line {n}: bad variant {:?}", f[4]))?,
             hash: f[5].to_string(),
             meta_hash: f[6].to_string(),
             checkpoint: f.get(7).map_or(String::new(), |s| s.to_string()),
@@ -108,9 +127,16 @@ mod tests {
             e(1, PRESENT_KIND, 0, 0, 0, "ef", ""),
         ];
         let text = format!("{HEADER}\n# a comment\n{}", lines(&entries));
-        assert!(text.contains("0\t1\t0x100002000\t3\t0xdead\tab\t-\t\n"), "{text}");
+        assert!(
+            text.contains("0\t1\t0x100002000\t3\t0xdead\tab\t-\t\n"),
+            "{text}"
+        );
         assert_eq!(parse(&text).unwrap(), entries);
-        assert_eq!(parse("0\t1\t40\t0\t0\tab\t-\r\n").unwrap()[0].address, 0x40, "seven fields, no 0x, CRLF");
+        assert_eq!(
+            parse("0\t1\t40\t0\t0\tab\t-\r\n").unwrap()[0].address,
+            0x40,
+            "seven fields, no 0x, CRLF"
+        );
         assert!(parse("0\t1\tzz\t0\t0\tab\t-\n").is_err());
         assert!(parse("0\t1\t0x1\t0\t0\tab\n").is_err());
     }

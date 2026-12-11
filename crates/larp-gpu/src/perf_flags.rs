@@ -32,19 +32,31 @@ pub(crate) fn fast_heap_tables() -> bool {
 #[inline]
 pub(crate) fn opt_copy_batch() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(&ON, "LARP_OPT_COPY_BATCH", "copy-upload batching & coalescing")
+    env_bool(
+        &ON,
+        "LARP_OPT_COPY_BATCH",
+        "copy-upload batching & coalescing",
+    )
 }
 
 #[inline]
 pub(crate) fn opt_view_mirror() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(&ON, "LARP_OPT_VIEW_MIRROR", "descriptor view mirror fast path")
+    env_bool(
+        &ON,
+        "LARP_OPT_VIEW_MIRROR",
+        "descriptor view mirror fast path",
+    )
 }
 
 #[inline]
 pub(crate) fn opt_list_reuse() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(&ON, "LARP_OPT_LIST_REUSE", "command-list reset/recycle fast path")
+    env_bool(
+        &ON,
+        "LARP_OPT_LIST_REUSE",
+        "command-list reset/recycle fast path",
+    )
 }
 
 #[inline]
@@ -206,7 +218,12 @@ pub(crate) fn opt_draw_batch() -> bool {
 #[inline]
 pub(crate) fn opt_draw_batch_draws() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    opt_draw_batch() && env_bool(&ON, "LARP_OPT_DRAW_BATCH_DRAWS", "draw batching covers DrawInstanced/DrawIndexedInstanced")
+    opt_draw_batch()
+        && env_bool(
+            &ON,
+            "LARP_OPT_DRAW_BATCH_DRAWS",
+            "draw batching covers DrawInstanced/DrawIndexedInstanced",
+        )
 }
 
 #[inline]
@@ -225,7 +242,11 @@ fn opt_in(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
 #[inline]
 pub(crate) fn opt_split_blocked() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    opt_in(&ON, "LARP_OPT_SPLIT_BLOCKED", "send a blocked submission's unblocked lists ahead of its wait")
+    opt_in(
+        &ON,
+        "LARP_OPT_SPLIT_BLOCKED",
+        "send a blocked submission's unblocked lists ahead of its wait",
+    )
 }
 
 /// `LARP_OPT_SPLIT_IDLE=1`: a submission sent ahead that finds its host
@@ -236,7 +257,11 @@ pub(crate) fn opt_split_blocked() -> bool {
 #[inline]
 pub(crate) fn opt_split_idle() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    opt_in(&ON, "LARP_OPT_SPLIT_IDLE", "send a submission's first lists ahead while its queue is drained")
+    opt_in(
+        &ON,
+        "LARP_OPT_SPLIT_IDLE",
+        "send a submission's first lists ahead while its queue is drained",
+    )
 }
 
 /// `LARP_OPT_MERGE_GROUPS=1`: a submission's lists go to the card in one
@@ -247,7 +272,11 @@ pub(crate) fn opt_split_idle() -> bool {
 #[inline]
 pub(crate) fn opt_merge_groups() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    opt_in(&ON, "LARP_OPT_MERGE_GROUPS", "one ExecuteCommandLists per submission while the other queue is idle")
+    opt_in(
+        &ON,
+        "LARP_OPT_MERGE_GROUPS",
+        "one ExecuteCommandLists per submission while the other queue is idle",
+    )
 }
 
 #[cfg(test)]

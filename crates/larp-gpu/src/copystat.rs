@@ -160,7 +160,10 @@ static WHOLE: Mutex<Option<HashMap<(usize, usize), (u64, u64)>>> = Mutex::new(No
 pub(crate) fn whole(src: usize, len: usize, us: u64) {
     add(C::WholeUs, us);
     let mut map = WHOLE.lock().unwrap_or_else(|e| e.into_inner());
-    let e = map.get_or_insert_with(HashMap::new).entry((src, len)).or_insert((0, 0));
+    let e = map
+        .get_or_insert_with(HashMap::new)
+        .entry((src, len))
+        .or_insert((0, 0));
     e.0 += 1;
     e.1 += us;
 }
@@ -184,7 +187,17 @@ static COMMANDS_BY_WORK: Mutex<Option<HashMap<String, (u64, u64, u64)>>> = Mutex
 /// title memory by address in the PC's or the card's memory, the fault
 /// notes (PC memory), the element strides by heap slot in the PC's
 /// memory.
-const MEM_WORDS: [&str; 9] = ["pcw", "pcb", "mapped", "card", "up", "dir-pc", "dir-card", "faults-pc", "strides-pc"];
+const MEM_WORDS: [&str; 9] = [
+    "pcw",
+    "pcb",
+    "mapped",
+    "card",
+    "up",
+    "dir-pc",
+    "dir-card",
+    "faults-pc",
+    "strides-pc",
+];
 
 /// The words of [`MEM_WORDS`] that a program reads in the PC's memory on
 /// its common path (every access, not only a miss): host copies there,
@@ -196,7 +209,8 @@ const PC_WORDS: [&str; 4] = ["pcw", "pcb", "dir-pc", "strides-pc"];
 /// anything in the PC's memory read on the common path, and the others;
 /// then those reading each of [`MEM_WORDS`] (a command may count in
 /// several): how many, microseconds.
-static MEM_TIMED: Mutex<[(u64, u64); 4 + MEM_WORDS.len()]> = Mutex::new([(0, 0); 4 + MEM_WORDS.len()]);
+static MEM_TIMED: Mutex<[(u64, u64); 4 + MEM_WORDS.len()]> =
+    Mutex::new([(0, 0); 4 + MEM_WORDS.len()]);
 
 /// How many of the timing run's slowest programs (by card time a frame,
 /// as the report ranks them) get their bindings said in the report.
@@ -224,7 +238,10 @@ pub(crate) fn where_wanted(op: &str) -> Option<String> {
 /// What a command of a slowest program binds ([`where_wanted`]).
 pub(crate) fn where_note(key: String, text: String) {
     let mut seen = WHERE_SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    let e = seen.get_or_insert_with(HashMap::new).entry(key).or_insert((String::new(), 0));
+    let e = seen
+        .get_or_insert_with(HashMap::new)
+        .entry(key)
+        .or_insert((String::new(), 0));
     e.0 = text;
     e.1 += 1;
 }
@@ -262,7 +279,10 @@ pub(crate) fn command_took(op: &str, ms: f64) {
         }
     }
     let mut by = COMMANDS_BY_WORK.lock().unwrap_or_else(|e| e.into_inner());
-    let e = by.get_or_insert_with(HashMap::new).entry(command_key(op)).or_insert((0, 0, 0));
+    let e = by
+        .get_or_insert_with(HashMap::new)
+        .entry(command_key(op))
+        .or_insert((0, 0, 0));
     e.0 += 1;
     e.1 += us;
     e.2 = e.2.max(us);
@@ -297,7 +317,10 @@ pub(crate) fn card_waited(us: u64, what: impl FnOnce() -> String) {
     let text = what();
     {
         let mut by = WAITS_BY_WORK.lock().unwrap_or_else(|e| e.into_inner());
-        let e = by.get_or_insert_with(HashMap::new).entry(text.clone()).or_insert((0, 0));
+        let e = by
+            .get_or_insert_with(HashMap::new)
+            .entry(text.clone())
+            .or_insert((0, 0));
         e.0 += 1;
         e.1 += us;
     }
@@ -316,7 +339,10 @@ static COMPARED: Mutex<Option<HashMap<(usize, usize), (u64, u64)>>> = Mutex::new
 pub(crate) fn compared(src: usize, len: usize, written: usize) {
     crate::regions::compared(src, len, written);
     let mut map = COMPARED.lock().unwrap_or_else(|e| e.into_inner());
-    let e = map.get_or_insert_with(HashMap::new).entry((src, len)).or_insert((0, 0));
+    let e = map
+        .get_or_insert_with(HashMap::new)
+        .entry((src, len))
+        .or_insert((0, 0));
     e.0 += 1;
     e.1 += written as u64;
 }
@@ -371,7 +397,8 @@ fn own(size: usize, made: bool) {
 /// by size without saying whose they are (one run: one of 544 MB, one of
 /// 401 MB, two of 174 MB, two of 115 MB); the sizes here say which of them
 /// are ours.
-static BIG_AT: [std::sync::atomic::AtomicUsize; 64] = [const { std::sync::atomic::AtomicUsize::new(0) }; 64];
+static BIG_AT: [std::sync::atomic::AtomicUsize; 64] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; 64];
 static BIG_BYTES: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
 const BIG: usize = 32 << 20;
 
@@ -382,7 +409,10 @@ fn big(at: *mut u8, size: usize, made: bool) {
     }
     for (place, bytes) in BIG_AT.iter().zip(&BIG_BYTES) {
         if made {
-            if place.compare_exchange(0, at as usize, Relaxed, Relaxed).is_ok() {
+            if place
+                .compare_exchange(0, at as usize, Relaxed, Relaxed)
+                .is_ok()
+            {
                 bytes.store(size as u64, Relaxed);
                 return;
             }
@@ -396,10 +426,21 @@ fn big(at: *mut u8, size: usize, made: bool) {
 
 /// The sizes of our own big blocks alive, largest first, in MB.
 fn big_blocks() -> String {
-    let mut sizes: Vec<u64> = BIG_BYTES.iter().map(|b| b.load(Relaxed)).filter(|&b| b != 0).collect();
+    let mut sizes: Vec<u64> = BIG_BYTES
+        .iter()
+        .map(|b| b.load(Relaxed))
+        .filter(|&b| b != 0)
+        .collect();
     sizes.sort_unstable_by(|a, b| b.cmp(a));
-    let text: Vec<String> = sizes.iter().map(|b| format!("{:.2}", *b as f64 / (1 << 20) as f64)).collect();
-    if text.is_empty() { "none".into() } else { text.join(", ") }
+    let text: Vec<String> = sizes
+        .iter()
+        .map(|b| format!("{:.2}", *b as f64 / (1 << 20) as f64))
+        .collect();
+    if text.is_empty() {
+        "none".into()
+    } else {
+        text.join(", ")
+    }
 }
 
 /// An allocator with every block counted in [`OWN`] (two atomic additions
@@ -492,7 +533,11 @@ fn in_memory(asked: &mut Vec<[usize; 2]>, stands: &mut Vec<(usize, u64)>, presen
     // SAFETY: our own process; `asked` holds that many entries of two
     // words each, as the call fills them in.
     let ok = unsafe {
-        K32QueryWorkingSetEx(GetCurrentProcess(), asked.as_mut_ptr().cast(), (asked.len() * 16) as u32)
+        K32QueryWorkingSetEx(
+            GetCurrentProcess(),
+            asked.as_mut_ptr().cast(),
+            (asked.len() * 16) as u32,
+        )
     } != 0;
     if ok {
         for (a, &(kind, bytes)) in asked.iter().zip(stands.iter()) {
@@ -621,7 +666,14 @@ fn log_memory_map() {
     }
     let text: Vec<String> = (0..KINDS.len())
         .filter(|&k| committed[k] > 0)
-        .map(|k| format!("{} {} MB ({} MB in memory)", KINDS[k], committed[k] >> 20, present[k] >> 20))
+        .map(|k| {
+            format!(
+                "{} {} MB ({} MB in memory)",
+                KINDS[k],
+                committed[k] >> 20,
+                present[k] >> 20
+            )
+        })
         .collect();
     tracing::debug!(
         "memory map ({} regions, {} ms): {}",
@@ -643,7 +695,9 @@ fn log_memory_map() {
     }
     let mut groups: HashMap<(usize, usize), (u64, u64)> = HashMap::new();
     for (base, &(k, bytes)) in &by_allocation {
-        let group = groups.entry((k, whole.get(base).copied().unwrap_or(0))).or_default();
+        let group = groups
+            .entry((k, whole.get(base).copied().unwrap_or(0)))
+            .or_default();
         group.0 += 1;
         group.1 += bytes;
     }
@@ -696,10 +750,12 @@ fn log_memory() {
     static LINES: AtomicU64 = AtomicU64::new(0);
     static WALKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if LINES.fetch_add(1, Relaxed) % 6 == 5 && !WALKING.swap(true, Relaxed) {
-        let walk = std::thread::Builder::new().name("larp-memory-map".into()).spawn(|| {
-            log_memory_map();
-            WALKING.store(false, Relaxed);
-        });
+        let walk = std::thread::Builder::new()
+            .name("larp-memory-map".into())
+            .spawn(|| {
+                log_memory_map();
+                WALKING.store(false, Relaxed);
+            });
         if walk.is_err() {
             WALKING.store(false, Relaxed);
         }
@@ -856,8 +912,16 @@ fn log_texture_kinds(c: &crate::resource::Census) {
     use crate::resource::{KINDS, SIZES};
     let mib = |v: u64| v as f64 / (1 << 20) as f64;
     let place = |by: &[[[u64; 2]; SIZES.len()]; KINDS.len()]| {
-        let sum = |cells: &[[u64; 2]]| cells.iter().fold([0u64; 2], |a, c| [a[0] + c[0], a[1] + c[1]]);
-        let all = sum(by.iter().map(|k| sum(&k[..])).collect::<Vec<_>>().as_slice());
+        let sum = |cells: &[[u64; 2]]| {
+            cells
+                .iter()
+                .fold([0u64; 2], |a, c| [a[0] + c[0], a[1] + c[1]])
+        };
+        let all = sum(by
+            .iter()
+            .map(|k| sum(&k[..]))
+            .collect::<Vec<_>>()
+            .as_slice());
         let kinds: Vec<String> = KINDS
             .iter()
             .zip(by)
@@ -873,7 +937,16 @@ fn log_texture_kinds(c: &crate::resource::Census) {
                 format!("{name} {n} {:.1} MiB ({})", mib(bytes), sizes.join(", "))
             })
             .collect();
-        format!("{} {:.1} MiB: {}", all[0], mib(all[1]), if kinds.is_empty() { "none".to_owned() } else { kinds.join(", ") })
+        format!(
+            "{} {:.1} MiB: {}",
+            all[0],
+            mib(all[1]),
+            if kinds.is_empty() {
+                "none".to_owned()
+            } else {
+                kinds.join(", ")
+            }
+        )
     };
     tracing::debug!(
         "memory of textures, host copies by place, kind and size: in the alias pool {}; outside the alias pool {}; \
@@ -888,7 +961,11 @@ fn log_texture_kinds(c: &crate::resource::Census) {
     tracing::debug!(
         "memory of textures, the {} largest host copies: {}",
         c.largest.len(),
-        c.largest.iter().map(|(_, what)| what.as_str()).collect::<Vec<_>>().join("; "),
+        c.largest
+            .iter()
+            .map(|(_, what)| what.as_str())
+            .collect::<Vec<_>>()
+            .join("; "),
     );
     let t = &c.twins;
     tracing::debug!(
@@ -914,7 +991,10 @@ fn log_texture_kinds(c: &crate::resource::Census) {
 /// Microseconds since the first call.
 fn now_us() -> u64 {
     static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    EPOCH.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64
+    EPOCH
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_micros() as u64
 }
 
 /// When the last frame was presented and when the last submission returned
@@ -978,10 +1058,21 @@ fn micros(t: windows_sys::Win32::Foundation::FILETIME) -> u64 {
 fn thread_times() -> (u64, u64) {
     use windows_sys::Win32::Foundation::FILETIME;
     use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
-    let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let zero = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
     let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
     // SAFETY: our own thread and four valid out pointers.
-    unsafe { GetThreadTimes(GetCurrentThread(), &mut created, &mut exited, &mut kernel, &mut user) };
+    unsafe {
+        GetThreadTimes(
+            GetCurrentThread(),
+            &mut created,
+            &mut exited,
+            &mut kernel,
+            &mut user,
+        )
+    };
     (micros(user), micros(kernel))
 }
 
@@ -989,10 +1080,21 @@ fn thread_times() -> (u64, u64) {
 fn process_times() -> (u64, u64) {
     use windows_sys::Win32::Foundation::FILETIME;
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
-    let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let zero = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
     let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
     // SAFETY: our own process and four valid out pointers.
-    unsafe { GetProcessTimes(GetCurrentProcess(), &mut created, &mut exited, &mut kernel, &mut user) };
+    unsafe {
+        GetProcessTimes(
+            GetCurrentProcess(),
+            &mut created,
+            &mut exited,
+            &mut kernel,
+            &mut user,
+        )
+    };
     (micros(user), micros(kernel))
 }
 
@@ -1014,7 +1116,10 @@ pub(crate) fn recorded(started: std::time::Instant) {
     add(C::RecordNs, ns);
     if !RECORDED_SINCE.load(Relaxed) && !RECORDED_SINCE.swap(true, Relaxed) {
         let began = now_us().saturating_sub(ns / 1000);
-        add(C::UntilRecordUs, began.saturating_sub(PRESENTED_AT.load(Relaxed)));
+        add(
+            C::UntilRecordUs,
+            began.saturating_sub(PRESENTED_AT.load(Relaxed)),
+        );
         first_call_after_present(began);
     }
     OURS.with(|o| o.set(o.get() + ns));
@@ -1039,7 +1144,10 @@ pub(crate) fn recorded(started: std::time::Instant) {
 pub(crate) fn submission_begins() {
     let now = now_us();
     if !SUBMITTED_SINCE.load(Relaxed) && !SUBMITTED_SINCE.swap(true, Relaxed) {
-        add(C::UntilSubmitUs, now.saturating_sub(PRESENTED_AT.load(Relaxed)));
+        add(
+            C::UntilSubmitUs,
+            now.saturating_sub(PRESENTED_AT.load(Relaxed)),
+        );
     }
     let (user, kernel) = thread_times();
     ENTERED.with(|e| e.set((user, kernel, now)));
@@ -1075,7 +1183,10 @@ pub(crate) fn submission_ends(lock: u64, before: u64) {
 
 /// The title calls its present (before our own copy to the window runs).
 pub(crate) fn present_begins() {
-    add(C::TailUs, now_us().saturating_sub(SUBMITTED_AT.load(Relaxed)));
+    add(
+        C::TailUs,
+        now_us().saturating_sub(SUBMITTED_AT.load(Relaxed)),
+    );
 }
 
 /// A frame was presented.
@@ -1170,7 +1281,8 @@ pub(crate) fn log(frames: f64) {
         c[C::GpuWritesLeftOut as usize],
         mb(c[C::GpuWritesLeftOutBytes as usize]),
     );
-    let [aliased, mapped, many] = [0, 1, 2].map(|n| crate::watch::ALIASES[n].load(std::sync::atomic::Ordering::Relaxed));
+    let [aliased, mapped, many] =
+        [0, 1, 2].map(|n| crate::watch::ALIASES[n].load(std::sync::atomic::Ordering::Relaxed));
     tracing::debug!(
         "other views of guarded blocks, since the start: {aliased} blocks guarded with other views of their bytes, \
          {mapped} noted written because a view of their bytes was mapped, {many} pages of more than {} views guarded at \
@@ -1253,7 +1365,10 @@ pub(crate) fn log(frames: f64) {
         longest.0 as f64 / 1e3,
         longest.1
     );
-    let by = WAITS_BY_WORK.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let by = WAITS_BY_WORK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
     let mut by: Vec<_> = by.into_iter().flatten().collect();
     by.sort_by_key(|&(_, (_, us))| std::cmp::Reverse(us));
     for (what, (n, us)) in by.into_iter().take(12) {
@@ -1264,7 +1379,10 @@ pub(crate) fn log(frames: f64) {
             what.chars().take(700).collect::<String>()
         );
     }
-    let by = COMMANDS_BY_WORK.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let by = COMMANDS_BY_WORK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
     let mut by: Vec<_> = by.into_iter().flatten().collect();
     by.sort_by_key(|&(_, (_, us, _))| std::cmp::Reverse(us));
     // All of them together, and by their first word: the forty lines below
@@ -1282,8 +1400,16 @@ pub(crate) fn log(frames: f64) {
         }
         kinds.sort_by_key(|k| std::cmp::Reverse(k.2));
         let all: u64 = kinds.iter().map(|k| k.2).sum();
-        let text: Vec<String> =
-            kinds.iter().map(|(word, n, us)| format!("{word} {:.1} ms in {:.0}", *us as f64 / 1e3 / frames, *n as f64 / frames)).collect();
+        let text: Vec<String> = kinds
+            .iter()
+            .map(|(word, n, us)| {
+                format!(
+                    "{word} {:.1} ms in {:.0}",
+                    *us as f64 / 1e3 / frames,
+                    *n as f64 / frames
+                )
+            })
+            .collect();
         tracing::debug!(
             "  the card's time by command (timing run), all {} kinds together: {:.1} ms a frame; by first word: {}",
             by.len(),
@@ -1294,7 +1420,13 @@ pub(crate) fn log(frames: f64) {
     if !by.is_empty() {
         crate::bvh::timing_line(&by, frames);
         let mem = std::mem::take(&mut *MEM_TIMED.lock().unwrap_or_else(|e| e.into_inner()));
-        let part = |(n, us): (u64, u64)| format!("{:.1} ms in {:.0}", us as f64 / 1e3 / frames, n as f64 / frames);
+        let part = |(n, us): (u64, u64)| {
+            format!(
+                "{:.1} ms in {:.0}",
+                us as f64 / 1e3 / frames,
+                n as f64 / frames
+            )
+        };
         let words: Vec<String> = MEM_WORDS
             .iter()
             .zip(&mem[4..])
@@ -1319,8 +1451,16 @@ pub(crate) fn log(frames: f64) {
     }
     // The slowest programs' bindings, noted by their commands since the
     // last report; and those whose commands note them until the next.
-    let wanted: Vec<String> = by.iter().take(WHERE_COUNT).map(|(what, _)| what.clone()).collect();
-    let seen = WHERE_SEEN.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+    let wanted: Vec<String> = by
+        .iter()
+        .take(WHERE_COUNT)
+        .map(|(what, _)| what.clone())
+        .collect();
+    let seen = WHERE_SEEN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+        .unwrap_or_default();
     for (rank, (what, (n, us, _))) in by.iter().take(WHERE_COUNT).enumerate() {
         if let Some((text, noted)) = seen.get(what) {
             tracing::debug!(
@@ -1393,7 +1533,10 @@ pub(crate) fn log(frames: f64) {
     let compared = COMPARED.lock().unwrap_or_else(|e| e.into_inner()).take();
     let mut compared: Vec<_> = compared.into_iter().flatten().collect();
     compared.sort_by_key(|&((_, len), (n, _))| std::cmp::Reverse(len as u64 * n));
-    tracing::debug!("  compared after submissions: {} ranges; the largest follow", compared.len());
+    tracing::debug!(
+        "  compared after submissions: {} ranges; the largest follow",
+        compared.len()
+    );
     for ((src, len), (n, written)) in compared.into_iter().take(8) {
         tracing::debug!(
             "  compared {src:#x}+{len:#x}: {:.1}x/frame, {:.2} MB/frame, {:.3} MB/frame of it written back",
@@ -1428,9 +1571,20 @@ pub(crate) fn log(frames: f64) {
     let busiest: Vec<String> = recorders
         .iter()
         .take(6)
-        .map(|r| format!("thread {} {:.0} ms in {:.0} calls", r.0, r.1 as f64 / 1e6 / frames, r.2 as f64 / frames))
+        .map(|r| {
+            format!(
+                "thread {} {:.0} ms in {:.0} calls",
+                r.0,
+                r.1 as f64 / 1e6 / frames,
+                r.2 as f64 / frames
+            )
+        })
         .collect();
-    tracing::debug!("  list calls by thread: {} threads; {}", recorders.len(), busiest.join(", "));
+    tracing::debug!(
+        "  list calls by thread: {} threads; {}",
+        recorders.len(),
+        busiest.join(", ")
+    );
     log_threads(frames);
     log_memory();
     let ranges = RANGES.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -1438,7 +1592,9 @@ pub(crate) fn log(frames: f64) {
     // The same ranges by their time: what a refresh costs is mostly its
     // askings of the write watch and the guards, not its bytes.
     {
-        let (n, us): (u64, u64) = ranges.iter().fold((0, 0), |a, &(_, (n, _, us, _))| (a.0 + n, a.1 + us));
+        let (n, us): (u64, u64) = ranges
+            .iter()
+            .fold((0, 0), |a, &(_, (n, _, us, _))| (a.0 + n, a.1 + us));
         let mut by_time = ranges.clone();
         by_time.sort_by_key(|&(_, (_, _, us, _))| std::cmp::Reverse(us));
         let top: u64 = by_time.iter().take(10).map(|&(_, (_, _, us, _))| us).sum();
@@ -1449,10 +1605,18 @@ pub(crate) fn log(frames: f64) {
             n as f64 / frames,
             us as f64 / 1e3 / frames,
             top as f64 / 1e3 / frames,
-            by_time.iter().filter(|&&(_, (n, _, us, _))| us < 1000 * n.max(1)).map(|&(_, (_, _, us, _))| us).sum::<u64>() as f64
+            by_time
+                .iter()
+                .filter(|&&(_, (n, _, us, _))| us < 1000 * n.max(1))
+                .map(|&(_, (_, _, us, _))| us)
+                .sum::<u64>() as f64
                 / 1e3
                 / frames,
-            by_time.iter().filter(|&&(_, (n, _, us, _))| us < 1000 * n.max(1)).map(|&(_, (n, _, _, _))| n).sum::<u64>() as f64
+            by_time
+                .iter()
+                .filter(|&&(_, (n, _, us, _))| us < 1000 * n.max(1))
+                .map(|&(_, (n, _, _, _))| n)
+                .sum::<u64>() as f64
                 / frames,
         );
         for ((src, len), (n, bytes, us, _)) in by_time.into_iter().take(10) {
@@ -1522,7 +1686,9 @@ pub(crate) fn fence_set(event: usize) {
     let now = now_us();
     let ask = {
         let mut asks = FENCE_ASKS.lock().unwrap_or_else(|e| e.into_inner());
-        asks.iter().position(|a| a.0 == event).map(|i| asks.swap_remove(i))
+        asks.iter()
+            .position(|a| a.0 == event)
+            .map(|i| asks.swap_remove(i))
     };
     let Some((_, asked, asker)) = ask else {
         return;
@@ -1563,7 +1729,14 @@ fn log_threads(frames: f64) {
     let asked: Vec<String> = askers
         .iter()
         .take(6)
-        .map(|a| format!("thread {} {:.1} events {:.1} ms", a.0, a.1 as f64 / frames, per(a.2)))
+        .map(|a| {
+            format!(
+                "thread {} {:.1} events {:.1} ms",
+                a.0,
+                a.1 as f64 / frames,
+                per(a.2)
+            )
+        })
         .collect();
     tracing::debug!(
         "  the title's fence events per frame: {:.1} asked for a value not reached yet, set {:.1} ms after the \
@@ -1576,7 +1749,11 @@ fn log_threads(frames: f64) {
         per(fence[1]),
         fence[2] as f64 / 1e3,
         fence[3] as f64 / frames,
-        if asked.is_empty() { "none".to_owned() } else { asked.join(", ") },
+        if asked.is_empty() {
+            "none".to_owned()
+        } else {
+            asked.join(", ")
+        },
         100.0 * fence[4] as f64 / frames,
         fence[5] as f64 / 1e3 / fence[4].max(1) as f64,
         100.0 * fence[6] as f64 / fence[4].max(1) as f64,

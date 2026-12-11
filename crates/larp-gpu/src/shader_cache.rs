@@ -34,7 +34,9 @@ pub fn use_shader_cache(dir: PathBuf) {
         Ok(cache) => {
             let _ = CACHE.set(cache);
         }
-        Err(e) => tracing::warn!(error = %e, "shader cache: cannot be opened, every shader is translated afresh"),
+        Err(e) => {
+            tracing::warn!(error = %e, "shader cache: cannot be opened, every shader is translated afresh")
+        }
     }
 }
 
@@ -60,7 +62,11 @@ fn build() -> &'static [u8; 32] {
             );
         }
         let mut hash = blake3::Hasher::new();
-        for source in larp_shader::sources().iter().copied().chain([include_str!("shader_cache.rs")]) {
+        for source in larp_shader::sources()
+            .iter()
+            .copied()
+            .chain([include_str!("shader_cache.rs")])
+        {
             hash.update(&(source.len() as u64).to_le_bytes());
             hash.update(source.as_bytes());
         }
@@ -109,7 +115,9 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
 
 /// Like [`host_shader`], also returning the shader cache's 32-byte entry key
 /// so rolling PSO fallback indexes can recover the exact `VSH1` bytes in O(1).
-pub(crate) fn host_shader_with_key(container: &[u8]) -> Result<(HostShader, Option<[u8; 32]>), String> {
+pub(crate) fn host_shader_with_key(
+    container: &[u8],
+) -> Result<(HostShader, Option<[u8; 32]>), String> {
     let translate = |c: &[u8]| larp_shader::emit::translate(c).map_err(|e| e.to_string());
     translation(container, "shader.dxil", translate)
 }
@@ -126,7 +134,8 @@ pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, St
 pub(crate) fn host_shader_quad_masked_with_key(
     container: &[u8],
 ) -> Result<(HostShader, Option<[u8; 32]>), String> {
-    let translate = |c: &[u8]| larp_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
+    let translate =
+        |c: &[u8]| larp_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
     translation(container, "shader-quad-mask.dxil", translate)
 }
 
@@ -136,7 +145,11 @@ pub(crate) fn has_current_cached(container: &[u8], quad: bool) -> bool {
     let Some(cache) = CACHE.get() else {
         return false;
     };
-    let id = if quad { "shader-quad-mask.dxil" } else { "shader.dxil" };
+    let id = if quad {
+        "shader-quad-mask.dxil"
+    } else {
+        "shader.dxil"
+    };
     has_current_cached_in(
         cache,
         id,
@@ -219,7 +232,11 @@ pub(crate) fn legacy_95bc573_host_shader(
     let cache = CACHE.get()?;
     static BUILDS: OnceLock<Vec<[u8; 32]>> = OnceLock::new();
     let builds = BUILDS.get_or_init(legacy::legacy_95bc573_builds);
-    let id = if quad { "shader-quad-mask.dxil" } else { "shader.dxil" };
+    let id = if quad {
+        "shader-quad-mask.dxil"
+    } else {
+        "shader.dxil"
+    };
     let wave32 = larp_shader::emit::host_uses_wave32();
     let rules = larp_shader::emit::rules_for(container);
     probe_legacy_host_shader_in(cache, builds, id, wave32, &rules, container)
@@ -248,10 +265,14 @@ pub(crate) fn probe_legacy_host_shader_in(
         // If a `by_hash.rs` lowering rule was added after 95bc573 (e.g. `uint_buffer`),
         // its 95bc573 cache entry used `[0u8; 32]` rules — probe that fallback too.
         if *rules != zero_rules {
-            if let Some(hit) = lookup_with_build_in(cache, id, build, wave32, false, &zero_rules, container) {
+            if let Some(hit) =
+                lookup_with_build_in(cache, id, build, wave32, false, &zero_rules, container)
+            {
                 return Some(hit);
             }
-            if let Some(hit) = lookup_with_build_in(cache, id, build, wave32, true, &zero_rules, container) {
+            if let Some(hit) =
+                lookup_with_build_in(cache, id, build, wave32, true, &zero_rules, container)
+            {
                 return Some(hit);
             }
         }
@@ -276,7 +297,14 @@ pub(crate) fn legacy_95bc573_build_for_test(
     wave32: bool,
     shader_opt: u32,
 ) -> [u8; 32] {
-    legacy::compute_95bc573_build(loop_limit, view_heap_limit, view_title_limit, wave32, |_| None, shader_opt)
+    legacy::compute_95bc573_build(
+        loop_limit,
+        view_heap_limit,
+        view_title_limit,
+        wave32,
+        |_| None,
+        shader_opt,
+    )
 }
 
 fn translation(
@@ -346,7 +374,14 @@ fn cached(
     container: &[u8],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<(HostShader, [u8; 32]), String> {
-    let input = [&build[..], &[u8::from(wave32)], &[u8::from(diagnostics)], &rules[..], container].concat();
+    let input = [
+        &build[..],
+        &[u8::from(wave32)],
+        &[u8::from(diagnostics)],
+        &rules[..],
+        container,
+    ]
+    .concat();
     debug_assert_eq!(input.len(), KEYED + container.len());
     let converter = Translate {
         id,
@@ -568,7 +603,12 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     let n = r.word()? as usize;
     let mut constant_reads = Vec::with_capacity(n.min(256));
     for _ in 0..n {
-        constant_reads.push((u8::try_from(r.word()?).ok()?, r.word()?, r.word()?, r.word()?));
+        constant_reads.push((
+            u8::try_from(r.word()?).ok()?,
+            r.word()?,
+            r.word()?,
+            r.word()?,
+        ));
     }
     let n = r.word()? as usize;
     let mut slot_views = Vec::with_capacity(n.min(256));
@@ -608,35 +648,51 @@ fn page_boundary_shader_cache_replays_dispatch() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let dir = std::env::temp_dir().join(format!("larp-shader-boundary-{}-{unique}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "larp-shader-boundary-{}-{unique}",
+        std::process::id()
+    ));
     let cache = Cache::open(&dir).expect("create empty shader cache");
-    let lookup = |cache: &Cache, container: &[u8], translate: fn(&[u8]) -> Result<HostShader, String>| {
-        let build = build();
-        cached(
-            cache,
-            "shader.dxil",
-            build,
-            emit::host_uses_wave32(),
-            emit::differs_by_diagnostics(container),
-            &emit::rules_for(container),
-            container,
-            translate,
-        )
-        .expect("load shader translation")
-        .0
-    };
+    let lookup =
+        |cache: &Cache, container: &[u8], translate: fn(&[u8]) -> Result<HostShader, String>| {
+            let build = build();
+            cached(
+                cache,
+                "shader.dxil",
+                build,
+                emit::host_uses_wave32(),
+                emit::differs_by_diagnostics(container),
+                &emit::rules_for(container),
+                container,
+                translate,
+            )
+            .expect("load shader translation")
+            .0
+        };
 
     let before = counts();
     page_boundary::resident_boundary_load(&host, |container| {
-        lookup(&cache, container, |bytes| emit::translate(bytes).map_err(|e| e.to_string()))
+        lookup(&cache, container, |bytes| {
+            emit::translate(bytes).map_err(|e| e.to_string())
+        })
     });
-    assert_eq!(counts(), (before.0, before.1 + 1), "cold dispatch must translate");
+    assert_eq!(
+        counts(),
+        (before.0, before.1 + 1),
+        "cold dispatch must translate"
+    );
 
     let cache = Cache::open(&dir).expect("reopen populated shader cache");
     page_boundary::resident_boundary_load(&host, |container| {
-        lookup(&cache, container, |_| panic!("disk cache did not serve the translation"))
+        lookup(&cache, container, |_| {
+            panic!("disk cache did not serve the translation")
+        })
     });
-    assert_eq!(counts(), (before.0 + 1, before.1 + 1), "warm dispatch must load from disk");
+    assert_eq!(
+        counts(),
+        (before.0 + 1, before.1 + 1),
+        "warm dispatch must load from disk"
+    );
     std::fs::remove_dir_all(dir).expect("remove test shader cache");
 }
 
@@ -649,7 +705,10 @@ fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let dir = std::env::temp_dir().join(format!("larp-shader-scoped-{}-{unique}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "larp-shader-scoped-{}-{unique}",
+        std::process::id()
+    ));
     let cache = Cache::open(&dir).expect("open scoped cache");
 
     let stub = |tag: u8| -> HostShader {
@@ -684,10 +743,19 @@ fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
         let misses = AtomicUsize::new(0);
         for (i, &c) in containers.iter().enumerate() {
             let tag = i as u8;
-            let got = cached(&cache, "shader.dxil", &build_digest, true, false, &rules[i], c, |_| {
-                misses.fetch_add(1, Ordering::Relaxed);
-                Ok(stub(tag))
-            })
+            let got = cached(
+                &cache,
+                "shader.dxil",
+                &build_digest,
+                true,
+                false,
+                &rules[i],
+                c,
+                |_| {
+                    misses.fetch_add(1, Ordering::Relaxed);
+                    Ok(stub(tag))
+                },
+            )
             .expect("cached lookup");
             assert_eq!(got.0.dxil, vec![0x44, 0x58, 0x42, 0x43, tag]);
         }
@@ -703,7 +771,11 @@ fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
     for bucket in 0..3 {
         let mut mutated = base_rules;
         mutated[bucket][0] ^= 0xFF;
-        assert_eq!(run_pass(&mutated), 1, "bucket {bucket} flip must miss exactly 1 entry");
+        assert_eq!(
+            run_pass(&mutated),
+            1,
+            "bucket {bucket} flip must miss exactly 1 entry"
+        );
         // Immediate replay with the mutated rules is 100% warm again.
         assert_eq!(run_pass(&mutated), 0);
     }

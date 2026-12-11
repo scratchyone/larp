@@ -57,7 +57,10 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
+use std::sync::atomic::{
+    AtomicBool, AtomicU64, AtomicUsize,
+    Ordering::{Acquire, Relaxed, Release},
+};
 
 /// Frames the submit thread must have begun since a free before its stamp
 /// is taken (module comment).
@@ -163,7 +166,11 @@ impl Queue {
     }
 
     fn push(&mut self, slot: u64, frame: u64) {
-        self.entries.push_back(Waiting { slot, frame, stamp: 0 });
+        self.entries.push_back(Waiting {
+            slot,
+            frame,
+            stamp: 0,
+        });
     }
 
     /// Stamps newly eligible entries starting at `self.stamped` and drains all
@@ -234,7 +241,11 @@ static WAITING: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None)
 /// here for its push.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn waits(slot: u64) -> bool {
-    WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|w| w.contains(&slot))
+    WAITING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|w| w.contains(&slot))
 }
 
 /// The detour is placed: `push` is `desc_view_pool_free` as it was.
@@ -258,7 +269,11 @@ pub fn defer(slot: u64) {
     }
     FRAME[DEFERRED].fetch_add(1, Relaxed);
     #[cfg(feature = "diagnostics")]
-    WAITING.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(slot);
+    WAITING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(Default::default)
+        .insert(slot);
     let push = PUSH.load(Relaxed);
     let (ready, early, waited_frames) = {
         let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -348,10 +363,19 @@ fn finish_send(push: usize, ready: ReadyBatch, early: u64, waited_frames: u64) {
 /// start or the title's last frame reset ([`frame_reset`]) said with `how`
 /// (who made it null). What it showed, if it was so counted.
 #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
-pub(crate) fn nulled(handle: u64, buffer: bool, what: impl FnOnce() -> String, how: impl FnOnce() -> String) -> Option<String> {
+pub(crate) fn nulled(
+    handle: u64,
+    buffer: bool,
+    what: impl FnOnce() -> String,
+    how: impl FnOnce() -> String,
+) -> Option<String> {
     #[cfg(feature = "diagnostics")]
     if PUSH.load(Relaxed) != 0
-        && WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|w| w.contains(&handle))
+        && WAITING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|w| w.contains(&handle))
     {
         FRAME[NULLED_WAITING + usize::from(buffer)].fetch_add(1, Relaxed);
         if !buffer {
@@ -364,7 +388,12 @@ pub(crate) fn nulled(handle: u64, buffer: bool, what: impl FnOnce() -> String, h
                     crate::frame::current()
                 );
             }
-            *NULLED_BY.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).entry(what.clone()).or_insert(0) += 1;
+            *NULLED_BY
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_or_insert_with(Default::default)
+                .entry(what.clone())
+                .or_insert(0) += 1;
             return Some(what);
         }
     }
@@ -378,7 +407,10 @@ pub(crate) fn frame_reset() {
     #[cfg(feature = "diagnostics")]
     {
         NULLED_SAID.store(0, Relaxed);
-        tracing::debug!("freed view slots: the title's frame reset begins (frame {})", crate::frame::current());
+        tracing::debug!(
+            "freed view slots: the title's frame reset begins (frame {})",
+            crate::frame::current()
+        );
     }
 }
 
@@ -401,7 +433,11 @@ pub(crate) fn line(frames: f64) {
     #[cfg(feature = "diagnostics")]
     {
         let c: [f64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed) as f64);
-        let waiting = QUEUE.lock().unwrap_or_else(|e| e.into_inner()).entries.len();
+        let waiting = QUEUE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .len();
         if c[DEFERRED] > 0.0 || waiting > 0 {
             tracing::debug!(
                 "freed view slots per frame: {:.1} held back from the title's pool, {:.1} given back (after {:.1} frames \
@@ -410,19 +446,31 @@ pub(crate) fn line(frames: f64) {
                  {:.2}; now {waiting} wait, the most since the start {}",
                 c[DEFERRED] / frames,
                 c[PUSHED] / frames,
-                if c[PUSHED] > 0.0 { c[WAITED_FRAMES] / c[PUSHED] } else { 0.0 },
+                if c[PUSHED] > 0.0 {
+                    c[WAITED_FRAMES] / c[PUSHED]
+                } else {
+                    0.0
+                },
                 c[EARLY] / frames,
                 c[NULLED_WAITING] / frames,
                 c[NULLED_WAITING + 1] / frames,
                 MOST.load(Relaxed),
             );
         }
-        let by = NULLED_BY.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+        let by = NULLED_BY
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .unwrap_or_default();
         if !by.is_empty() {
             let mut by: Vec<(String, u64)> = by.into_iter().collect();
             by.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
             let kinds = by.len();
-            let most: Vec<String> = by.iter().take(16).map(|(what, n)| format!("{n} of {what}")).collect();
+            let most: Vec<String> = by
+                .iter()
+                .take(16)
+                .map(|(what, n)| format!("{n} of {what}"))
+                .collect();
             tracing::debug!(
                 "freed view slots: host slots of texture and other views made null while held back since the last \
                  line, by what they showed ({kinds} kinds, the 16 most): {}",
@@ -516,7 +564,11 @@ mod tests {
             for _ in 0..5 {
                 slot += 0x20;
                 fast.push(slot, frame);
-                reference.push_back(Waiting { slot, frame, stamp: 0 });
+                reference.push_back(Waiting {
+                    slot,
+                    frame,
+                    stamp: 0,
+                });
                 let got = fast.take_ready(frame, started, finished);
                 let exp = ref_take_ready(&mut reference, frame, started, finished);
                 assert_eq!(got.0.as_slice(), exp.0.as_slice());
@@ -542,7 +594,11 @@ mod tests {
         for _ in 0..=LIMIT + 10 {
             slot += 0x20;
             fast.push(slot, frame);
-            reference.push_back(Waiting { slot, frame, stamp: 0 });
+            reference.push_back(Waiting {
+                slot,
+                frame,
+                stamp: 0,
+            });
         }
         let got = fast.take_ready(frame, started, finished);
         let exp = ref_take_ready(&mut reference, frame, started, finished);
@@ -565,7 +621,11 @@ mod tests {
         for _ in 0..5 {
             slot += 0x20;
             fast.push(slot, frame);
-            reference.push_back(Waiting { slot, frame, stamp: 0 });
+            reference.push_back(Waiting {
+                slot,
+                frame,
+                stamp: 0,
+            });
         }
         let got = fast.take_ready(frame, started, finished);
         let exp = ref_take_ready(&mut reference, frame, started, finished);
@@ -589,7 +649,11 @@ mod tests {
             for i in 0..2_800u64 {
                 let s = (f << 20) + i * 32;
                 fast.push(s, f);
-                old.push_back(Waiting { slot: s, frame: f, stamp: 0 });
+                old.push_back(Waiting {
+                    slot: s,
+                    frame: f,
+                    stamp: 0,
+                });
             }
         }
         // Frame 4: frame-1 entries get stamped with stamp=10 (still in flight, finished=9).
@@ -600,7 +664,11 @@ mod tests {
         let t0 = Instant::now();
         for i in 0..defers {
             let s = (5u64 << 20) + i * 32;
-            old.push_back(Waiting { slot: s, frame: 4, stamp: 0 });
+            old.push_back(Waiting {
+                slot: s,
+                frame: 4,
+                stamp: 0,
+            });
             let (ready, _, _) = ref_take_ready(&mut old, 4, 10, 9);
             std::hint::black_box(ready);
         }

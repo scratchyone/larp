@@ -10,9 +10,7 @@ use std::sync::Mutex;
 use windows_sys::Win32::System::Power::{
     PowerClearRequest, PowerCreateRequest, PowerRequestDisplayRequired, PowerSetRequest,
 };
-use windows_sys::Win32::System::Threading::{
-    POWER_REQUEST_CONTEXT_SIMPLE_STRING, REASON_CONTEXT,
-};
+use windows_sys::Win32::System::Threading::{POWER_REQUEST_CONTEXT_SIMPLE_STRING, REASON_CONTEXT};
 
 /// The session's request handle (a `PowerCreateRequest` result as an
 /// address), `None` while no guard holds one.

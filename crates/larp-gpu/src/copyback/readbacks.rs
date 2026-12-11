@@ -28,10 +28,10 @@
 //! ahead of the next submission ([`closing`]).
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, RwLock};
 #[cfg(feature = "diagnostics")]
 use std::sync::Weak;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -126,7 +126,12 @@ impl Readback {
             return Some(b.0.clone());
         }
         let buffer = host.read_back_buffer(crate::hostmem::Pool::ReadBack, self.len as u64)?;
-        crate::host::name(&buffer, || format!("readback object {:#x}+{:#x}, copied back", self.start, self.len));
+        crate::host::name(&buffer, || {
+            format!(
+                "readback object {:#x}+{:#x}, copied back",
+                self.start, self.len
+            )
+        });
         add(BUFFERS, 1);
         add(BUFFER_BYTES, self.len as u64);
         if buffers.len() < MOST {
@@ -175,8 +180,16 @@ impl Readback {
         }
         match *slot {
             Some(want) if want == now => Compared::Equal(now, seq),
-            Some(_) => Compared::Different { now, seq, had_hash: true },
-            None => Compared::Different { now, seq, had_hash: false },
+            Some(_) => Compared::Different {
+                now,
+                seq,
+                had_hash: true,
+            },
+            None => Compared::Different {
+                now,
+                seq,
+                had_hash: false,
+            },
         }
     }
 }
@@ -321,7 +334,12 @@ pub(crate) fn created(start: usize, len: usize, coherent: bool) {
     *rb.hash.lock().unwrap_or_else(|e| e.into_inner()) = title_hash(&rb);
     let end = start + len;
     let mut map = objects_mut();
-    let over: Vec<usize> = map.range(..end).rev().take_while(|(s, r)| *s + r.len > start).map(|(s, _)| *s).collect();
+    let over: Vec<usize> = map
+        .range(..end)
+        .rev()
+        .take_while(|(s, r)| *s + r.len > start)
+        .map(|(s, _)| *s)
+        .collect();
     for s in over {
         if let Some(old) = map.remove(&s) {
             *old.lock_alive() = false;
@@ -336,7 +354,11 @@ pub(crate) fn created(start: usize, len: usize, coherent: bool) {
     tracing::debug!(
         start = format_args!("{start:#x}"),
         len,
-        heap = if coherent { "coherent" } else { "write-combined" },
+        heap = if coherent {
+            "coherent"
+        } else {
+            "write-combined"
+        },
         "a readback object: the GPU's, copied back behind its writers"
     );
 }
@@ -362,7 +384,9 @@ pub(crate) fn released(start: usize) -> bool {
         return false;
     }
     let mut map = objects_mut();
-    let Some(rb) = map.remove(&start) else { return false };
+    let Some(rb) = map.remove(&start) else {
+        return false;
+    };
     *rb.lock_alive() = false;
     add(RELEASED, 1);
     true
@@ -385,7 +409,10 @@ impl Writes {
         if first == after {
             self.ranges.insert(first, (from, to));
         } else {
-            self.ranges[first] = (from.min(self.ranges[first].0), to.max(self.ranges[after - 1].1));
+            self.ranges[first] = (
+                from.min(self.ranges[first].0),
+                to.max(self.ranges[after - 1].1),
+            );
             self.ranges.drain(first + 1..after);
         }
     }
@@ -407,7 +434,10 @@ pub(super) struct Copy {
 
 impl Copy {
     fn bytes(&self) -> u64 {
-        self.ranges.iter().map(|&(from, to)| (to - from) as u64).sum()
+        self.ranges
+            .iter()
+            .map(|&(from, to)| (to - from) as u64)
+            .sum()
     }
 }
 
@@ -430,7 +460,9 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Copy> 
     let mut writes: Vec<(Arc<Readback>, Arc<Shadow>, Vec<_>)> = Vec::new();
     for run in runs {
         for Writes { shadow, mut ranges } in run.readback_writes() {
-            let Some(rb) = shadow.readback().cloned() else { continue };
+            let Some(rb) = shadow.readback().cloned() else {
+                continue;
+            };
             ranges.retain_mut(|(from, to)| {
                 *from = from.saturating_sub(rb.start);
                 *to = to.saturating_sub(rb.start).min(rb.len);
@@ -439,7 +471,10 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Copy> 
             if ranges.is_empty() {
                 continue;
             }
-            match writes.iter_mut().find(|(object, _, _)| Arc::ptr_eq(object, &rb)) {
+            match writes
+                .iter_mut()
+                .find(|(object, _, _)| Arc::ptr_eq(object, &rb))
+            {
                 Some((_, _, merged)) => merged.extend(ranges),
                 None => writes.push((rb, shadow, ranges)),
             }
@@ -470,7 +505,9 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Copy> 
     if VERIFY_WAITING.swap(false, Relaxed) {
         let all: Vec<Arc<Readback>> = objects().values().cloned().collect();
         for rb in all {
-            let Some(v) = rb.verify.lock().unwrap_or_else(|e| e.into_inner()).take() else { continue };
+            let Some(v) = rb.verify.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+                continue;
+            };
             let copy = rb.copy.lock().unwrap_or_else(|e| e.into_inner()).upgrade();
             let Some(shadow) = copy.filter(|_| !out.iter().any(|c| Arc::ptr_eq(&c.rb, &rb))) else {
                 add(VERIFY_SKIPPED, 1);
@@ -481,7 +518,13 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Copy> 
                 continue;
             };
             let len = rb.len;
-            out.push(Copy { rb, shadow, buffer, ranges: vec![(0, len)], verify: Some(v) });
+            out.push(Copy {
+                rb,
+                shadow,
+                buffer,
+                ranges: vec![(0, len)],
+                verify: Some(v),
+            });
         }
     }
     out
@@ -496,10 +539,19 @@ pub(super) fn record(list: &ID3D12GraphicsCommandList, copies: &[Copy]) {
     // (the copies hold them); each range lies inside both (the read-back
     // buffer has the object's size, the card buffer at least that).
     unsafe {
-        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
+        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            ..Default::default()
+        }]);
         for c in copies {
             for &(from, to) in &c.ranges {
-                list.CopyBufferRegion(&c.buffer, from as u64, &c.shadow.buffer, from as u64, (to - from) as u64);
+                list.CopyBufferRegion(
+                    &c.buffer,
+                    from as u64,
+                    &c.shadow.buffer,
+                    from as u64,
+                    (to - from) as u64,
+                );
             }
         }
     }
@@ -529,7 +581,10 @@ pub(super) fn recorded(last: &HostList, copies: Vec<Copy>, frame: u64) {
             add(COPIES, 1);
             add(COPY_BYTES, c.bytes());
             c.rb.sent.fetch_add(1, Relaxed);
-            c.rb.in_air.lock().unwrap_or_else(|e| e.into_inner()).push_back(frame);
+            c.rb.in_air
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push_back(frame);
         }
         backs.push(Back { copy: c, frame });
     }
@@ -561,7 +616,10 @@ pub(crate) fn land(backs: Vec<Back>) {
             verify(c, v);
             continue;
         }
-        rb.in_air.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+        rb.in_air
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop_front();
         let waited = frame.saturating_sub(back.frame);
         add(LATENCY_FRAMES, waited);
         EVER[LATENCY_MOST].fetch_max(waited, Relaxed);
@@ -571,7 +629,10 @@ pub(crate) fn land(backs: Vec<Back>) {
             continue;
         }
         let mut data = std::ptr::null_mut();
-        let read = D3D12_RANGE { Begin: c.ranges[0].0, End: c.ranges.last().unwrap().1 };
+        let read = D3D12_RANGE {
+            Begin: c.ranges[0].0,
+            End: c.ranges.last().unwrap().1,
+        };
         // SAFETY: our read-back buffer, written by the submission that has
         // run; the range lies inside it.
         if unsafe { c.buffer.Map(0, Some(&read), Some(&mut data)) }.is_err() || data.is_null() {
@@ -585,7 +646,11 @@ pub(crate) fn land(backs: Vec<Back>) {
             let len = to - from;
             crate::watch::our_write(at, len, || {
                 // SAFETY: this interval lies in the mapped range and was copied by the GPU.
-                crate::host::write_mapped(at as *mut u8, unsafe { data.cast::<u8>().add(from) }, len);
+                crate::host::write_mapped(
+                    at as *mut u8,
+                    unsafe { data.cast::<u8>().add(from) },
+                    len,
+                );
             });
         }
         // SAFETY: mapped above; nothing written.
@@ -625,7 +690,12 @@ pub(crate) fn locked(rb: &Readback, read: bool) {
         });
         return;
     }
-    let in_air = rb.in_air.lock().unwrap_or_else(|e| e.into_inner()).front().copied();
+    let in_air = rb
+        .in_air
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .front()
+        .copied();
     let landed = rb.landed_sent.load(Relaxed);
     let frame = crate::frame::current();
     let found = match (landed, in_air) {
@@ -676,7 +746,12 @@ pub(crate) fn closing(rb: &Readback) {
     add(CPU_WRITE_BYTES, rb.len as u64);
     #[cfg(feature = "diagnostics")]
     rb.cpu_writes.fetch_add(1, Relaxed);
-    if !rb.in_air.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+    if !rb
+        .in_air
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_empty()
+    {
         add(CPU_WRITES_IN_AIR, 1);
     }
     if !crate::shadow::readback_written(rb.start as u64) {
@@ -708,7 +783,8 @@ fn check(rb: &Readback, nothing_in_air: bool, frame: u64) {
     let last = rb.verified.load(Relaxed);
     if nothing_in_air && (last == 0 || frame + 1 >= last + VERIFY_EVERY) {
         rb.verified.store(frame + 1, Relaxed);
-        *rb.verify.lock().unwrap_or_else(|e| e.into_inner()) = Some((have, seq, rb.sent.load(Relaxed)));
+        *rb.verify.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((have, seq, rb.sent.load(Relaxed)));
         VERIFY_WAITING.store(true, Relaxed);
     }
     match equal {
@@ -738,7 +814,10 @@ fn verify(copy: &Copy, (hash, seq, sent): ([u8; 32], u64, u64)) {
         return;
     }
     let mut data = std::ptr::null_mut();
-    let read = D3D12_RANGE { Begin: 0, End: rb.len };
+    let read = D3D12_RANGE {
+        Begin: 0,
+        End: rb.len,
+    };
     // SAFETY: our read-back buffer of the object's size, written by the
     // submission that has run.
     if unsafe { copy.buffer.Map(0, Some(&read), Some(&mut data)) }.is_err() || data.is_null() {
@@ -746,7 +825,10 @@ fn verify(copy: &Copy, (hash, seq, sent): ([u8; 32], u64, u64)) {
         return;
     }
     // SAFETY: mapped above, `len` bytes.
-    let card = *blake3::hash(unsafe { std::slice::from_raw_parts(data.cast::<u8>().cast_const(), rb.len) }).as_bytes();
+    let card = *blake3::hash(unsafe {
+        std::slice::from_raw_parts(data.cast::<u8>().cast_const(), rb.len)
+    })
+    .as_bytes();
     // SAFETY: mapped above; nothing written.
     unsafe { copy.buffer.Unmap(0, Some(&D3D12_RANGE::default())) };
     if card == hash {
@@ -834,7 +916,11 @@ pub(super) fn report(frames: f64) {
         mb(BUFFER_BYTES),
         per(LANDED),
         mb(LANDED_BYTES),
-        if landed > 0 { d[LATENCY_FRAMES] as f64 / landed as f64 } else { 0.0 },
+        if landed > 0 {
+            d[LATENCY_FRAMES] as f64 / landed as f64
+        } else {
+            0.0
+        },
         ever[LATENCY_MOST],
         per(GONE),
         per(NOT_MAPPED),
@@ -877,7 +963,11 @@ pub(super) fn report(frames: f64) {
             "  readback objects of {len} B in the {} heap: {} now; since their making copies sent {}, landed {}; read \
              locks {} (every copy landed {}, a newer copy in the air {}, a copy in the air and none landed {}, never \
              written {}); CPU writes found at a lock's close {}",
-            if *coherent { "coherent" } else { "write-combined" },
+            if *coherent {
+                "coherent"
+            } else {
+                "write-combined"
+            },
             g.n,
             g.sent,
             g.landed,

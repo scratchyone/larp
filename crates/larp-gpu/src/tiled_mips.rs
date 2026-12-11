@@ -104,7 +104,9 @@ pub(crate) fn supported() -> bool {
     if known >= 0 {
         return known >= D3D12_TILED_RESOURCES_TIER_4.0;
     }
-    let Some(host) = crate::host::host() else { return false };
+    let Some(host) = crate::host::host() else {
+        return false;
+    };
     let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
     // SAFETY: plain feature query into a struct of its size.
     let asked = unsafe {
@@ -114,13 +116,20 @@ pub(crate) fn supported() -> bool {
             size_of_val(&options) as u32,
         )
     };
-    let raw_tier = if asked.is_ok() { options.TiledResourcesTier.0 } else { 0 };
+    let raw_tier = if asked.is_ok() {
+        options.TiledResourcesTier.0
+    } else {
+        0
+    };
     let wine_guard = std::env::var("LARP_WINE_NO_SPARSE").ok();
     let ok = qualifies_tier4(raw_tier, crate::host::on_wine(), wine_guard.as_deref());
     let effective = if ok { raw_tier } else { 0 };
     TIER.store(effective, Ordering::Relaxed);
     if ok {
-        tracing::info!(tier = raw_tier, "tiled_mips: Tier 4 tiled resources confirmed on host device");
+        tracing::info!(
+            tier = raw_tier,
+            "tiled_mips: Tier 4 tiled resources confirmed on host device"
+        );
     } else {
         tracing::warn!(
             tier = raw_tier,
@@ -327,7 +336,8 @@ impl<T> ResidencyState<T> {
         }
 
         // Allocate all missing chunks up front so an OOM leaves state unchanged.
-        let mut newly_allocated: Vec<(SubresourceKey, Vec<(u32, u32, T)>)> = Vec::with_capacity(to_alloc.len());
+        let mut newly_allocated: Vec<(SubresourceKey, Vec<(u32, u32, T)>)> =
+            Vec::with_capacity(to_alloc.len());
         for (key, total_tiles) in to_alloc {
             let mut chunks = Vec::new();
             let mut start = 0u32;
@@ -349,7 +359,16 @@ impl<T> ResidencyState<T> {
         for (key, chunks) in newly_allocated {
             for (idx, &(start, n, _)) in chunks.iter().enumerate() {
                 let (subresource, x, y, z) = self.layout.coord_for(key, start);
-                planned.push((PlannedMap { subresource, x, y, z, num_tiles: n }, idx));
+                planned.push((
+                    PlannedMap {
+                        subresource,
+                        x,
+                        y,
+                        z,
+                        num_tiles: n,
+                    },
+                    idx,
+                ));
                 self.mapped_tiles += u64::from(n);
             }
             self.mapped.insert(key, chunks);
@@ -360,7 +379,11 @@ impl<T> ResidencyState<T> {
     /// Schedules all mapped standard mips strictly finer than `keep_from`
     /// (`mip < keep_from`) for deferred unmap after `after_submission`.
     /// Packed mip tails are never unmapped while the texture stays alive.
-    pub(crate) fn schedule_unmap_finer_than(&mut self, keep_from: u32, after_submission: u64) -> usize {
+    pub(crate) fn schedule_unmap_finer_than(
+        &mut self,
+        keep_from: u32,
+        after_submission: u64,
+    ) -> usize {
         let mut scheduled = 0usize;
         for &key in self.mapped.keys() {
             if let SubresourceKey::Standard { mip, .. } = key
@@ -393,7 +416,10 @@ impl<T> ResidencyState<T> {
 
     /// Extracts every pending unmap whose grace fence `after_submission <= finished_submission`,
     /// returning the `UpdateTileMappings(NULL)` descriptors and the backing tile handles to retire.
-    pub(crate) fn take_ready_unmaps(&mut self, finished_submission: u64) -> (Vec<PlannedUnmap>, Vec<T>) {
+    pub(crate) fn take_ready_unmaps(
+        &mut self,
+        finished_submission: u64,
+    ) -> (Vec<PlannedUnmap>, Vec<T>) {
         let ready_keys: Vec<SubresourceKey> = self
             .pending_unmap
             .iter()
@@ -406,7 +432,13 @@ impl<T> ResidencyState<T> {
             if let Some(chunks) = self.mapped.remove(&key) {
                 for (start, n, handle) in chunks {
                     let (subresource, x, y, z) = self.layout.coord_for(key, start);
-                    unmaps.push(PlannedUnmap { subresource, x, y, z, num_tiles: n });
+                    unmaps.push(PlannedUnmap {
+                        subresource,
+                        x,
+                        y,
+                        z,
+                        num_tiles: n,
+                    });
                     self.mapped_tiles = self.mapped_tiles.saturating_sub(u64::from(n));
                     retired.push(handle);
                 }
@@ -462,8 +494,10 @@ impl TiledTexture {
         }
         let host = crate::host::host()?;
         let mut desc = crate::resource::placed_host_desc(key)?;
-        let eligible = matches!(desc.Dimension, D3D12_RESOURCE_DIMENSION_TEXTURE2D | D3D12_RESOURCE_DIMENSION_TEXTURE3D)
-            && desc.MipLevels > 1
+        let eligible = matches!(
+            desc.Dimension,
+            D3D12_RESOURCE_DIMENSION_TEXTURE2D | D3D12_RESOURCE_DIMENSION_TEXTURE3D
+        ) && desc.MipLevels > 1
             && desc.SampleDesc.Count <= 1
             && desc.Flags == D3D12_RESOURCE_FLAG_NONE;
         if !eligible {
@@ -566,7 +600,11 @@ impl TiledTexture {
     }
 
     pub(crate) fn mapped_bytes(&self) -> u64 {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).mapped_tiles() * TILE_BYTES
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .mapped_tiles()
+            * TILE_BYTES
     }
 
     /// Allocates and records backing 64 KiB tile chunks for every `(mip, slice)`
@@ -609,7 +647,9 @@ impl TiledTexture {
             if already.contains(&key) {
                 continue;
             }
-            let Some(chunks) = st.mapped_chunks(key) else { continue };
+            let Some(chunks) = st.mapped_chunks(key) else {
+                continue;
+            };
             for (start, n, tiles) in chunks {
                 let (subresource, x, y, z) = st.layout.coord_for(key, *start);
                 ranges.push(TileMapRange {
@@ -629,7 +669,11 @@ impl TiledTexture {
     }
 
     /// Defers unmapping standard mips `0..keep_from` until `finished >= after_submission`.
-    pub(crate) fn schedule_unmap_finer_than(self: &Arc<Self>, keep_from: u32, after_submission: u64) {
+    pub(crate) fn schedule_unmap_finer_than(
+        self: &Arc<Self>,
+        keep_from: u32,
+        after_submission: u64,
+    ) {
         let scheduled = self
             .state
             .lock()
@@ -667,7 +711,11 @@ fn enqueue_pending_unmap(tiled: Arc<TiledTexture>) {
 
 /// Executes `UpdateTileMappings` on `queue` to map `mappings` onto `resource`,
 /// grouped by backing `ID3D12Heap` (one D3D12 call per distinct heap).
-pub(crate) fn execute_map_tiles(queue: &ID3D12CommandQueue, resource: &ID3D12Resource, mappings: &[TileMapRange]) {
+pub(crate) fn execute_map_tiles(
+    queue: &ID3D12CommandQueue,
+    resource: &ID3D12Resource,
+    mappings: &[TileMapRange],
+) {
     if mappings.is_empty() {
         return;
     }
@@ -702,7 +750,10 @@ pub(crate) fn execute_map_tiles(queue: &ID3D12CommandQueue, resource: &ID3D12Res
             })
             .collect();
         let flags = vec![D3D12_TILE_RANGE_FLAG_NONE; group.len()];
-        let offsets: Vec<u32> = group.iter().map(|&idx| mappings[idx].heap_tile_offset).collect();
+        let offsets: Vec<u32> = group
+            .iter()
+            .map(|&idx| mappings[idx].heap_tile_offset)
+            .collect();
         let counts: Vec<u32> = group.iter().map(|&idx| mappings[idx].num_tiles).collect();
         let n = group.len() as u32;
         let heap = &mappings[group[0]].heap;
@@ -835,10 +886,26 @@ mod tests {
         let mips = 12u32;
         let slices = 2u32;
         let std_dims = [
-            SubresourceTileDims { width_in_tiles: 8, height_in_tiles: 8, depth_in_tiles: 1 },
-            SubresourceTileDims { width_in_tiles: 4, height_in_tiles: 4, depth_in_tiles: 1 },
-            SubresourceTileDims { width_in_tiles: 2, height_in_tiles: 2, depth_in_tiles: 1 },
-            SubresourceTileDims { width_in_tiles: 1, height_in_tiles: 1, depth_in_tiles: 1 },
+            SubresourceTileDims {
+                width_in_tiles: 8,
+                height_in_tiles: 8,
+                depth_in_tiles: 1,
+            },
+            SubresourceTileDims {
+                width_in_tiles: 4,
+                height_in_tiles: 4,
+                depth_in_tiles: 1,
+            },
+            SubresourceTileDims {
+                width_in_tiles: 2,
+                height_in_tiles: 2,
+                depth_in_tiles: 1,
+            },
+            SubresourceTileDims {
+                width_in_tiles: 1,
+                height_in_tiles: 1,
+                depth_in_tiles: 1,
+            },
         ];
         let mut subresources = Vec::with_capacity((mips * slices) as usize);
         for _ in 0..slices {
@@ -846,7 +913,11 @@ mod tests {
                 subresources.push(if (m as usize) < std_dims.len() {
                     std_dims[m as usize]
                 } else {
-                    SubresourceTileDims { width_in_tiles: 0, height_in_tiles: 0, depth_in_tiles: 0 }
+                    SubresourceTileDims {
+                        width_in_tiles: 0,
+                        height_in_tiles: 0,
+                        depth_in_tiles: 0,
+                    }
                 });
             }
         }
@@ -883,20 +954,30 @@ mod tests {
 
         // 1. Initial load: mips 3..12 (mip 3 standard + packed tail mips 4..12) across 2 slices.
         let initial_pieces: Vec<(u32, u32)> = (3..12).flat_map(|m| [(m, 0), (m, 1)]).collect();
-        let (maps, cancelled) = state.ensure_mapped(&initial_pieces, MAX_TILE_CHUNK, &mut alloc).unwrap();
+        let (maps, cancelled) = state
+            .ensure_mapped(&initial_pieces, MAX_TILE_CHUNK, &mut alloc)
+            .unwrap();
         assert_eq!(cancelled, 0);
         // 2 slices * (1 tile for mip 3 + 1 tile for packed tail) = 4 map ops, 4 tiles total.
         assert_eq!(maps.len(), 4);
         assert_eq!(state.mapped_tiles(), 4);
 
         // Verify packed tail mapped on first packed mip subresource (slice * 12 + 4).
-        assert!(maps.iter().any(|(m, _)| m.subresource == 4 && m.num_tiles == 1));
-        assert!(maps.iter().any(|(m, _)| m.subresource == 16 && m.num_tiles == 1));
+        assert!(
+            maps.iter()
+                .any(|(m, _)| m.subresource == 4 && m.num_tiles == 1)
+        );
+        assert!(
+            maps.iter()
+                .any(|(m, _)| m.subresource == 16 && m.num_tiles == 1)
+        );
 
         // 2. Stream in finer mips 1..3 (mips 1 and 2) in-place:
         //    Inherited mips 3..12 stay mapped with ZERO copy and ZERO remap!
         let upgrade_pieces = [(1, 0), (1, 1), (2, 0), (2, 1)];
-        let (maps, cancelled) = state.ensure_mapped(&upgrade_pieces, MAX_TILE_CHUNK, &mut alloc).unwrap();
+        let (maps, cancelled) = state
+            .ensure_mapped(&upgrade_pieces, MAX_TILE_CHUNK, &mut alloc)
+            .unwrap();
         assert_eq!(cancelled, 0);
         assert_eq!(maps.len(), 4);
         // Added: 2 slices * (16 + 4) = 40 tiles -> total 44 tiles.
@@ -912,8 +993,13 @@ mod tests {
         assert_eq!(state.mapped_tiles(), 44);
 
         // 4. Before submission 11 finishes, mip 2 streams back in -> cancels pending unmap in-place!
-        let (maps, cancelled) = state.ensure_mapped(&[(2, 0), (2, 1)], MAX_TILE_CHUNK, &mut alloc).unwrap();
-        assert!(maps.is_empty(), "mip 2 tiles must be reused in-place without remap");
+        let (maps, cancelled) = state
+            .ensure_mapped(&[(2, 0), (2, 1)], MAX_TILE_CHUNK, &mut alloc)
+            .unwrap();
+        assert!(
+            maps.is_empty(),
+            "mip 2 tiles must be reused in-place without remap"
+        );
         assert_eq!(cancelled, 2);
 
         // 5. Submission 11 finishes -> only mip 1 (2 slices * 16 = 32 tiles) unmaps!
@@ -943,8 +1029,16 @@ mod tests {
             num_packed_mips: 1,
             num_tiles_for_packed_mips: 1,
             subresources: vec![
-                SubresourceTileDims { width_in_tiles: 4, height_in_tiles: 3, depth_in_tiles: 2 },
-                SubresourceTileDims { width_in_tiles: 0, height_in_tiles: 0, depth_in_tiles: 0 },
+                SubresourceTileDims {
+                    width_in_tiles: 4,
+                    height_in_tiles: 3,
+                    depth_in_tiles: 2,
+                },
+                SubresourceTileDims {
+                    width_in_tiles: 0,
+                    height_in_tiles: 0,
+                    depth_in_tiles: 0,
+                },
             ],
         };
         let mut state = ResidencyState::<u32>::new(layout);
@@ -962,9 +1056,18 @@ mod tests {
         // tile 0 -> (0,0,0), tile 10 -> (2,2,0), tile 20 -> (0,2,1).
         let (maps, _) = state.ensure_mapped(&[(0, 0)], 10, |n| Some(n)).unwrap();
         assert_eq!(maps.len(), 3);
-        assert_eq!((maps[0].0.x, maps[0].0.y, maps[0].0.z, maps[0].0.num_tiles), (0, 0, 0, 10));
-        assert_eq!((maps[1].0.x, maps[1].0.y, maps[1].0.z, maps[1].0.num_tiles), (2, 2, 0, 10));
-        assert_eq!((maps[2].0.x, maps[2].0.y, maps[2].0.z, maps[2].0.num_tiles), (0, 2, 1, 4));
+        assert_eq!(
+            (maps[0].0.x, maps[0].0.y, maps[0].0.z, maps[0].0.num_tiles),
+            (0, 0, 0, 10)
+        );
+        assert_eq!(
+            (maps[1].0.x, maps[1].0.y, maps[1].0.z, maps[1].0.num_tiles),
+            (2, 2, 0, 10)
+        );
+        assert_eq!(
+            (maps[2].0.x, maps[2].0.y, maps[2].0.z, maps[2].0.num_tiles),
+            (0, 2, 1, 4)
+        );
         assert_eq!(state.mapped_tiles(), 24);
     }
 }

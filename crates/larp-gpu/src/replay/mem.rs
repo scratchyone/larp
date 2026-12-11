@@ -84,16 +84,31 @@ pub(crate) fn block_freed(at: usize) {
 pub(crate) fn track(at: usize, len: usize, watched: Option<bool>) {
     let mut s = state();
     let s = s.get_or_insert_default();
-    if s.ranges.range(..=at).next_back().is_some_and(|(&a, r)| a + r.len >= at + len) {
+    if s.ranges
+        .range(..=at)
+        .next_back()
+        .is_some_and(|(&a, r)| a + r.len >= at + len)
+    {
         return;
     }
     s.seen.insert(at, (len, watched != Some(false)));
-    s.ranges.insert(at, Range { len, asked: 0, shadow: None, watched });
+    s.ranges.insert(
+        at,
+        Range {
+            len,
+            asked: 0,
+            shadow: None,
+            watched,
+        },
+    );
 }
 
 /// A title reservation, for the player's `ranges.tsv`.
 pub(crate) fn reserved_seen(at: usize, len: usize, watched: bool) {
-    state().get_or_insert_default().seen.insert(at, (len, watched));
+    state()
+        .get_or_insert_default()
+        .seen
+        .insert(at, (len, watched));
 }
 
 /// An address a list names for the card to wait on, write or copy (title
@@ -106,7 +121,10 @@ pub(crate) fn address_used(address: u64) {
     {
         let s = state();
         if let Some(s) = s.as_ref()
-            && s.ranges.range(..=address as usize).next_back().is_some_and(|(&a, r)| a + r.len > address as usize)
+            && s.ranges
+                .range(..=address as usize)
+                .next_back()
+                .is_some_and(|(&a, r)| a + r.len > address as usize)
         {
             return;
         }
@@ -123,7 +141,11 @@ pub(crate) fn upload_block(list: This, at: usize, len: usize) {
     }
     block_given(at, len, 1);
     let mut s = state();
-    s.get_or_insert_default().uploads.entry(list as usize).or_default().push((at, len));
+    s.get_or_insert_default()
+        .uploads
+        .entry(list as usize)
+        .or_default()
+        .push((at, len));
 }
 
 /// A list was reset: its upload blocks are gone.
@@ -144,7 +166,10 @@ fn send(at: usize, bytes: &[u8]) {
 /// Before a submission of `lists` (8-byte object pointers): every page the
 /// title wrote since the last, then the lists' upload blocks.
 pub(crate) fn before_submission(lists: &[u8]) {
-    if !super::capturing() || (LEAN.load(std::sync::atomic::Ordering::Relaxed) && !OPEN.load(std::sync::atomic::Ordering::Relaxed)) {
+    if !super::capturing()
+        || (LEAN.load(std::sync::atomic::Ordering::Relaxed)
+            && !OPEN.load(std::sync::atomic::Ordering::Relaxed))
+    {
         return;
     }
     let mut guard = state();
@@ -164,7 +189,10 @@ pub(crate) fn before_submission(lists: &[u8]) {
                         let from = (page * PAGE).max(at);
                         let to = ((page + 1) * PAGE).min(at + r.len);
                         // SAFETY: a written page of a tracked range.
-                        let hash: [u8; 16] = blake3::hash(unsafe { std::slice::from_raw_parts(from as *const u8, to - from) }).as_bytes()[..16]
+                        let hash: [u8; 16] = blake3::hash(unsafe {
+                            std::slice::from_raw_parts(from as *const u8, to - from)
+                        })
+                        .as_bytes()[..16]
                             .try_into()
                             .unwrap_or_default();
                         if s.sent.insert(from, hash) == Some(hash) {
@@ -176,7 +204,9 @@ pub(crate) fn before_submission(lists: &[u8]) {
                             Some((a, b)) if b == from => Some((a, to)),
                             Some((a, b)) => {
                                 // SAFETY: inside a tracked range.
-                                send(a, unsafe { std::slice::from_raw_parts(a as *const u8, b - a) });
+                                send(a, unsafe {
+                                    std::slice::from_raw_parts(a as *const u8, b - a)
+                                });
                                 Some((from, to))
                             }
                             None => Some((from, to)),
@@ -184,7 +214,9 @@ pub(crate) fn before_submission(lists: &[u8]) {
                     }
                     if let Some((a, b)) = run {
                         // SAFETY: inside a tracked range.
-                        send(a, unsafe { std::slice::from_raw_parts(a as *const u8, b - a) });
+                        send(a, unsafe {
+                            std::slice::from_raw_parts(a as *const u8, b - a)
+                        });
                     }
                     continue;
                 }
@@ -201,7 +233,9 @@ pub(crate) fn before_submission(lists: &[u8]) {
         if let Some(blocks) = s.uploads.get(&list) {
             for &(at, len) in blocks {
                 // SAFETY: the list's live upload block.
-                send(at, unsafe { std::slice::from_raw_parts(at as *const u8, len) });
+                send(at, unsafe {
+                    std::slice::from_raw_parts(at as *const u8, len)
+                });
             }
         }
     }
@@ -209,18 +243,30 @@ pub(crate) fn before_submission(lists: &[u8]) {
 
 /// The committed, readable runs of `[at, at + len)`.
 fn committed(at: usize, len: usize) -> Vec<(usize, usize)> {
-    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery};
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
+    };
     let mut out: Vec<(usize, usize)> = Vec::new();
     let end = at + len;
     let mut p = at;
     while p < end {
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         // SAFETY: a query of our own address space.
-        if unsafe { VirtualQuery(p as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
+        if unsafe {
+            VirtualQuery(
+                p as *const _,
+                &mut info,
+                size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        } == 0
+        {
             break;
         }
         let region_end = (info.BaseAddress as usize + info.RegionSize).min(end);
-        if info.State == MEM_COMMIT && info.Protect & (PAGE_NOACCESS | PAGE_GUARD) == 0 && info.Protect != 0 {
+        if info.State == MEM_COMMIT
+            && info.Protect & (PAGE_NOACCESS | PAGE_GUARD) == 0
+            && info.Protect != 0
+        {
             match out.last_mut() {
                 Some(last) if last.1 == p => last.1 = region_end,
                 _ => out.push((p, region_end)),
@@ -248,7 +294,9 @@ fn compare(at: usize, from: usize, to: usize, shadow: &mut [u8]) {
             let end = (off + PAGE).min(r_len);
             if now[off..end] != shadow[off..end] {
                 let mut stop = end;
-                while stop < r_len && now[stop..(stop + PAGE).min(r_len)] != shadow[stop..(stop + PAGE).min(r_len)] {
+                while stop < r_len
+                    && now[stop..(stop + PAGE).min(r_len)] != shadow[stop..(stop + PAGE).min(r_len)]
+                {
                     stop = (stop + PAGE).min(r_len);
                 }
                 shadow[off..stop].copy_from_slice(&now[off..stop]);
@@ -268,7 +316,10 @@ pub(crate) fn ranges_tsv() -> String {
     let mut out = String::new();
     if let Some(s) = s.as_ref() {
         for (&at, &(len, watched)) in &s.seen {
-            out.push_str(&format!("{at:x}\t{len:x}\t{}\n", if watched { "w" } else { "-" }));
+            out.push_str(&format!(
+                "{at:x}\t{len:x}\t{}\n",
+                if watched { "w" } else { "-" }
+            ));
         }
     }
     out

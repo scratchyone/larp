@@ -50,8 +50,9 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_NONE,
-    D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_TEXTURE_COPY_LOCATION,
+    D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+    D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST,
+    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_TEXTURE_COPY_LOCATION,
     D3D12_TEXTURE_COPY_LOCATION_0, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, ID3D12Resource,
 };
 use windows::core::Interface;
@@ -110,7 +111,8 @@ pub(crate) fn wanted() -> bool {
         }
     }
     !OFF.load(Ordering::Relaxed)
-        && (crate::dlssfg::generated_each() != 0 || (crate::slfg::live() && crate::dlssfg::asked_count() != 0))
+        && (crate::dlssfg::generated_each() != 0
+            || (crate::slfg::live() && crate::dlssfg::asked_count() != 0))
 }
 
 /// The host textures of the last presents (their addresses): the textures
@@ -220,7 +222,8 @@ fn extra_composite_hashes() -> Option<&'static [String; 2]> {
     static EXTRA: OnceLock<Option<[String; 2]>> = OnceLock::new();
     EXTRA
         .get_or_init(|| {
-            let parsed = parse_composite_hashes(std::env::var("LARP_FG_HUDLESS_HASHES").ok().as_deref());
+            let parsed =
+                parse_composite_hashes(std::env::var("LARP_FG_HUDLESS_HASHES").ok().as_deref());
             if let Some(pair) = &parsed {
                 tracing::info!(hashes = ?pair, "hudless: LARP_FG_HUDLESS_HASHES active");
             }
@@ -231,7 +234,8 @@ fn extra_composite_hashes() -> Option<&'static [String; 2]> {
 
 /// Whether `pipeline`'s stages are those of the shaders `pair` names.
 fn draws_with(pipeline: &HostPipeline, a: &str, b: &str) -> bool {
-    pipeline.stages.iter().any(|s| s.shader.hash == a) && pipeline.stages.iter().any(|s| s.shader.hash == b)
+    pipeline.stages.iter().any(|s| s.shader.hash == a)
+        && pipeline.stages.iter().any(|s| s.shader.hash == b)
 }
 
 /// Whether `pipeline` is the title's interface composite into the texture
@@ -251,7 +255,11 @@ pub(crate) fn is_hdr_display_output(pipeline: &HostPipeline) -> bool {
 /// Whether `pipeline` is the title's HDR10 interface composite
 /// ([`HDR_INTERFACE_COMPOSITE`]).
 pub(crate) fn is_hdr_interface_composite(pipeline: &HostPipeline) -> bool {
-    draws_with(pipeline, HDR_INTERFACE_COMPOSITE[0], HDR_INTERFACE_COMPOSITE[1])
+    draws_with(
+        pipeline,
+        HDR_INTERFACE_COMPOSITE[0],
+        HDR_INTERFACE_COMPOSITE[1],
+    )
 }
 
 static HUD_TEXTURES: Mutex<Option<HudlessTextures>> = Mutex::new(None);
@@ -322,7 +330,11 @@ pub(crate) fn before_target_draw(
     };
     let shown = texture.as_raw() as usize;
     if !SHOWN.iter().any(|s| s.load(Ordering::Relaxed) == shown) {
-        if draws_with(pipeline, HDR_INTERFACE_COMPOSITE[0], HDR_INTERFACE_COMPOSITE[1]) {
+        if draws_with(
+            pipeline,
+            HDR_INTERFACE_COMPOSITE[0],
+            HDR_INTERFACE_COMPOSITE[1],
+        ) {
             capture_hdr_scene(list, target, texture);
         }
         return;
@@ -341,7 +353,11 @@ pub(crate) fn before_target_draw(
         let mut seen = lock(&SEEN);
         if !seen.contains(&key) && seen.len() < 24 {
             seen.push(key);
-            let hashes: Vec<&str> = pipeline.stages.iter().map(|s| s.shader.hash.as_str()).collect();
+            let hashes: Vec<&str> = pipeline
+                .stages
+                .iter()
+                .map(|s| s.shader.hash.as_str())
+                .collect();
             tracing::info!(
                 pipeline = %pipeline.name,
                 state = %pipeline.state,
@@ -363,7 +379,9 @@ pub(crate) fn before_target_draw(
     let id = HUD_NEXT_ID.fetch_add(1, Ordering::Relaxed) + 1;
     // The target's host copy and the layout it is in at this point of the
     // list's recording: the copy's barriers bracket from and back to it.
-    let Some(host_texture) = crate::resource::host_copy(target) else { return };
+    let Some(host_texture) = crate::resource::host_copy(target) else {
+        return;
+    };
     let Some(layout) = list.layout_now(&host_texture) else {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Ordering::Relaxed) {
@@ -374,12 +392,19 @@ pub(crate) fn before_target_draw(
         }
         return;
     };
-    let Some(copy) = hudless_texture(texture, id, false) else { return };
+    let Some(copy) = hudless_texture(texture, id, false) else {
+        return;
+    };
     crate::cardzones::own(list, CARD_COPY);
     // To a layout that holds the copy's read, the copy, back to the layout
     // the draw uses (`before_shown_target` runs after `prepare`, and
     // `targets_used` emits no barriers for title-owned presented textures).
-    let [to, back] = crate::barriers::around(texture, crate::barriers::WHOLE, layout, crate::barriers::ACCESS_COPY_SOURCE);
+    let [to, back] = crate::barriers::around(
+        texture,
+        crate::barriers::WHOLE,
+        layout,
+        crate::barriers::ACCESS_COPY_SOURCE,
+    );
     crate::barriers::record_textures(&list.list, std::slice::from_ref(&to));
     // SAFETY: an open list; the source is in a copy-source layout in it,
     // ours is a copy's destination; same size, one level, formats of one
@@ -393,7 +418,14 @@ pub(crate) fn before_target_draw(
     list.hold(Box::new(host_texture));
     let mut pending = lock(&HUD_PENDING);
     pending.retain(|c| id.saturating_sub(c.id) < 16);
-    pending.push(Copied { id, target: shown, texture: copy, scene: 0, under: None, shown: false });
+    pending.push(Copied {
+        id,
+        target: shown,
+        texture: copy,
+        scene: 0,
+        under: None,
+        shown: false,
+    });
     drop(pending);
     list.mark_hudless(id);
     HUD_COUNTS[HUD_COPIES].fetch_add(1, Ordering::Relaxed);
@@ -589,10 +621,17 @@ fn hudless_texture(target: &ID3D12Resource, id: u64, drawn: bool) -> Option<ID3D
     };
     let size = [desc.Width as u32, desc.Height];
     let mut ring = lock(&HUD_TEXTURES);
-    if ring.as_ref().is_none_or(|t| t.size != size || t.format != format.0 || t.drawn != drawn) {
+    if ring
+        .as_ref()
+        .is_none_or(|t| t.size != size || t.format != format.0 || t.drawn != drawn)
+    {
         let mut ours = desc;
         ours.Format = format;
-        ours.Flags = if drawn { D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET } else { D3D12_RESOURCE_FLAG_NONE };
+        ours.Flags = if drawn {
+            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
+        } else {
+            D3D12_RESOURCE_FLAG_NONE
+        };
         ours.Alignment = 0;
         let slots = (0..HUD_RING_SLOTS)
             .map(|_| {
@@ -603,7 +642,12 @@ fn hudless_texture(target: &ID3D12Resource, id: u64, drawn: bool) -> Option<ID3D
             })
             .collect::<Option<Vec<_>>>()?;
         let slots: [HudlessSlot; HUD_RING_SLOTS] = slots.try_into().ok()?;
-        *ring = Some(HudlessTextures { size, format: format.0, drawn, slots });
+        *ring = Some(HudlessTextures {
+            size,
+            format: format.0,
+            drawn,
+            slots,
+        });
     }
     let slots = &ring.as_ref()?.slots;
     let finished = crate::host::finished();
@@ -617,7 +661,11 @@ fn hudless_texture(target: &ID3D12Resource, id: u64, drawn: bool) -> Option<ID3D
             return true;
         }
         let at = slot.texture.as_raw() as usize;
-        held.contains(&at) || pending.iter().chain(submitted.iter()).any(|c| c.texture.as_raw() as usize == at)
+        held.contains(&at)
+            || pending
+                .iter()
+                .chain(submitted.iter())
+                .any(|c| c.texture.as_raw() as usize == at)
     };
     for i in 0..HUD_RING_SLOTS {
         let pick = (id as usize + i) % HUD_RING_SLOTS;
@@ -646,10 +694,11 @@ pub(crate) fn submitted(id: u64, submission_fence: u64) {
         let tex_addr = copied.texture.as_raw() as usize;
         if submission_fence != 0 {
             let mut ring = lock(&HUD_TEXTURES);
-            if let Some(slot) = ring
-                .as_mut()
-                .and_then(|r| r.slots.iter_mut().find(|s| s.texture.as_raw() as usize == tex_addr))
-            {
+            if let Some(slot) = ring.as_mut().and_then(|r| {
+                r.slots
+                    .iter_mut()
+                    .find(|s| s.texture.as_raw() as usize == tex_addr)
+            }) {
                 slot.submitted_fence = slot.submitted_fence.max(submission_fence);
             }
         }
@@ -779,12 +828,23 @@ fn hdr_scene_copyable(dimension: i32, slices: u16, samples: u32) -> bool {
 fn hdr_scene(source: &ID3D12Resource, make: bool) -> Option<ID3D12Resource> {
     // SAFETY: a live texture.
     let desc = unsafe { source.GetDesc() };
-    if !hdr_scene_copyable(desc.Dimension.0, desc.DepthOrArraySize, desc.SampleDesc.Count) {
+    if !hdr_scene_copyable(
+        desc.Dimension.0,
+        desc.DepthOrArraySize,
+        desc.SampleDesc.Count,
+    ) {
         return None;
     }
-    let (at, size, format) = (source.as_raw() as usize, [desc.Width as u32, desc.Height], desc.Format.0);
+    let (at, size, format) = (
+        source.as_raw() as usize,
+        [desc.Width as u32, desc.Height],
+        desc.Format.0,
+    );
     let mut scenes = lock(&HDR_SCENES);
-    if let Some(kept) = scenes.iter().find(|k| k.source == at && k.size == size && k.format == format) {
+    if let Some(kept) = scenes
+        .iter()
+        .find(|k| k.source == at && k.size == size && k.format == format)
+    {
         return Some(kept.texture.clone());
     }
     if !make {
@@ -799,7 +859,12 @@ fn hdr_scene(source: &ID3D12Resource, make: bool) -> Option<ID3D12Resource> {
     if scenes.len() >= HDR_SCENES_KEPT {
         scenes.remove(0);
     }
-    scenes.push(HdrScene { source: at, size, format, texture: texture.clone() });
+    scenes.push(HdrScene {
+        source: at,
+        size,
+        format,
+        texture: texture.clone(),
+    });
     Some(texture)
 }
 
@@ -808,7 +873,11 @@ fn hdr_scene(source: &ID3D12Resource, make: bool) -> Option<ID3D12Resource> {
 /// composite renders into the scene, so where the tracking knows no layout
 /// yet (`LAYOUT_UNDEFINED`), the scene is in the render target layout.
 fn copy_layout(tracked: u32) -> u32 {
-    if tracked == crate::barriers::LAYOUT_UNDEFINED { crate::barriers::LAYOUT_RENDER_TARGET } else { tracked }
+    if tracked == crate::barriers::LAYOUT_UNDEFINED {
+        crate::barriers::LAYOUT_RENDER_TARGET
+    } else {
+        tracked
+    }
 }
 
 /// The HDR interface composite draws into the linear scene `texture` in
@@ -845,7 +914,11 @@ fn capture_hdr_scene(list: &HostList, target: This, texture: &ID3D12Resource) {
         return;
     };
     let Some(copy) = hdr_scene(texture, true) else {
-        composite_uncopied(list, texture, "the scene texture cannot be copied (not a plain 2D texture, or out of memory)");
+        composite_uncopied(
+            list,
+            texture,
+            "the scene texture cannot be copied (not a plain 2D texture, or out of memory)",
+        );
         return;
     };
     // The composite draws into the scene as its render target: where what
@@ -853,12 +926,15 @@ fn capture_hdr_scene(list: &HostList, target: This, texture: &ID3D12Resource) {
     // out of that, as the title's frame starts, is recorded but not
     // submitted yet), it is in the render target layout here.
     let layout = copy_layout(list.layout_now_first(&host_texture));
-    let [to, back] = crate::barriers::around(texture, [0; 6], layout, crate::barriers::ACCESS_COPY_SOURCE);
+    let [to, back] =
+        crate::barriers::around(texture, [0; 6], layout, crate::barriers::ACCESS_COPY_SOURCE);
     crate::barriers::record_textures(&list.list, std::slice::from_ref(&to));
     let at = |resource: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
         pResource: std::mem::ManuallyDrop::new(Some(resource.clone())),
         Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+            SubresourceIndex: 0,
+        },
     };
     let (into, from) = (at(&copy), at(texture));
     // SAFETY: an open list; mip 0 of the source is in a copy-source layout
@@ -877,7 +953,10 @@ fn capture_hdr_scene(list: &HostList, target: This, texture: &ID3D12Resource) {
             D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
         )]);
     }
-    drop((std::mem::ManuallyDrop::into_inner(into.pResource), std::mem::ManuallyDrop::into_inner(from.pResource)));
+    drop((
+        std::mem::ManuallyDrop::into_inner(into.pResource),
+        std::mem::ManuallyDrop::into_inner(from.pResource),
+    ));
     list.note_gpu_work();
     crate::barriers::record_textures(&list.list, std::slice::from_ref(&back));
     list.keep(&copy);
@@ -917,7 +996,11 @@ pub(crate) struct HdrReplay {
 /// none yet, and a texture of the ring is free. The list is marked as
 /// reading `source` either way, so the copy made before it is not taken
 /// by a later frame's replay.
-pub(crate) fn hdr_replay(list: &HostList, target: This, source: &ID3D12Resource) -> Option<HdrReplay> {
+pub(crate) fn hdr_replay(
+    list: &HostList,
+    target: This,
+    source: &ID3D12Resource,
+) -> Option<HdrReplay> {
     let at = source.as_raw() as usize;
     list.mark_hdr_read(at);
     let texture = crate::resource::host_resource(target)?;
@@ -933,7 +1016,13 @@ pub(crate) fn hdr_replay(list: &HostList, target: This, source: &ID3D12Resource)
     let scene = hdr_scene(source, false)?;
     let id = HUD_NEXT_ID.fetch_add(1, Ordering::Relaxed) + 1;
     let output = hudless_texture(texture, id, true)?;
-    Some(HdrReplay { scene, output, id, shown, source: at })
+    Some(HdrReplay {
+        scene,
+        output,
+        id,
+        shown,
+        source: at,
+    })
 }
 
 /// The replay of [`hdr_replay`] is recorded into `list`: the present after
@@ -1020,7 +1109,10 @@ fn under_texture(target: &ID3D12Resource) -> Option<ID3D12Resource> {
         DepthOrArraySize: 1,
         MipLevels: 1,
         Format: crate::uicolour::UNDER_FORMAT,
-        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
         Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
         ..Default::default()
     };
@@ -1029,13 +1121,20 @@ fn under_texture(target: &ID3D12Resource) -> Option<ID3D12Resource> {
     if unders.len() >= UNDERS_KEPT {
         unders.remove(0);
     }
-    unders.push(Under { target: at, size, texture: texture.clone() });
+    unders.push(Under {
+        target: at,
+        size,
+        texture: texture.clone(),
+    });
     Some(texture)
 }
 
 /// Ours kept for the texture at `target` (its address).
 fn under_of(target: usize) -> Option<ID3D12Resource> {
-    lock(&UNDERS).iter().find(|k| k.target == target).map(|k| k.texture.clone())
+    lock(&UNDERS)
+        .iter()
+        .find(|k| k.target == target)
+        .map(|k| k.texture.clone())
 }
 
 /// A replay of the interface composite being recorded ([`under_replay`]):
@@ -1055,7 +1154,12 @@ pub(crate) struct UnderReplay {
 /// under_pipeline`) draws into, a texture of ours for `target`
 /// ([`under_texture`]). None for any other draw, or where the list
 /// already replayed it.
-pub(crate) fn under_replay(list: &HostList, target: This, pipeline: &HostPipeline, triangle: bool) -> Option<UnderReplay> {
+pub(crate) fn under_replay(
+    list: &HostList,
+    target: This,
+    pipeline: &HostPipeline,
+    triangle: bool,
+) -> Option<UnderReplay> {
     let texture = crate::resource::host_resource(target)?;
     let at = texture.as_raw() as usize;
     let hdr = if is_hdr_interface_composite(pipeline) {
@@ -1065,14 +1169,21 @@ pub(crate) fn under_replay(list: &HostList, target: This, pipeline: &HostPipelin
         true
     } else if triangle && is_interface_composite(pipeline) {
         let id = list.hudless();
-        if id == 0 || !lock(&HUD_PENDING).iter().any(|c| c.id == id && c.target == at && c.scene == 0 && c.under.is_none()) {
+        if id == 0
+            || !lock(&HUD_PENDING)
+                .iter()
+                .any(|c| c.id == id && c.target == at && c.scene == 0 && c.under.is_none())
+        {
             return None;
         }
         false
     } else {
         return None;
     };
-    Some(UnderReplay { texture: under_texture(texture)?, hdr })
+    Some(UnderReplay {
+        texture: under_texture(texture)?,
+        hdr,
+    })
 }
 
 /// The replay of [`under_replay`] is recorded into `list`: the frame's
@@ -1107,11 +1218,18 @@ pub(crate) fn under_replayed(list: &HostList, replay: UnderReplay) {
 /// frame's present to take.
 pub(crate) fn presented(shown: &ID3D12Resource) -> Option<Taken> {
     let shown_addr = shown.as_raw() as usize;
-    if !SHOWN.iter().any(|s| s.load(Ordering::Relaxed) == shown_addr) {
-        SHOWN[SHOWN_NEXT.fetch_add(1, Ordering::Relaxed) as usize % SHOWN.len()].store(shown_addr, Ordering::Relaxed);
+    if !SHOWN
+        .iter()
+        .any(|s| s.load(Ordering::Relaxed) == shown_addr)
+    {
+        SHOWN[SHOWN_NEXT.fetch_add(1, Ordering::Relaxed) as usize % SHOWN.len()]
+            .store(shown_addr, Ordering::Relaxed);
     }
     let mut submitted = lock(&HUD_SUBMITTED);
-    let first = submitted.iter().position(|c| c.target == shown_addr).map(|i| submitted.remove(i));
+    let first = submitted
+        .iter()
+        .position(|c| c.target == shown_addr)
+        .map(|i| submitted.remove(i));
     submitted.retain(|c| c.target != shown_addr);
     if let Some(first) = &first {
         hold_presented(&HUD_PRESENTED, first.texture.as_raw() as usize);
@@ -1149,7 +1267,11 @@ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<Taken> {
             "frame generation: hudless copies, last ten seconds"
         );
     }
-    first.map(|c| Taken { under: c.under, texture: c.texture, shown: c.shown })
+    first.map(|c| Taken {
+        under: c.under,
+        texture: c.texture,
+        shown: c.shown,
+    })
 }
 
 #[cfg(test)]
@@ -1189,8 +1311,13 @@ mod composite_hash_tests {
 
 #[cfg(test)]
 mod hdr_tests {
-    use super::{Fresh, HDR_DISPLAY_OUTPUT, HDR_INTERFACE_COMPOSITE, INTERFACE_COMPOSITE, Pairing, hdr_scene_copyable};
-    use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_DIMENSION_TEXTURE3D};
+    use super::{
+        Fresh, HDR_DISPLAY_OUTPUT, HDR_INTERFACE_COMPOSITE, INTERFACE_COMPOSITE, Pairing,
+        hdr_scene_copyable,
+    };
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+    };
 
     const SCENE: usize = 0x1000;
     const OTHER: usize = 0x2000;
@@ -1325,11 +1452,19 @@ mod hdr_tests {
     /// the copy was left out there); a known one stands.
     #[test]
     fn the_scene_is_copied_out_of_the_render_target_layout_where_none_is_known() {
-        use crate::barriers::{LAYOUT_COMMON, LAYOUT_RENDER_TARGET, LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS};
+        use crate::barriers::{
+            LAYOUT_COMMON, LAYOUT_RENDER_TARGET, LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS,
+        };
         assert_eq!(super::copy_layout(LAYOUT_UNDEFINED), LAYOUT_RENDER_TARGET);
-        assert_eq!(super::copy_layout(LAYOUT_RENDER_TARGET), LAYOUT_RENDER_TARGET);
+        assert_eq!(
+            super::copy_layout(LAYOUT_RENDER_TARGET),
+            LAYOUT_RENDER_TARGET
+        );
         assert_eq!(super::copy_layout(LAYOUT_COMMON), LAYOUT_COMMON);
-        assert_eq!(super::copy_layout(LAYOUT_UNORDERED_ACCESS), LAYOUT_UNORDERED_ACCESS);
+        assert_eq!(
+            super::copy_layout(LAYOUT_UNORDERED_ACCESS),
+            LAYOUT_UNORDERED_ACCESS
+        );
     }
 
     #[test]
@@ -1338,7 +1473,11 @@ mod hdr_tests {
         assert!(hdr_scene_copyable(d2, 1, 1));
         assert!(!hdr_scene_copyable(d2, 2, 1));
         assert!(!hdr_scene_copyable(d2, 1, 4));
-        assert!(!hdr_scene_copyable(D3D12_RESOURCE_DIMENSION_TEXTURE3D.0, 1, 1));
+        assert!(!hdr_scene_copyable(
+            D3D12_RESOURCE_DIMENSION_TEXTURE3D.0,
+            1,
+            1
+        ));
     }
 
     #[test]

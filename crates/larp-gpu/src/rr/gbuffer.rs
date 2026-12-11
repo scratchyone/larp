@@ -65,7 +65,16 @@ pub(crate) fn latest() -> Option<Bound> {
 }
 
 pub(crate) fn pass_key(formats: &[u32]) -> String {
-    let formats: Vec<String> = formats.iter().map(|&f| if f == 0 { "_".to_owned() } else { f.to_string() }).collect();
+    let formats: Vec<String> = formats
+        .iter()
+        .map(|&f| {
+            if f == 0 {
+                "_".to_owned()
+            } else {
+                f.to_string()
+            }
+        })
+        .collect();
     format!("pass:{}", formats.join("/"))
 }
 
@@ -118,14 +127,20 @@ const G_BUFFER_LIKE: (usize, u64, u32) = (3, 640, 360);
 fn looks_like_gbuffer(slots: &[Slot]) -> bool {
     let live = slots.iter().filter(|s| s.resource != 0).collect::<Vec<_>>();
     live.len() >= G_BUFFER_LIKE.0
-        && live.iter().all(|s| s.width >= G_BUFFER_LIKE.1 && s.height >= G_BUFFER_LIKE.2)
+        && live
+            .iter()
+            .all(|s| s.width >= G_BUFFER_LIKE.1 && s.height >= G_BUFFER_LIKE.2)
 }
 
 fn fits(slots: &[Slot], map: &Map, has_depth: bool) -> Option<[u32; 2]> {
     if !has_depth || slots.len() != map.pass.len() {
         return None;
     }
-    if !slots.iter().zip(&map.pass).all(|(s, &f)| (s.resource == 0 && f == 0) || (s.resource != 0 && s.view_format == f)) {
+    if !slots
+        .iter()
+        .zip(&map.pass)
+        .all(|(s, &f)| (s.resource == 0 && f == 0) || (s.resource != 0 && s.view_format == f))
+    {
         return None;
     }
     let mut size: Option<[u32; 2]> = None;
@@ -142,7 +157,14 @@ fn fits(slots: &[Slot], map: &Map, has_depth: bool) -> Option<[u32; 2]> {
     size
 }
 
-fn record_probe(frame: u64, slots: &[Slot], depth_resource: usize, depth_format: u32, key: &str, frames: u64) {
+fn record_probe(
+    frame: u64,
+    slots: &[Slot],
+    depth_resource: usize,
+    depth_format: u32,
+    key: &str,
+    frames: u64,
+) {
     let report;
     {
         let mut guard = PROBE.lock().unwrap_or_else(|e| e.into_inner());
@@ -166,10 +188,13 @@ fn record_probe(frame: u64, slots: &[Slot], depth_resource: usize, depth_format:
         if frame < first + probe.frames {
             probe.bindings += 1;
             let order = probe.entries.len();
-            let entry = probe.entries.entry(key.to_owned()).or_insert_with(|| Entry {
-                first_order: order,
-                ..Default::default()
-            });
+            let entry = probe
+                .entries
+                .entry(key.to_owned())
+                .or_insert_with(|| Entry {
+                    first_order: order,
+                    ..Default::default()
+                });
             entry.count += 1;
             entry.last_frame = frame;
             entry.depth_format = depth_format;
@@ -181,11 +206,24 @@ fn record_probe(frame: u64, slots: &[Slot], depth_resource: usize, depth_format:
         let mut rows: Vec<(&String, &Entry)> = probe.entries.iter().collect();
         rows.sort_by_key(|(_, e)| (std::cmp::Reverse(e.count), e.first_order));
         let mut out = String::new();
-        let _ = writeln!(out, "# Ray Reconstruction G-buffer probe: {} bindings across frames {first}..{}", probe.bindings, first + probe.frames);
+        let _ = writeln!(
+            out,
+            "# Ray Reconstruction G-buffer probe: {} bindings across frames {first}..{}",
+            probe.bindings,
+            first + probe.frames
+        );
         for (k, e) in rows {
-            let _ = writeln!(out, "{}  (count={}, order={}, last_frame={}, depth={:#x} f{})", k, e.count, e.first_order, e.last_frame, e.depth_resource, e.depth_format);
+            let _ = writeln!(
+                out,
+                "{}  (count={}, order={}, last_frame={}, depth={:#x} f{})",
+                k, e.count, e.first_order, e.last_frame, e.depth_resource, e.depth_format
+            );
             for (i, s) in e.example.iter().enumerate() {
-                let _ = writeln!(out, "  slot {i}: res={:#x} view=f{} tex=f{} {}x{}", s.resource, s.view_format, s.format, s.width, s.height);
+                let _ = writeln!(
+                    out,
+                    "  slot {i}: res={:#x} view=f{} tex=f{} {}x{}",
+                    s.resource, s.view_format, s.format, s.width, s.height
+                );
             }
         }
         report = Some((first, first + probe.frames - 1, out));
@@ -196,8 +234,12 @@ fn record_probe(frame: u64, slots: &[Slot], depth_resource: usize, depth_format:
             .map_or(0, |d| d.as_secs());
         let path = probe_dir().join(format!("rr-gbuffer-{secs}.txt"));
         match std::fs::write(&path, body) {
-            Ok(()) => tracing::info!(path = %path.display(), frames = format_args!("{start}..={end}"), "LARP_DLSS_RR_PROBE: wrote G-buffer bindings"),
-            Err(e) => tracing::warn!(path = %path.display(), "LARP_DLSS_RR_PROBE: write failed: {e}"),
+            Ok(()) => {
+                tracing::info!(path = %path.display(), frames = format_args!("{start}..={end}"), "LARP_DLSS_RR_PROBE: wrote G-buffer bindings")
+            }
+            Err(e) => {
+                tracing::warn!(path = %path.display(), "LARP_DLSS_RR_PROBE: write failed: {e}")
+            }
         }
     }
 }
@@ -213,16 +255,32 @@ pub(crate) fn bound(slots: &[(usize, u32)], depth_resource: usize, depth_format:
         .iter()
         .map(|&(resource, view_format)| {
             let Some(held) = crate::resource::held_texture(resource) else {
-                return Slot { resource: 0, view_format: 0, format: 0, width: 0, height: 0 };
+                return Slot {
+                    resource: 0,
+                    view_format: 0,
+                    format: 0,
+                    width: 0,
+                    height: 0,
+                };
             };
             let Some(host_tex) = crate::resource::host_copy_made(held.get()) else {
-                return Slot { resource: 0, view_format: 0, format: 0, width: 0, height: 0 };
+                return Slot {
+                    resource: 0,
+                    view_format: 0,
+                    format: 0,
+                    width: 0,
+                    height: 0,
+                };
             };
             // SAFETY: live host texture while `held` keeps the title resource referenced.
             let desc = unsafe { host_tex.texture.GetDesc() };
             Slot {
                 resource,
-                view_format: if view_format != 0 { view_format } else { desc.Format.0 as u32 },
+                view_format: if view_format != 0 {
+                    view_format
+                } else {
+                    desc.Format.0 as u32
+                },
                 format: desc.Format.0 as u32,
                 width: desc.Width,
                 height: desc.Height,
@@ -230,9 +288,15 @@ pub(crate) fn bound(slots: &[(usize, u32)], depth_resource: usize, depth_format:
         })
         .collect();
     let frame = crate::queue::presented() + 1;
-    let formats: Vec<u32> = resolved.iter().map(|s| if s.resource == 0 { 0 } else { s.view_format }).collect();
+    let formats: Vec<u32> = resolved
+        .iter()
+        .map(|s| if s.resource == 0 { 0 } else { s.view_format })
+        .collect();
     let key = pass_key(&formats);
-    if want_rr && let Some(Ok(map)) = super::map() && let Some(size) = fits(&resolved, map, depth_resource != 0) {
+    if want_rr
+        && let Some(Ok(map)) = super::map()
+        && let Some(size) = fits(&resolved, map, depth_resource != 0)
+    {
         static LOGGED_SIZES: Mutex<Vec<[u32; 2]>> = Mutex::new(Vec::new());
         let first_for_size = {
             let mut logged = LOGGED_SIZES.lock().unwrap_or_else(|e| e.into_inner());
@@ -263,7 +327,9 @@ pub(crate) fn bound(slots: &[(usize, u32)], depth_resource: usize, depth_format:
             },
         );
     }
-    if let Some(frames) = want_probe && crate::dlss::evaluated_count() > 0 {
+    if let Some(frames) = want_probe
+        && crate::dlss::evaluated_count() > 0
+    {
         record_probe(frame, &resolved, depth_resource, depth_format, &key, frames);
     }
 }
@@ -273,7 +339,13 @@ mod tests {
     use super::*;
 
     fn mk_slot(res: usize, fmt: u32, w: u64, h: u32) -> Slot {
-        Slot { resource: res, view_format: fmt, format: fmt, width: w, height: h }
+        Slot {
+            resource: res,
+            view_format: fmt,
+            format: fmt,
+            width: w,
+            height: h,
+        }
     }
 
     #[test]
@@ -306,9 +378,17 @@ mod tests {
 
     #[test]
     fn looks_like_gbuffer_checks_min_count_and_resolution() {
-        let small = [mk_slot(1, 29, 320, 180), mk_slot(2, 28, 320, 180), mk_slot(3, 28, 320, 180)];
+        let small = [
+            mk_slot(1, 29, 320, 180),
+            mk_slot(2, 28, 320, 180),
+            mk_slot(3, 28, 320, 180),
+        ];
         assert!(!looks_like_gbuffer(&small));
-        let ok = [mk_slot(1, 29, 1920, 1080), mk_slot(2, 28, 1920, 1080), mk_slot(3, 28, 1920, 1080)];
+        let ok = [
+            mk_slot(1, 29, 1920, 1080),
+            mk_slot(2, 28, 1920, 1080),
+            mk_slot(3, 28, 1920, 1080),
+        ];
         assert!(looks_like_gbuffer(&ok));
     }
 
@@ -317,12 +397,20 @@ mod tests {
         let mut entries = Vec::new();
         record_bound(
             &mut entries,
-            Bound { frame: 100, slots: vec![1, 2, 3, 4, 5, 6], size: [1920, 1088] },
+            Bound {
+                frame: 100,
+                slots: vec![1, 2, 3, 4, 5, 6],
+                size: [1920, 1088],
+            },
         );
         // Secondary 1024x1024 reflection probe / minimap pass bound later in the same frame:
         record_bound(
             &mut entries,
-            Bound { frame: 100, slots: vec![11, 12, 13, 14, 15, 16], size: [1024, 1024] },
+            Bound {
+                frame: 100,
+                slots: vec![11, 12, 13, 14, 15, 16],
+                size: [1024, 1024],
+            },
         );
         let main = latest_for_in(&entries, [1920, 1088]).expect("main G-buffer preserved");
         assert_eq!(main.slots, vec![1, 2, 3, 4, 5, 6]);
@@ -331,7 +419,11 @@ mod tests {
         // Dynamic resolution change creates a new slot without losing the previous one:
         record_bound(
             &mut entries,
-            Bound { frame: 101, slots: vec![21, 22, 23, 24, 25, 26], size: [1728, 972] },
+            Bound {
+                frame: 101,
+                slots: vec![21, 22, 23, 24, 25, 26],
+                size: [1728, 972],
+            },
         );
         assert_eq!(latest_for_in(&entries, [1728, 972]).unwrap().frame, 101);
         assert_eq!(latest_for_in(&entries, [1920, 1088]).unwrap().frame, 100);

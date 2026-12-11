@@ -11,11 +11,13 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_COLOR_SPACE_CUSTOM, DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709,
-    DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
-    DXGI_COLOR_SPACE_TYPE, DXGI_FORMAT, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
+    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
+    DXGI_COLOR_SPACE_TYPE, DXGI_FORMAT, DXGI_FORMAT_R10G10B10A2_UNORM,
+    DXGI_FORMAT_R16G16B16A16_FLOAT,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, DXGI_OUTPUT_DESC1, IDXGIFactory1, IDXGIOutput, IDXGIOutput6, IDXGISwapChain3,
+    CreateDXGIFactory1, DXGI_OUTPUT_DESC1, IDXGIFactory1, IDXGIOutput, IDXGIOutput6,
+    IDXGISwapChain3,
 };
 use windows::core::Interface;
 
@@ -98,8 +100,9 @@ fn sdr_white_level(device: &[u16; 32]) -> Option<f32> {
     use windows::Win32::Devices::Display::{
         DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
         DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO,
-        DISPLAYCONFIG_SDR_WHITE_LEVEL, DISPLAYCONFIG_SOURCE_DEVICE_NAME, DisplayConfigGetDeviceInfo,
-        GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
+        DISPLAYCONFIG_SDR_WHITE_LEVEL, DISPLAYCONFIG_SOURCE_DEVICE_NAME,
+        DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS,
+        QueryDisplayConfig,
     };
     let end = device.iter().position(|&c| c == 0).unwrap_or(device.len());
     let device = &device[..end];
@@ -107,7 +110,9 @@ fn sdr_white_level(device: &[u16; 32]) -> Option<f32> {
     // whose headers state their own sizes.
     unsafe {
         let (mut paths, mut modes) = (0u32, 0u32);
-        GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut paths, &mut modes).ok().ok()?;
+        GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut paths, &mut modes)
+            .ok()
+            .ok()?;
         let mut path_info = vec![DISPLAYCONFIG_PATH_INFO::default(); paths as usize];
         let mut mode_info = vec![DISPLAYCONFIG_MODE_INFO::default(); modes as usize];
         QueryDisplayConfig(
@@ -166,7 +171,9 @@ fn sdr_white_level(device: &[u16; 32]) -> Option<f32> {
 /// HDR output of any adapter (a hybrid laptop's GPU without a display).
 fn chosen_output() -> Option<DXGI_OUTPUT_DESC1> {
     use windows::Win32::Foundation::POINT;
-    use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint, MonitorFromWindow};
+    use windows::Win32::Graphics::Gdi::{
+        MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint, MonitorFromWindow,
+    };
     // SAFETY: DXGI and monitor queries on handles held by the host or here.
     unsafe {
         let window = crate::host::shown_in();
@@ -179,14 +186,21 @@ fn chosen_output() -> Option<DXGI_OUTPUT_DESC1> {
         let mut outputs = Vec::new();
         if let Some(factory) = &factory {
             for adapter_index in 0.. {
-                let Ok(adapter) = factory.EnumAdapters1(adapter_index) else { break };
+                let Ok(adapter) = factory.EnumAdapters1(adapter_index) else {
+                    break;
+                };
                 for output_index in 0.. {
-                    let Ok(output) = adapter.EnumOutputs(output_index) else { break };
+                    let Ok(output) = adapter.EnumOutputs(output_index) else {
+                        break;
+                    };
                     outputs.extend(output_description(&output));
                 }
             }
         }
-        if let Some(desc) = outputs.iter().find(|d| !monitor.is_invalid() && d.Monitor == monitor) {
+        if let Some(desc) = outputs
+            .iter()
+            .find(|d| !monitor.is_invalid() && d.Monitor == monitor)
+        {
             return Some(*desc);
         }
         let own = crate::host::host()
@@ -196,7 +210,10 @@ fn chosen_output() -> Option<DXGI_OUTPUT_DESC1> {
         if own.is_some() {
             return own;
         }
-        tracing::info!(displays = outputs.len(), "HDR: the title's display not found by its monitor; taking the first HDR output");
+        tracing::info!(
+            displays = outputs.len(),
+            "HDR: the title's display not found by its monitor; taking the first HDR output"
+        );
         outputs
             .iter()
             .find(|desc| desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)
@@ -255,7 +272,8 @@ pub fn display_info() -> Option<[f32; 3]> {
         } else {
             1000.0
         };
-        let mut max_full = if d.MaxFullFrameLuminance > 100.0 && d.MaxFullFrameLuminance.is_finite() {
+        let mut max_full = if d.MaxFullFrameLuminance > 100.0 && d.MaxFullFrameLuminance.is_finite()
+        {
             d.MaxFullFrameLuminance
         } else {
             max
@@ -271,7 +289,10 @@ pub fn display_info() -> Option<[f32; 3]> {
 /// The color space matching the scene plane and the swap chain's storage.
 /// An explicit SDR plane stays SDR. When the title omits its color space,
 /// retain Darner's HDR format fallback on an HDR display.
-pub(crate) fn target_color_space(format: DXGI_FORMAT, plane_color_space: Option<u32>) -> DXGI_COLOR_SPACE_TYPE {
+pub(crate) fn target_color_space(
+    format: DXGI_FORMAT,
+    plane_color_space: Option<u32>,
+) -> DXGI_COLOR_SPACE_TYPE {
     if display_info().is_none() {
         return DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
     }
@@ -426,8 +447,18 @@ mod tests {
     #[test]
     fn pq_codes_of_reference_levels() {
         // ST 2084: 0 nits is 0, 100 nits 0.5081, 203 nits 0.5806, 1000 nits 0.7518, 10000 nits 1.
-        for (nits, code) in [(0.0, 0.0), (100.0, 0.5081), (203.0, 0.5806), (1000.0, 0.7518), (10000.0, 1.0)] {
-            assert!((nits_to_pq(nits) - code).abs() < 0.001, "{nits} nits: {}", nits_to_pq(nits));
+        for (nits, code) in [
+            (0.0, 0.0),
+            (100.0, 0.5081),
+            (203.0, 0.5806),
+            (1000.0, 0.7518),
+            (10000.0, 1.0),
+        ] {
+            assert!(
+                (nits_to_pq(nits) - code).abs() < 0.001,
+                "{nits} nits: {}",
+                nits_to_pq(nits)
+            );
         }
     }
 

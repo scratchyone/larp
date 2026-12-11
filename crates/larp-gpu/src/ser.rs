@@ -64,7 +64,10 @@ fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = larp_core::switch::on("LARP_SER_RAYGEN");
-        tracing::info!(on, "SER: ray generation builds of compute replacements (LARP_SER_RAYGEN, opt-in)");
+        tracing::info!(
+            on,
+            "SER: ray generation builds of compute replacements (LARP_SER_RAYGEN, opt-in)"
+        );
         on
     })
 }
@@ -78,7 +81,11 @@ fn device_runs_6_9(device: &ID3D12Device) -> bool {
         };
         // SAFETY: a plain query into a struct of its size.
         let asked = unsafe {
-            device.CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, (&raw mut model).cast(), size_of_val(&model) as u32)
+            device.CheckFeatureSupport(
+                D3D12_FEATURE_SHADER_MODEL,
+                (&raw mut model).cast(),
+                size_of_val(&model) as u32,
+            )
         };
         let ok = asked.is_ok() && model.HighestShaderModel.0 >= SHADER_MODEL_6_9;
         tracing::info!(
@@ -111,7 +118,10 @@ pub(crate) fn rays(p: &HostPipeline, [x, y, z]: [u32; 3], in_parts: bool) -> Opt
     }
     let rays = u64::from(x) * u64::from(GROUP) * u64::from(y) * u64::from(z);
     if rays == 0 || rays > MAX_RAYS || u64::from(x) * u64::from(GROUP) > u64::from(u32::MAX) {
-        once!(groups = format_args!("{x}x{y}x{z}"), "SER: a dispatch DispatchRays cannot take runs as compute");
+        once!(
+            groups = format_args!("{x}x{y}x{z}"),
+            "SER: a dispatch DispatchRays cannot take runs as compute"
+        );
         return None;
     }
     let path = crate::shader_replace::raygen_path(hash)?;
@@ -147,7 +157,10 @@ fn make(root: &ID3D12RootSignature, path: &std::path::Path, hash: &str) -> Optio
         }
     };
     let library = D3D12_DXIL_LIBRARY_DESC {
-        DXILLibrary: D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() },
+        DXILLibrary: D3D12_SHADER_BYTECODE {
+            pShaderBytecode: bytes.as_ptr().cast(),
+            BytecodeLength: bytes.len(),
+        },
         NumExports: 0,
         pExports: std::ptr::null_mut(),
     };
@@ -155,10 +168,18 @@ fn make(root: &ID3D12RootSignature, path: &std::path::Path, hash: &str) -> Optio
         // SAFETY: borrowed for the call; `root` outlives it and no reference is taken or dropped.
         pGlobalRootSignature: unsafe { std::mem::transmute_copy(root) },
     };
-    let shader = D3D12_RAYTRACING_SHADER_CONFIG { MaxPayloadSizeInBytes: 4, MaxAttributeSizeInBytes: 8 };
-    let pipeline = D3D12_RAYTRACING_PIPELINE_CONFIG { MaxTraceRecursionDepth: 1 };
+    let shader = D3D12_RAYTRACING_SHADER_CONFIG {
+        MaxPayloadSizeInBytes: 4,
+        MaxAttributeSizeInBytes: 8,
+    };
+    let pipeline = D3D12_RAYTRACING_PIPELINE_CONFIG {
+        MaxTraceRecursionDepth: 1,
+    };
     let subobjects = [
-        D3D12_STATE_SUBOBJECT { Type: D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY, pDesc: (&raw const library).cast() },
+        D3D12_STATE_SUBOBJECT {
+            Type: D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY,
+            pDesc: (&raw const library).cast(),
+        },
         D3D12_STATE_SUBOBJECT {
             Type: D3D12_STATE_SUBOBJECT_TYPE_GLOBAL_ROOT_SIGNATURE,
             pDesc: (&raw const global).cast(),
@@ -189,7 +210,10 @@ fn make(root: &ID3D12RootSignature, path: &std::path::Path, hash: &str) -> Optio
     // SAFETY: a live state object; the export is the library's.
     let id = unsafe { properties.GetShaderIdentifier(w!("main_rg")) };
     if id.is_null() {
-        tracing::warn!(hash, "SER: the library has no export main_rg; the program runs as compute");
+        tracing::warn!(
+            hash,
+            "SER: the library has no export main_rg; the program runs as compute"
+        );
         return None;
     }
     let table = table(&host.device, id.cast())?;
@@ -201,20 +225,30 @@ fn make(root: &ID3D12RootSignature, path: &std::path::Path, hash: &str) -> Optio
         bytes = bytes.len(),
         "SER: the program runs as its ray generation build (DispatchRays, 32 rays a group)"
     );
-    Some(Rays { state, _table: table, record })
+    Some(Rays {
+        state,
+        _table: table,
+        record,
+    })
 }
 
 /// An upload buffer holding the ray generation record: the shader
 /// identifier at `id`.
 fn table(device: &ID3D12Device, id: *const u8) -> Option<ID3D12Resource> {
-    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
+    let heap = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_UPLOAD,
+        ..Default::default()
+    };
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
         Width: TABLE_ALIGN,
         Height: 1,
         DepthOrArraySize: 1,
         MipLevels: 1,
-        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
         Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
         ..Default::default()
     };
@@ -237,7 +271,11 @@ fn table(device: &ID3D12Device, id: *const u8) -> Option<ID3D12Resource> {
     // identifier is D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES bytes.
     unsafe {
         buffer.Map(0, None, Some(&mut data)).ok()?;
-        std::ptr::copy_nonoverlapping(id, data.cast::<u8>(), D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES as usize);
+        std::ptr::copy_nonoverlapping(
+            id,
+            data.cast::<u8>(),
+            D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES as usize,
+        );
         buffer.Unmap(0, None);
     }
     Some(buffer)
@@ -280,8 +318,15 @@ mod tests {
 
     #[test]
     fn only_listed_programs_have_ray_generation_builds() {
-        assert!(PROGRAMS.iter().all(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit())));
-        assert_eq!(TABLE_ALIGN, u64::from(D3D12_RAYTRACING_SHADER_TABLE_BYTE_ALIGNMENT));
+        assert!(
+            PROGRAMS
+                .iter()
+                .all(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+        );
+        assert_eq!(
+            TABLE_ALIGN,
+            u64::from(D3D12_RAYTRACING_SHADER_TABLE_BYTE_ALIGNMENT)
+        );
         assert!(u64::from(D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES) <= TABLE_ALIGN);
     }
 }

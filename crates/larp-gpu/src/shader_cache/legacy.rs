@@ -49,7 +49,13 @@ fn round(s: &mut [u32; 16], m: &[u32; 16]) {
     g(s, 3, 4, 9, 14, m[14], m[15]);
 }
 
-fn compress(cv: [u32; 8], block_words: [u32; 16], counter: u64, block_len: u32, flags: u32) -> [u32; 8] {
+fn compress(
+    cv: [u32; 8],
+    block_words: [u32; 16],
+    counter: u64,
+    block_len: u32,
+    flags: u32,
+) -> [u32; 8] {
     let mut s = [
         cv[0],
         cv[1],
@@ -101,7 +107,13 @@ fn chunk_cv(chunk: &[u8], counter: u64) -> [u32; 8] {
     let mut cv = IV;
     for off in (0..1024).step_by(64) {
         let flags = if off == 0 { CHUNK_START } else { 0 } | if off == 960 { CHUNK_END } else { 0 };
-        cv = compress(cv, read_block_words(&chunk[off..off + 64]), counter, 64, flags);
+        cv = compress(
+            cv,
+            read_block_words(&chunk[off..off + 64]),
+            counter,
+            64,
+            flags,
+        );
     }
     cv
 }
@@ -177,8 +189,8 @@ impl Blake3PrefixState<'_> {
                 let end = (off + 64).min(rem.len());
                 let part = &rem[off..end];
                 let blk = read_block_words(part);
-                let flags =
-                    if off == 0 { CHUNK_START } else { 0 } | if end == rem.len() { CHUNK_END } else { 0 };
+                let flags = if off == 0 { CHUNK_START } else { 0 }
+                    | if end == rem.len() { CHUNK_END } else { 0 };
                 if end == rem.len() {
                     last = Some((cv, blk, part.len() as u32, flags));
                 } else {
@@ -216,11 +228,56 @@ impl Blake3PrefixState<'_> {
 /// all 37 `larp_shader::sources()` files + `shader_cache.rs` + `"0.1.0"`.
 const LEGACY_95BC573_CHUNK_COUNTER: u64 = 1732;
 const LEGACY_95BC573_CV_STACK: &[[u32; 8]] = &[
-    [0x87e9_fe2e, 0xf5bf_87c4, 0x2099_ed7d, 0x56e3_2799, 0x1c44_05d6, 0x5514_6269, 0x6c4a_4733, 0xaa27_e774],
-    [0xb48c_3b53, 0x24b6_1632, 0xc656_5443, 0x4763_e556, 0x0eac_aa38, 0x1ab9_9f2b, 0x76b2_3cb3, 0x6c31_c9ba],
-    [0x1de8_fae6, 0x5cc0_62cb, 0x2229_e609, 0x385e_50bc, 0x12a3_3e47, 0x2ff6_cbcb, 0x6793_a388, 0xc43f_f5af],
-    [0xfeed_9192, 0x97cc_0b29, 0x368b_5702, 0x669b_ee5a, 0x872e_27dd, 0x5ee5_ebbb, 0x3af0_b5ff, 0x6404_530c],
-    [0xe9b6_6fcb, 0xfc4f_0061, 0x2e86_207b, 0xf530_4bde, 0x886a_41e5, 0x8a28_f69e, 0x3f89_32e0, 0x07bf_4a4d],
+    [
+        0x87e9_fe2e,
+        0xf5bf_87c4,
+        0x2099_ed7d,
+        0x56e3_2799,
+        0x1c44_05d6,
+        0x5514_6269,
+        0x6c4a_4733,
+        0xaa27_e774,
+    ],
+    [
+        0xb48c_3b53,
+        0x24b6_1632,
+        0xc656_5443,
+        0x4763_e556,
+        0x0eac_aa38,
+        0x1ab9_9f2b,
+        0x76b2_3cb3,
+        0x6c31_c9ba,
+    ],
+    [
+        0x1de8_fae6,
+        0x5cc0_62cb,
+        0x2229_e609,
+        0x385e_50bc,
+        0x12a3_3e47,
+        0x2ff6_cbcb,
+        0x6793_a388,
+        0xc43f_f5af,
+    ],
+    [
+        0xfeed_9192,
+        0x97cc_0b29,
+        0x368b_5702,
+        0x669b_ee5a,
+        0x872e_27dd,
+        0x5ee5_ebbb,
+        0x3af0_b5ff,
+        0x6404_530c,
+    ],
+    [
+        0xe9b6_6fcb,
+        0xfc4f_0061,
+        0x2e86_207b,
+        0xf530_4bde,
+        0x886a_41e5,
+        0x8a28_f69e,
+        0x3f89_32e0,
+        0x07bf_4a4d,
+    ],
 ];
 const LEGACY_95BC573_TAIL: &[u8] = &[
     0x6f, 0x70, 0x65, 0x6e, 0x20, 0x70, 0x6f, 0x70, 0x75, 0x6c, 0x61, 0x74, 0x65, 0x64, 0x20, 0x73,
@@ -318,7 +375,10 @@ pub(crate) fn legacy_95bc573_builds() -> Vec<[u8; 32]> {
         },
         LEGACY_95BC573_OPT_ALL,
     );
-    let hex_prefix: String = default_build[..8].iter().map(|b| format!("{b:02x}")).collect();
+    let hex_prefix: String = default_build[..8]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
     tracing::info!(
         loop_limit = limit,
         heap_limit,
@@ -358,10 +418,16 @@ mod tests {
 
     #[test]
     fn blake3_prefix_state_matches_reference_across_chunk_boundaries() {
-        for &prefix_len in &[0usize, 1, 63, 64, 65, 512, 1023, 1024, 1025, 2048, 3500, 7777] {
+        for &prefix_len in &[
+            0usize, 1, 63, 64, 65, 512, 1023, 1024, 1025, 2048, 3500, 7777,
+        ] {
             for &suffix_len in &[0usize, 1, 17, 64, 700, 1024, 1500] {
-                let prefix: Vec<u8> = (0..prefix_len).map(|i| (i.wrapping_mul(31) ^ 0x5a) as u8).collect();
-                let suffix: Vec<u8> = (0..suffix_len).map(|i| (i.wrapping_mul(17) ^ 0xa5) as u8).collect();
+                let prefix: Vec<u8> = (0..prefix_len)
+                    .map(|i| (i.wrapping_mul(31) ^ 0x5a) as u8)
+                    .collect();
+                let suffix: Vec<u8> = (0..suffix_len)
+                    .map(|i| (i.wrapping_mul(17) ^ 0xa5) as u8)
+                    .collect();
                 let (stack, counter, tail) = Blake3PrefixState::from_prefix(&prefix);
                 let state = Blake3PrefixState {
                     cv_stack: &stack,
@@ -383,7 +449,8 @@ mod tests {
 
     #[test]
     fn legacy_95bc573_prefix_matches_extracted_digest() {
-        let got = legacy_95bc573_state().finalize_with_suffix(b"test-suffix-verification-1234567890");
+        let got =
+            legacy_95bc573_state().finalize_with_suffix(b"test-suffix-verification-1234567890");
         let hex: String = got.iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(
             hex,

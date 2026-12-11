@@ -40,7 +40,8 @@ use windows::core::Interface;
 
 /// Midpoint between `D3D12_RESIDENCY_PRIORITY_NORMAL` (`0x7800_0000`) and
 /// `D3D12_RESIDENCY_PRIORITY_HIGH` (`0xA001_0000`).
-const PRIORITY_ELEVATED: D3D12_RESIDENCY_PRIORITY = D3D12_RESIDENCY_PRIORITY(0x9000_0000_u32 as i32);
+const PRIORITY_ELEVATED: D3D12_RESIDENCY_PRIORITY =
+    D3D12_RESIDENCY_PRIORITY(0x9000_0000_u32 as i32);
 
 /// Residency tier for a committed resource or `ID3D12Heap`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,7 +101,10 @@ pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = flag_on(std::env::var_os("LARP_RESIDENCY_PRIORITY").as_deref());
-        tracing::info!(on, "residency: WDDM tiered residency priorities (LARP_RESIDENCY_PRIORITY)");
+        tracing::info!(
+            on,
+            "residency: WDDM tiered residency priorities (LARP_RESIDENCY_PRIORITY)"
+        );
         on
     })
 }
@@ -153,7 +157,9 @@ pub(crate) fn set_heap(device: &ID3D12Device, heap: &ID3D12Heap, priority: Prior
 fn set_pageable(device: &ID3D12Device, pageable: &ID3D12Pageable, priority: Priority) {
     let Ok(device1) = device.cast::<ID3D12Device1>() else {
         if SUPPORTED.swap(false, Ordering::Relaxed) {
-            tracing::info!("residency: ID3D12Device1 unavailable; leaving default residency priorities");
+            tracing::info!(
+                "residency: ID3D12Device1 unavailable; leaving default residency priorities"
+            );
         }
         return;
     };
@@ -196,13 +202,14 @@ mod tests {
 
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
     use windows::Win32::Graphics::Direct3D12::{
-        D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
-        D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESIDENCY_PRIORITY_HIGH,
-        D3D12_RESIDENCY_PRIORITY_LOW, D3D12_RESIDENCY_PRIORITY_MAXIMUM, D3D12_RESIDENCY_PRIORITY_MINIMUM,
+        D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, D3D12_HEAP_FLAG_NONE,
+        D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_UPLOAD,
+        D3D12_RESIDENCY_PRIORITY_HIGH, D3D12_RESIDENCY_PRIORITY_LOW,
+        D3D12_RESIDENCY_PRIORITY_MAXIMUM, D3D12_RESIDENCY_PRIORITY_MINIMUM,
         D3D12_RESIDENCY_PRIORITY_NORMAL, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
         D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON,
-        D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12CreateDevice, ID3D12Device,
-        ID3D12Heap, ID3D12Resource,
+        D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12CreateDevice,
+        ID3D12Device, ID3D12Heap, ID3D12Resource,
     };
     use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
@@ -215,8 +222,13 @@ mod tests {
         assert!(flag_on(Some(OsStr::new("1"))));
         assert!(flag_on(Some(OsStr::new("on"))));
         assert!(flag_on(Some(OsStr::new("true"))));
-        for off in ["0", "off", "OFF", "false", "FALSE", "no", "NO", " 0 ", "off\r\n", "\tfalse "] {
-            assert!(!flag_on(Some(OsStr::new(off))), "{off:?} should disable residency priorities");
+        for off in [
+            "0", "off", "OFF", "false", "FALSE", "no", "NO", " 0 ", "off\r\n", "\tfalse ",
+        ] {
+            assert!(
+                !flag_on(Some(OsStr::new(off))),
+                "{off:?} should disable residency priorities"
+            );
         }
     }
 
@@ -265,14 +277,20 @@ mod tests {
         let before = counts();
 
         // 1. Committed DEFAULT UAV buffer -> Elevated.
-        let default_heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let default_heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
         let uav_desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
             Width: 65536,
             Height: 1,
             DepthOrArraySize: 1,
             MipLevels: 1,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
             Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
             Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
             ..Default::default()
@@ -293,8 +311,14 @@ mod tests {
         set_resource(&device, uav_buf.as_ref().unwrap(), Priority::Elevated);
 
         // 2. Committed UPLOAD buffer -> Low.
-        let upload_heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
-        let upload_desc = D3D12_RESOURCE_DESC { Flags: Default::default(), ..uav_desc };
+        let upload_heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_UPLOAD,
+            ..Default::default()
+        };
+        let upload_desc = D3D12_RESOURCE_DESC {
+            Flags: Default::default(),
+            ..uav_desc
+        };
         let mut upload_buf: Option<ID3D12Resource> = None;
         // SAFETY: plain committed upload buffer creation.
         unsafe {
@@ -323,9 +347,25 @@ mod tests {
         set_heap(&device, card_heap.as_ref().unwrap(), Priority::Critical);
 
         let after = counts();
-        assert_eq!(after[0] - before[0], 1, "Critical heap priority should succeed");
-        assert_eq!(after[1] - before[1], 1, "Elevated resource priority should succeed");
-        assert_eq!(after[2] - before[2], 1, "Low resource priority should succeed");
-        assert_eq!(after[3] - before[3], 0, "no SetResidencyPriority errors expected");
+        assert_eq!(
+            after[0] - before[0],
+            1,
+            "Critical heap priority should succeed"
+        );
+        assert_eq!(
+            after[1] - before[1],
+            1,
+            "Elevated resource priority should succeed"
+        );
+        assert_eq!(
+            after[2] - before[2],
+            1,
+            "Low resource priority should succeed"
+        );
+        assert_eq!(
+            after[3] - before[3],
+            0,
+            "no SetResidencyPriority errors expected"
+        );
     }
 }

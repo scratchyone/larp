@@ -78,18 +78,29 @@ fn placed(sub: &Sub) -> D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
 
 /// Records a copy between subresource `index` of `texture` and `buffer` at
 /// `sub`'s footprint (`to_buffer`: texture into buffer).
-fn copy_sub(list: &ID3D12GraphicsCommandList, texture: &ID3D12Resource, index: u32, buffer: &ID3D12Resource, sub: &Sub, to_buffer: bool) {
+fn copy_sub(
+    list: &ID3D12GraphicsCommandList,
+    texture: &ID3D12Resource,
+    index: u32,
+    buffer: &ID3D12Resource,
+    sub: &Sub,
+    to_buffer: bool,
+) {
     // SAFETY: both resources live until the list has run; borrowed pointers.
     unsafe {
         let b = D3D12_TEXTURE_COPY_LOCATION {
             pResource: std::mem::transmute_copy(buffer),
             Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: placed(sub) },
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: placed(sub),
+            },
         };
         let t = D3D12_TEXTURE_COPY_LOCATION {
             pResource: std::mem::transmute_copy(texture),
             Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: index },
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                SubresourceIndex: index,
+            },
         };
         if to_buffer {
             list.CopyTextureRegion(&b, 0, 0, 0, &t, None);
@@ -170,8 +181,15 @@ fn read_texture(
     let (subs, total) = footprints(host, &texture.texture, count);
     if desc.SampleDesc.Count > 1 {
         for (i, sub) in subs.iter().enumerate() {
-            let k = Key { sub: i as u32, ..key };
-            sink.put(&k, &Meta::Texture(meta_of(sub, layouts[i], flag::MSAA_UNREAD)).encode(), &[])?;
+            let k = Key {
+                sub: i as u32,
+                ..key
+            };
+            sink.put(
+                &k,
+                &Meta::Texture(meta_of(sub, layouts[i], flag::MSAA_UNREAD)).encode(),
+                &[],
+            )?;
             tally.skip(k, "multisampled: no copy reads it");
         }
         return Ok(());
@@ -188,13 +206,21 @@ fn read_texture(
             // SAFETY: an open list; a texture of the layer's in its resting state.
             unsafe {
                 if rest != to {
-                    list.list.ResourceBarrier(&[crate::host::transition(&texture.texture, rest, to)]);
+                    list.list.ResourceBarrier(&[crate::host::transition(
+                        &texture.texture,
+                        rest,
+                        to,
+                    )]);
                 }
                 for (i, sub) in subs.iter().enumerate() {
                     copy_sub(&list.list, &texture.texture, i as u32, &buffer, sub, true);
                 }
                 if rest != to {
-                    list.list.ResourceBarrier(&[crate::host::transition(&texture.texture, to, rest)]);
+                    list.list.ResourceBarrier(&[crate::host::transition(
+                        &texture.texture,
+                        to,
+                        rest,
+                    )]);
                 }
             }
         }
@@ -220,19 +246,35 @@ fn read_texture(
     let all = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), total as usize) };
     let mut result = Ok(());
     for (i, sub) in subs.iter().enumerate() {
-        let k = Key { sub: i as u32, ..key };
+        let k = Key {
+            sub: i as u32,
+            ..key
+        };
         if !defined(i) {
-            result = result.and(sink.put(&k, &Meta::Texture(meta_of(sub, layouts[i], flag::UNDEFINED)).encode(), &[]));
+            result = result.and(sink.put(
+                &k,
+                &Meta::Texture(meta_of(sub, layouts[i], flag::UNDEFINED)).encode(),
+                &[],
+            ));
             tally.add(&k, 0);
             continue;
         }
         let from = &all[sub.offset as usize..];
-        let Some(bytes) = super::pack_rows(from, sub.pitch as usize, sub.row_bytes as usize, sub.rows as usize, sub.depth as usize)
-        else {
+        let Some(bytes) = super::pack_rows(
+            from,
+            sub.pitch as usize,
+            sub.row_bytes as usize,
+            sub.rows as usize,
+            sub.depth as usize,
+        ) else {
             tally.skip(k, "footprint past the read back");
             continue;
         };
-        result = result.and(sink.put(&k, &Meta::Texture(meta_of(sub, layouts[i], 0)).encode(), &bytes));
+        result = result.and(sink.put(
+            &k,
+            &Meta::Texture(meta_of(sub, layouts[i], 0)).encode(),
+            &bytes,
+        ));
         tally.add(&k, bytes.len());
     }
     // SAFETY: mapped above.
@@ -244,9 +286,19 @@ fn texture_key(t: &ReplayTexture) -> Key {
     match t.placed {
         Some(desc) => {
             let words: Vec<u64> = desc.iter().map(|&w| u64::from(w)).collect();
-            Key { kind: kind::PLACED, address: t.address, sub: 0, variant: variant_of(&words) }
+            Key {
+                kind: kind::PLACED,
+                address: t.address,
+                sub: 0,
+                variant: variant_of(&words),
+            }
         }
-        None => Key { kind: kind::TEXTURE, address: t.address, sub: 0, variant: variant_of(&t.words) },
+        None => Key {
+            kind: kind::TEXTURE,
+            address: t.address,
+            sub: 0,
+            variant: variant_of(&t.words),
+        },
     }
 }
 
@@ -268,7 +320,8 @@ fn texture_flags(t: &ReplayTexture, copy: &HostTexture) -> u32 {
 }
 
 pub(super) fn snapshot(sink: &mut dyn Sink) -> anyhow::Result<Tally> {
-    let host = crate::host::host().ok_or_else(|| anyhow::anyhow!("card snapshot: no host device"))?;
+    let host =
+        crate::host::host().ok_or_else(|| anyhow::anyhow!("card snapshot: no host device"))?;
     // The caller drained; this makes sure of it (a no-op when idle).
     host.replay_drain();
     let mut tally = Tally::default();
@@ -277,19 +330,57 @@ pub(super) fn snapshot(sink: &mut dyn Sink) -> anyhow::Result<Tally> {
     for t in &textures {
         // No host copy made: the card holds nothing of it (and the player's
         // will not either until its first use, as in the run).
-        let Some((copy, twin)) = &t.made else { continue };
+        let Some((copy, twin)) = &t.made else {
+            continue;
+        };
         let key = texture_key(t);
         if sink.wants(&key) {
-            read_texture(host, sink, &mut tally, copy, key, t.placed.unwrap_or_default(), texture_flags(t, copy))?;
+            read_texture(
+                host,
+                sink,
+                &mut tally,
+                copy,
+                key,
+                t.placed.unwrap_or_default(),
+                texture_flags(t, copy),
+            )?;
         }
         if let Some(twin) = twin {
-            if sink.wants(&Key { kind: kind::TWIN, ..key }) {
-                read_texture(host, sink, &mut tally, &twin.colour, Key { kind: kind::TWIN, ..key }, [0; 14], 0)?;
+            if sink.wants(&Key {
+                kind: kind::TWIN,
+                ..key
+            }) {
+                read_texture(
+                    host,
+                    sink,
+                    &mut tally,
+                    &twin.colour,
+                    Key {
+                        kind: kind::TWIN,
+                        ..key
+                    },
+                    [0; 14],
+                    0,
+                )?;
             }
             if let Some(plane) = &twin.plane
-                && sink.wants(&Key { kind: kind::TWIN_PLANE, ..key })
+                && sink.wants(&Key {
+                    kind: kind::TWIN_PLANE,
+                    ..key
+                })
             {
-                read_texture(host, sink, &mut tally, plane, Key { kind: kind::TWIN_PLANE, ..key }, [0; 14], 0)?;
+                read_texture(
+                    host,
+                    sink,
+                    &mut tally,
+                    plane,
+                    Key {
+                        kind: kind::TWIN_PLANE,
+                        ..key
+                    },
+                    [0; 14],
+                    0,
+                )?;
             }
         }
     }
@@ -301,9 +392,19 @@ pub(super) fn snapshot(sink: &mut dyn Sink) -> anyhow::Result<Tally> {
 
 fn buffer_key(start: u64, len: u64, window: bool) -> Key {
     if window {
-        Key { kind: kind::WINDOW, address: start, sub: 0, variant: len }
+        Key {
+            kind: kind::WINDOW,
+            address: start,
+            sub: 0,
+            variant: len,
+        }
     } else {
-        Key { kind: kind::BUFFER, address: start, sub: 0, variant: 0 }
+        Key {
+            kind: kind::BUFFER,
+            address: start,
+            sub: 0,
+            variant: 0,
+        }
     }
 }
 
@@ -326,7 +427,11 @@ fn snapshot_buffers(host: &Host, sink: &mut dyn Sink, tally: &mut Tally) -> anyh
             start,
             len,
             placement: c.replay_placement(),
-            flags: if c.replay_card_only() { flag::CARD_ONLY } else { 0 },
+            flags: if c.replay_card_only() {
+                flag::CARD_ONLY
+            } else {
+                0
+            },
             stale: c.replay_stale(),
         };
         let data = read_buffer(host, &c.buffer, bytes)?;
@@ -393,7 +498,10 @@ pub(super) fn seed(source: &dyn Source) -> anyhow::Result<Tally> {
                 let Meta::Texture(m) = Meta::decode(&meta)? else {
                     anyhow::bail!("card seed: {key:?} has no texture meta")
                 };
-                textures.entry((key.address, key.variant, key.kind)).or_default().push((key.sub, m, bytes));
+                textures
+                    .entry((key.address, key.variant, key.kind))
+                    .or_default()
+                    .push((key.sub, m, bytes));
             }
             kind::BUFFER | kind::WINDOW => buffers.push(key),
             _ => tally.skip(key, "kind not seeded yet"),
@@ -401,8 +509,11 @@ pub(super) fn seed(source: &dyn Source) -> anyhow::Result<Tally> {
     }
     // The player's textures, made where the run had a host copy.
     let mut ours: BTreeMap<(u16, u64, u64), ReplayTexture> = BTreeMap::new();
-    let wanted: std::collections::BTreeSet<(u64, u64)> =
-        textures.keys().filter(|k| matches!(k.2, kind::TEXTURE | kind::PLACED)).map(|k| (k.0, k.1)).collect();
+    let wanted: std::collections::BTreeSet<(u64, u64)> = textures
+        .keys()
+        .filter(|k| matches!(k.2, kind::TEXTURE | kind::PLACED))
+        .map(|k| (k.0, k.1))
+        .collect();
     // Placed textures the run made: made again from the description.
     for ((address, _, k), pieces) in &textures {
         if *k == kind::PLACED
@@ -418,9 +529,15 @@ pub(super) fn seed(source: &dyn Source) -> anyhow::Result<Tally> {
         }
     }
     for ((address, variant, k), pieces) in textures {
-        let base = Key { kind: k, address, sub: 0, variant };
+        let base = Key {
+            kind: k,
+            address,
+            sub: 0,
+            variant,
+        };
         let owner = if matches!(k, kind::TWIN | kind::TWIN_PLANE) {
-            ours.get(&(kind::TEXTURE, address, variant)).or_else(|| ours.get(&(kind::PLACED, address, variant)))
+            ours.get(&(kind::TEXTURE, address, variant))
+                .or_else(|| ours.get(&(kind::PLACED, address, variant)))
         } else {
             ours.get(&(k, address, variant))
         };
@@ -453,7 +570,11 @@ pub(super) fn seed(source: &dyn Source) -> anyhow::Result<Tally> {
         if matches!(k, kind::TEXTURE | kind::PLACED)
             && let Some((_, m, _)) = pieces.first()
         {
-            crate::resource::replay_restore(owner.held.get(), m.flags & flag::HOST_WRITTEN != 0, m.flags & flag::LOCKED != 0);
+            crate::resource::replay_restore(
+                owner.held.get(),
+                m.flags & flag::HOST_WRITTEN != 0,
+                m.flags & flag::LOCKED != 0,
+            );
             if m.flags & flag::FED != 0 {
                 copy.feed();
             }
@@ -472,7 +593,13 @@ pub(super) fn seed(source: &dyn Source) -> anyhow::Result<Tally> {
 /// Writes `pieces` into `texture` and leaves each subresource in the
 /// layout (or for a layer-owned texture the resting state) the run had,
 /// with the bookkeeping saying so.
-fn write_texture(host: &Host, tally: &mut Tally, texture: &HostTexture, base: Key, pieces: &Pieces) -> anyhow::Result<()> {
+fn write_texture(
+    host: &Host,
+    tally: &mut Tally,
+    texture: &HostTexture,
+    base: Key,
+    pieces: &Pieces,
+) -> anyhow::Result<()> {
     let count = subresources(texture);
     let (desc, words) = host_words(&texture.texture);
     if let Some((_, m, _)) = pieces.first()
@@ -496,7 +623,13 @@ fn write_texture(host: &Host, tally: &mut Tally, texture: &HostTexture, base: Ke
     for (i, m, bytes) in pieces {
         let i = *i as usize;
         let Some(sub) = subs.get(i) else {
-            tally.skip(Key { sub: i as u32, ..base }, "subresource past the player's texture");
+            tally.skip(
+                Key {
+                    sub: i as u32,
+                    ..base
+                },
+                "subresource past the player's texture",
+            );
             continue;
         };
         layouts[i] = Some(m.layout);
@@ -504,17 +637,42 @@ fn write_texture(host: &Host, tally: &mut Tally, texture: &HostTexture, base: Ke
             continue;
         }
         if (m.row_bytes, m.rows, m.depth) != (sub.row_bytes, sub.rows, sub.depth) {
-            tally.skip(Key { sub: i as u32, ..base }, "another footprint in the player");
+            tally.skip(
+                Key {
+                    sub: i as u32,
+                    ..base
+                },
+                "another footprint in the player",
+            );
             continue;
         }
-        let Some(pitched) = super::unpack_rows(bytes, sub.pitch as usize, sub.row_bytes as usize, sub.rows as usize, sub.depth as usize) else {
-            tally.skip(Key { sub: i as u32, ..base }, "bytes not the footprint's");
+        let Some(pitched) = super::unpack_rows(
+            bytes,
+            sub.pitch as usize,
+            sub.row_bytes as usize,
+            sub.rows as usize,
+            sub.depth as usize,
+        ) else {
+            tally.skip(
+                Key {
+                    sub: i as u32,
+                    ..base
+                },
+                "bytes not the footprint's",
+            );
             continue;
         };
         let at = sub.offset as usize;
-        all[at..at + pitched.len().min(total as usize - at)].copy_from_slice(&pitched[..pitched.len().min(total as usize - at)]);
+        all[at..at + pitched.len().min(total as usize - at)]
+            .copy_from_slice(&pitched[..pitched.len().min(total as usize - at)]);
         written[i] = true;
-        tally.add(&Key { sub: i as u32, ..base }, bytes.len());
+        tally.add(
+            &Key {
+                sub: i as u32,
+                ..base
+            },
+            bytes.len(),
+        );
     }
     let list = host.new_list()?;
     match texture.rest() {
@@ -523,13 +681,15 @@ fn write_texture(host: &Host, tally: &mut Tally, texture: &HostTexture, base: Ke
             let to = D3D12_RESOURCE_STATE_COPY_DEST;
             // SAFETY: an open list; a texture of the layer's in its resting state.
             unsafe {
-                list.list.ResourceBarrier(&[crate::host::transition(&texture.texture, rest, to)]);
+                list.list
+                    .ResourceBarrier(&[crate::host::transition(&texture.texture, rest, to)]);
                 for (i, sub) in subs.iter().enumerate() {
                     if written[i] {
                         copy_sub(&list.list, &texture.texture, i as u32, &upload, sub, false);
                     }
                 }
-                list.list.ResourceBarrier(&[crate::host::transition(&texture.texture, to, rest)]);
+                list.list
+                    .ResourceBarrier(&[crate::host::transition(&texture.texture, to, rest)]);
             }
         }
         None => {
@@ -541,7 +701,12 @@ fn write_texture(host: &Host, tally: &mut Tally, texture: &HostTexture, base: Ke
                 .enumerate()
                 .filter(|&(_, l)| l != barriers::LAYOUT_COPY_DEST)
                 .map(|(i, l)| {
-                    let [to, _] = barriers::around(&texture.texture, [i as u32, 0, 0, 0, 0, 0], l, barriers::ACCESS_COPY_DEST);
+                    let [to, _] = barriers::around(
+                        &texture.texture,
+                        [i as u32, 0, 0, 0, 0, 0],
+                        l,
+                        barriers::ACCESS_COPY_DEST,
+                    );
                     to
                 })
                 .collect();
@@ -557,8 +722,15 @@ fn write_texture(host: &Host, tally: &mut Tally, texture: &HostTexture, base: Ke
                     // UNDEFINED is no layout to go to: the subresource stays
                     // where the copy left it and the bookkeeping says
                     // UNDEFINED, from which every barrier may leave.
-                    Some(l) if l != barriers::LAYOUT_UNDEFINED && l != barriers::LAYOUT_COPY_DEST => {
-                        let [_, back] = barriers::around(&texture.texture, [i as u32, 0, 0, 0, 0, 0], l, barriers::ACCESS_COPY_DEST);
+                    Some(l)
+                        if l != barriers::LAYOUT_UNDEFINED && l != barriers::LAYOUT_COPY_DEST =>
+                    {
+                        let [_, back] = barriers::around(
+                            &texture.texture,
+                            [i as u32, 0, 0, 0, 0, 0],
+                            l,
+                            barriers::ACCESS_COPY_DEST,
+                        );
                         after.push(back);
                     }
                     _ => {}
@@ -587,7 +759,12 @@ fn write_texture(host: &Host, tally: &mut Tally, texture: &HostTexture, base: Ke
 /// (its first sends go to the card before the seed's bytes, [`flush`]); a
 /// mirrored copy the player has not made is made at its first use from
 /// restored title memory, as a refresh of the run's would have been.
-fn seed_buffers(host: &Host, source: &dyn Source, keys: &[Key], tally: &mut Tally) -> anyhow::Result<()> {
+fn seed_buffers(
+    host: &Host,
+    source: &dyn Source,
+    keys: &[Key],
+    tally: &mut Tally,
+) -> anyhow::Result<()> {
     if keys.is_empty() {
         return Ok(());
     }
@@ -598,7 +775,9 @@ fn seed_buffers(host: &Host, source: &dyn Source, keys: &[Key], tally: &mut Tall
     // time: all of them may be gigabytes).
     for key in keys {
         let (meta, _) = source.get(key)?;
-        let Meta::Buffer(m) = Meta::decode(&meta)? else { anyhow::bail!("card seed: {key:?} has no buffer meta") };
+        let Meta::Buffer(m) = Meta::decode(&meta)? else {
+            anyhow::bail!("card seed: {key:?} has no buffer meta")
+        };
         if !have.contains_key(key) && key.kind == kind::BUFFER && m.flags & flag::CARD_ONLY != 0 {
             match crate::shadow::find(m.start, m.len) {
                 Some(c) if c.replay_range() == (m.start, m.len) => made += 1,
@@ -666,4 +845,3 @@ fn write_buffer(host: &Host, buffer: &ID3D12Resource, bytes: &[u8]) -> anyhow::R
     close_and_run(host, list);
     Ok(())
 }
-

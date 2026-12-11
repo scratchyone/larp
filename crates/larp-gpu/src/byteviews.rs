@@ -52,8 +52,12 @@ struct Desc {
 }
 const _: () = assert!(size_of::<Desc>() == size_of::<D3D12_SHADER_RESOURCE_VIEW_DESC>());
 
-type TryCreate =
-    unsafe extern "system" fn(*mut c_void, *mut c_void, *const Desc, D3D12_CPU_DESCRIPTOR_HANDLE) -> HRESULT;
+type TryCreate = unsafe extern "system" fn(
+    *mut c_void,
+    *mut c_void,
+    *const Desc,
+    D3D12_CPU_DESCRIPTOR_HANDLE,
+) -> HRESULT;
 
 /// The device as `ID3D12Device15`, with its `TryCreateShaderResourceView`.
 struct ByOffset {
@@ -141,7 +145,8 @@ pub(crate) fn srv(
         flags: view.Flags,
     };
     // SAFETY: the device's own method, a live buffer, a slot of a heap of ours.
-    let made = unsafe { (by_offset.create)(by_offset.device.as_raw(), buffer.as_raw(), &by_bytes, at) };
+    let made =
+        unsafe { (by_offset.create)(by_offset.device.as_raw(), buffer.as_raw(), &by_bytes, at) };
     if made.is_ok() {
         crate::shows::wrote(at, Some(buffer), "as a buffer view");
     }

@@ -385,7 +385,10 @@ fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp
                     errors.GetBufferSize(),
                 )
             };
-            tracing::warn!("argument clamp: its shader did not compile: {}", String::from_utf8_lossy(text));
+            tracing::warn!(
+                "argument clamp: its shader did not compile: {}",
+                String::from_utf8_lossy(text)
+            );
         }
         return Err(e);
     }
@@ -502,7 +505,10 @@ pub(crate) fn split_signature(
 /// exceed one D3D12 dispatch at native render sizes. Dropping groups leaves
 /// the affected lighting tiles stale. The GPU writes the nonempty command
 /// count after the records. Returns the scratch buffer and offset.
-pub(crate) fn bound_split(list: &HostList, src: (&ID3D12Resource, u64)) -> Option<(ID3D12Resource, u64)> {
+pub(crate) fn bound_split(
+    list: &HostList,
+    src: (&ID3D12Resource, u64),
+) -> Option<(ID3D12Resource, u64)> {
     let spec = (2, 12, 1);
     validate_layout(spec, src.1, None)?;
     let (c, budget) = (clamp()?, list.budget()?);
@@ -574,7 +580,7 @@ const BOUNDED: &[(&str, Bound)] = &[
     ("2dc1a06791036e46", Bound::Writer), // GatherRaymarchedLocalLightsClassified8
     ("374e035a642e7955", Bound::Screen), // NearPlaneTileClassificationSingleRender_BoundsCheck_UseEarlyOut
     ("38c735dff962d023", Bound::Writer), // Sweep
-    ("3b471c122be79b3e", Bound::Cpu), // BatchCullMeshlets
+    ("3b471c122be79b3e", Bound::Cpu),    // BatchCullMeshlets
     ("481d8caa494c661c", Bound::Writer), // Gather_Classified_22
     ("4a88a9732b2f30c4", Bound::Writer), // GatherRaymarchedLocalLightsClassified10
     ("4c97c2ac777ebc3c", Bound::Writer), // GatherRaymarchedLocalLightsClassified5
@@ -590,7 +596,7 @@ const BOUNDED: &[(&str, Bound)] = &[
     ("6f47c21364591991", Bound::Screen), // NearPlaneTileClassificationSingleRender_BoundsCheck
     ("7398df71d31fc190", Bound::Writer), // GatherRaymarchedLocalLightsClassified4
     ("756fa3f4e4b4e935", Bound::Writer), // Gather_Classified_29
-    ("764ca63daec9c616", Bound::Cpu), // BatchCullMeshlets_ParaboloidShadows
+    ("764ca63daec9c616", Bound::Cpu),    // BatchCullMeshlets_ParaboloidShadows
     ("776d835da5ffa646", Bound::Writer), // Gather_Classified_18
     ("782e8e19cfa21ce1", Bound::Writer), // GatherRaymarchedLocalLightsClassified12
     ("7a071f906f98311b", Bound::Writer), // GatherRaymarchedLocalLightsClassified20
@@ -603,7 +609,7 @@ const BOUNDED: &[(&str, Bound)] = &[
     ("8bbcbda6008eaa37", Bound::Writer), // Gather_Classified_2
     ("8d0899ce5fcf72a7", Bound::Writer), // GatherRaymarchedLocalLightsClassified9
     ("90f66a7ce8cd6085", Bound::Writer), // Gather_Classified_7
-    ("9146291b38ea9ce1", Bound::Cpu), // BatchCullInitArgs
+    ("9146291b38ea9ce1", Bound::Cpu),    // BatchCullInitArgs
     ("915ed81ea580a276", Bound::Writer), // Gather_Classified_3
     ("919bafe017d59512", Bound::Writer), // Gather_Classified_11
     ("95233550c259a69e", Bound::Writer), // GatherRaymarchedLocalLightsClassified31
@@ -637,10 +643,10 @@ const BOUNDED: &[(&str, Bound)] = &[
     ("e5008781a83e9e6d", Bound::Writer), // Gather_Classified_26
     ("e510f34f4e2abadb", Bound::Writer), // GatherRaymarchedLocalLightsClassified23
     ("e71c92f2a86c8760", Bound::Writer), // GatherRaymarchedLocalLightsClassified24
-    ("e8dae012dd07a9ba", Bound::Cpu), // BatchCullMeshlets_ParaboloidShadows_Prev
+    ("e8dae012dd07a9ba", Bound::Cpu),    // BatchCullMeshlets_ParaboloidShadows_Prev
     ("ede59e0c382bd4d9", Bound::Writer), // Gather_Classified_30
     ("fb251bdc3c450bd3", Bound::Writer), // GatherRaymarchedLocalLightsClassified25
-    ("fc5e66f8f873d3bb", Bound::Cpu), // BatchCullMeshlets_Prev
+    ("fc5e66f8f873d3bb", Bound::Cpu),    // BatchCullMeshlets_Prev
     ("ff6fdf23ce0b9048", Bound::Screen), // SpatialFilter
 ];
 
@@ -650,7 +656,11 @@ pub(crate) fn bounded(hash: &str) -> Option<Bound> {
     if OVER.binary_search(&hash).is_ok() {
         return None;
     }
-    Some(BOUNDED.binary_search_by(|(h, _)| (*h).cmp(hash)).map_or(Bound::Unread, |i| BOUNDED[i].1))
+    Some(
+        BOUNDED
+            .binary_search_by(|(h, _)| (*h).cmp(hash))
+            .map_or(Bound::Unread, |i| BOUNDED[i].1),
+    )
 }
 
 /// Diagnostics: in `list`, before the execution of the record at `src` of a
@@ -663,19 +673,33 @@ pub(crate) fn bounded(hash: &str) -> Option<Bound> {
 /// (callers bind theirs after). False, with nothing recorded, if the
 /// record or the clamp is not there.
 #[cfg(feature = "diagnostics")]
-pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource, u64), tag: u32) -> bool {
-    let Some(bytes) = validate_layout((2, 12, 1), src_offset, None) else { return false };
-    let (Some(c), Some(budget)) = (clamp(), list.budget()) else { return false };
+pub(crate) fn record_check(
+    list: &HostList,
+    (src, src_offset): (&ID3D12Resource, u64),
+    tag: u32,
+) -> bool {
+    let Some(bytes) = validate_layout((2, 12, 1), src_offset, None) else {
+        return false;
+    };
+    let (Some(c), Some(budget)) = (clamp(), list.budget()) else {
+        return false;
+    };
     // SAFETY: a live D3D12 buffer resource.
     let base = unsafe { src.GetGPUVirtualAddress() };
-    let (src_gpu, args_offset) = match src_offset.checked_add(bytes).filter(|&end| end <= u64::from(u32::MAX)) {
+    let (src_gpu, args_offset) = match src_offset
+        .checked_add(bytes)
+        .filter(|&end| end <= u64::from(u32::MAX))
+    {
         Some(_) => (base, src_offset as u32),
         None => (base + src_offset, 0),
     };
     if !src_gpu.is_multiple_of(4) || !budget.is_multiple_of(4) {
         return false;
     }
-    list.note_op(|| "check (ours, the group counts of a record executed as made by its count's bound)".to_owned());
+    list.note_op(|| {
+        "check (ours, the group counts of a record executed as made by its count's bound)"
+            .to_owned()
+    });
     if crate::perf_flags::opt_barriers() {
         crate::barriers::wait(list, crate::barriers::Wait::ClampBefore);
     }
@@ -757,7 +781,12 @@ fn record_clamp_at(
         return false;
     };
     // SAFETY: live D3D12 buffer resources.
-    let (src_base, dst_gpu) = unsafe { (src.GetGPUVirtualAddress(), dst.GetGPUVirtualAddress() + dst_at) };
+    let (src_base, dst_gpu) = unsafe {
+        (
+            src.GetGPUVirtualAddress(),
+            dst.GetGPUVirtualAddress() + dst_at,
+        )
+    };
     if !src_base.is_multiple_of(4) || !dst_gpu.is_multiple_of(4) || !budget.is_multiple_of(4) {
         return false;
     }
@@ -792,8 +821,20 @@ fn record_clamp_at(
         }
         None => (src_gpu, 0u32, 0u32),
     };
-    let constants = [kind, stride, records, args_offset, has_count | how, count_offset];
-    record_passes(c, l, budget, &[(src_gpu, count_gpu, dst_gpu, constants, records)]);
+    let constants = [
+        kind,
+        stride,
+        records,
+        args_offset,
+        has_count | how,
+        count_offset,
+    ];
+    record_passes(
+        c,
+        l,
+        budget,
+        &[(src_gpu, count_gpu, dst_gpu, constants, records)],
+    );
     true
 }
 
@@ -869,7 +910,10 @@ mod clamp_shader_tests {
                 Some(&mut errors),
             )
         };
-        assert!(res.is_ok(), "indirect clamp shader failed to compile: {res:?}");
+        assert!(
+            res.is_ok(),
+            "indirect clamp shader failed to compile: {res:?}"
+        );
         let blob = code.expect("compiled DXBC blob");
         // SAFETY: valid COM blob returned by D3DCompile.
         assert!(unsafe { blob.GetBufferSize() } > 0);
@@ -899,7 +943,10 @@ mod clamp_shader_tests {
                 Height: 1,
                 DepthOrArraySize: 1,
                 MipLevels: 1,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
                 Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
                 Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                 ..Default::default()
@@ -1078,20 +1125,35 @@ mod clamp_shader_tests {
 
             list.Close().expect("Close");
             queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
-            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("CreateFence");
+            let fence: ID3D12Fence = device
+                .CreateFence(0, D3D12_FENCE_FLAG_NONE)
+                .expect("CreateFence");
             let event = CreateEventW(None, false, false, None).expect("CreateEventW");
             queue.Signal(&fence, 1).expect("Signal");
-            fence.SetEventOnCompletion(1, event).expect("SetEventOnCompletion");
+            fence
+                .SetEventOnCompletion(1, event)
+                .expect("SetEventOnCompletion");
             WaitForSingleObject(event, INFINITE);
             let _ = CloseHandle(event);
 
             // Verify Case 1 (70 draws across 2 groups: record 5 sentinel -> 0, all 69 valid preserved).
-            assert_eq!((*dst_p.add(0), *dst_p.add(1), *dst_p.add(2), *dst_p.add(3)), (100, 3, 7, 11));
+            assert_eq!(
+                (*dst_p.add(0), *dst_p.add(1), *dst_p.add(2), *dst_p.add(3)),
+                (100, 3, 7, 11)
+            );
             assert_eq!((*dst_p.add(5 * 4), *dst_p.add(5 * 4 + 1)), (0, 0));
             assert_eq!((*dst_p.add(69 * 4), *dst_p.add(69 * 4 + 1)), (100, 3));
             assert_eq!(*budget_p.add(0), 69 * 300);
-            assert_eq!(*budget_p.add(1), 0, "non-mesh dispatch must not touch largest_asked");
-            assert_eq!(*budget_p.add(2), 0, "non-mesh dispatch must not touch all_asked");
+            assert_eq!(
+                *budget_p.add(1),
+                0,
+                "non-mesh dispatch must not touch largest_asked"
+            );
+            assert_eq!(
+                *budget_p.add(2),
+                0,
+                "non-mesh dispatch must not touch all_asked"
+            );
             assert_eq!(*budget_p.add(5), 1, "only sentinel draw changed");
             assert_eq!(*budget_p.add(6), 70, "all 70 draw records counted");
 
@@ -1100,21 +1162,48 @@ mod clamp_shader_tests {
             assert_eq!((*ov_dst_p.add(4), *ov_dst_p.add(5)), (500, 2));
             assert_eq!((*ov_dst_p.add(8), *ov_dst_p.add(9)), (0, 0));
             assert_eq!((*ov_dst_p.add(12), *ov_dst_p.add(13)), (0, 0));
-            assert_eq!(*ov_budget_p.add(0), 1u32 << 27, "budget should saturate cleanly");
+            assert_eq!(
+                *ov_budget_p.add(0),
+                1u32 << 27,
+                "budget should saturate cleanly"
+            );
             assert_eq!(*ov_budget_p.add(5), 1, "only record 2 overflowed");
             assert_eq!(*ov_budget_p.add(6), 4, "all 4 records counted");
 
             // Verify Case 2 (compute split: 65535 + 49665 = 115200).
-            assert_eq!((*split_dst_p.add(0), *split_dst_p.add(1), *split_dst_p.add(2)), (65_535, 1, 1));
-            assert_eq!((*split_dst_p.add(3), *split_dst_p.add(4), *split_dst_p.add(5)), (49_665, 1, 1));
+            assert_eq!(
+                (
+                    *split_dst_p.add(0),
+                    *split_dst_p.add(1),
+                    *split_dst_p.add(2)
+                ),
+                (65_535, 1, 1)
+            );
+            assert_eq!(
+                (
+                    *split_dst_p.add(3),
+                    *split_dst_p.add(4),
+                    *split_dst_p.add(5)
+                ),
+                (49_665, 1, 1)
+            );
             assert_eq!(*split_budget_p.add(0), 115_200 * 64);
             assert_eq!(*split_budget_p.add(5), 0);
             assert_eq!(*split_budget_p.add(6), 1);
 
             // Verify Case 3 (mesh: 10 + 50 valid, u32::MAX clamped to 0).
-            assert_eq!((*mesh_dst_p.add(0), *mesh_dst_p.add(1), *mesh_dst_p.add(2)), (10, 1, 1));
-            assert_eq!((*mesh_dst_p.add(3), *mesh_dst_p.add(4), *mesh_dst_p.add(5)), (50, 1, 1));
-            assert_eq!((*mesh_dst_p.add(6), *mesh_dst_p.add(7), *mesh_dst_p.add(8)), (0, 0, 0));
+            assert_eq!(
+                (*mesh_dst_p.add(0), *mesh_dst_p.add(1), *mesh_dst_p.add(2)),
+                (10, 1, 1)
+            );
+            assert_eq!(
+                (*mesh_dst_p.add(3), *mesh_dst_p.add(4), *mesh_dst_p.add(5)),
+                (50, 1, 1)
+            );
+            assert_eq!(
+                (*mesh_dst_p.add(6), *mesh_dst_p.add(7), *mesh_dst_p.add(8)),
+                (0, 0, 0)
+            );
             assert_eq!(*mesh_budget_p.add(0), 60 * 128);
             assert_eq!(*mesh_budget_p.add(1), 50, "largest_asked = 50");
             assert_eq!(*mesh_budget_p.add(2), 60, "all_asked = 10 + 50");
@@ -1130,8 +1219,16 @@ mod clamp_shader_tests {
                     "record {i} mismatch in 64x2^26 upper-bound saturation test"
                 );
             }
-            assert_eq!(*wrap_budget_p.add(0), 1u32 << 27, "budget must saturate at BUDGET");
-            assert_eq!(*wrap_budget_p.add(5), 62, "records 2..64 (62 records) must be clamped");
+            assert_eq!(
+                *wrap_budget_p.add(0),
+                1u32 << 27,
+                "budget must saturate at BUDGET"
+            );
+            assert_eq!(
+                *wrap_budget_p.add(5),
+                62,
+                "records 2..64 (62 records) must be clamped"
+            );
             assert_eq!(*wrap_budget_p.add(6), 64, "all 64 records counted");
         }
     }
@@ -1168,18 +1265,27 @@ mod tests {
         let record_bytes = SPLIT_BYTES * cases.len() as u64;
         let probe_bytes = u64::from(PROBE_GROUPS) * 4;
         let output_size = record_bytes + probe_bytes;
-        let readback = host.read_back_buffer(Pool::Diagnostics, output_size).expect("readback");
-        let hits = host.uav_buffer(Pool::Diagnostics, probe_bytes).expect("probe output");
-        let (zeroes, mapped) = host.upload_buffer(Pool::Upload, probe_bytes).expect("initial contents");
+        let readback = host
+            .read_back_buffer(Pool::Diagnostics, output_size)
+            .expect("readback");
+        let hits = host
+            .uav_buffer(Pool::Diagnostics, probe_bytes)
+            .expect("probe output");
+        let (zeroes, mapped) = host
+            .upload_buffer(Pool::Upload, probe_bytes)
+            .expect("initial contents");
         // SAFETY: a fresh mapped upload buffer for all probe counters.
         unsafe {
             std::ptr::write_bytes(mapped, 0, probe_bytes as usize);
             zeroes.Unmap(0, None);
-            list.list.CopyBufferRegion(&hits, 0, &zeroes, 0, probe_bytes);
+            list.list
+                .CopyBufferRegion(&hits, 0, &zeroes, 0, probe_bytes);
         }
         wait(&list, Wait::CopyAfter);
 
-        let probe = make_from(&host.device, r#"
+        let probe = make_from(
+            &host.device,
+            r#"
             cbuffer Constants : register(b0) { uint limit; uint value; uint base; };
             RWStructuredBuffer<uint> hits : register(u0);
             [numthreads(1, 1, 1)]
@@ -1189,8 +1295,11 @@ mod tests {
                     InterlockedAdd(hits[logical], value);
                 }
             }
-        "#).expect("probe shader");
-        let signature = split_signature(&host.device, &probe.root, (0, 2)).expect("split signature");
+        "#,
+        )
+        .expect("probe shader");
+        let signature =
+            split_signature(&host.device, &probe.root, (0, 2)).expect("split signature");
         let mut sources = Vec::new();
         for (ix, (given, _, _)) in cases.iter().enumerate() {
             let (source, mapped) = host.upload_buffer(Pool::Upload, 12).expect("upload");
@@ -1208,52 +1317,100 @@ mod tests {
                     list.list.SetPipelineState(&probe.pso);
                     list.list.SetComputeRoot32BitConstant(0, PROBE_GROUPS, 0);
                     list.list.SetComputeRoot32BitConstant(0, PROBE_VALUE, 1);
-                    list.list.SetComputeRootUnorderedAccessView(3, hits.GetGPUVirtualAddress());
+                    list.list
+                        .SetComputeRootUnorderedAccessView(3, hits.GetGPUVirtualAddress());
                     list.list.ExecuteIndirect(
-                        &signature, SPLIT, &scratch, offset, &scratch, offset + SPLIT_COUNT_OFFSET,
+                        &signature,
+                        SPLIT,
+                        &scratch,
+                        offset,
+                        &scratch,
+                        offset + SPLIT_COUNT_OFFSET,
                     );
                 }
             }
             wait(&list, Wait::CopyBefore);
             // SAFETY: the clamp's writes are complete and each copy has a
             // disjoint destination range.
-            unsafe { list.list.CopyBufferRegion(&readback, ix as u64 * SPLIT_BYTES, &scratch, offset, SPLIT_BYTES) };
+            unsafe {
+                list.list.CopyBufferRegion(
+                    &readback,
+                    ix as u64 * SPLIT_BYTES,
+                    &scratch,
+                    offset,
+                    SPLIT_BYTES,
+                )
+            };
             wait(&list, Wait::CopyAfter);
             sources.push(source);
         }
         // SAFETY: every probe dispatch precedes the copy barriers in the list.
-        unsafe { list.list.CopyBufferRegion(&readback, record_bytes, &hits, 0, probe_bytes) };
+        unsafe {
+            list.list
+                .CopyBufferRegion(&readback, record_bytes, &hits, 0, probe_bytes)
+        };
         list.close();
 
         // SAFETY: all resources stay live through fence completion.
         unsafe {
-            let queue: ID3D12CommandQueue = host.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
-                ..Default::default()
-            }).expect("direct queue");
-            let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("fence");
+            let queue: ID3D12CommandQueue = host
+                .device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                })
+                .expect("direct queue");
+            let fence: ID3D12Fence = host
+                .device
+                .CreateFence(0, D3D12_FENCE_FLAG_NONE)
+                .expect("fence");
             let event = CreateEventW(None, false, false, None).expect("event");
             queue.ExecuteCommandLists(&[Some(list.list.cast().expect("closed command list"))]);
             queue.Signal(&fence, 1).expect("signal");
-            fence.SetEventOnCompletion(1, event).expect("set completion event");
+            fence
+                .SetEventOnCompletion(1, event)
+                .expect("set completion event");
             let waited = WaitForSingleObject(event, 10_000);
             CloseHandle(event).expect("close event");
             assert_eq!(waited, WAIT_OBJECT_0, "GPU did not finish the clamp");
-            host.device.GetDeviceRemovedReason().expect("device still valid");
+            host.device
+                .GetDeviceRemovedReason()
+                .expect("device still valid");
             let mut mapped = std::ptr::null_mut();
-            readback.Map(0, Some(&D3D12_RANGE { Begin: 0, End: output_size as usize }), Some(&mut mapped))
+            readback
+                .Map(
+                    0,
+                    Some(&D3D12_RANGE {
+                        Begin: 0,
+                        End: output_size as usize,
+                    }),
+                    Some(&mut mapped),
+                )
                 .expect("map completed readback");
             let words = std::slice::from_raw_parts(mapped.cast::<u32>(), output_size as usize / 4);
             let (commands, hits) = words.split_at(record_bytes as usize / 4);
-            for ((given, sizes, count), observed) in cases.into_iter().zip(commands.chunks_exact(SPLIT_BYTES as usize / 4)) {
+            for ((given, sizes, count), observed) in cases
+                .into_iter()
+                .zip(commands.chunks_exact(SPLIT_BYTES as usize / 4))
+            {
                 let (records, observed_count) = observed.split_at(SPLIT_COUNT_OFFSET as usize / 4);
                 assert_eq!(observed_count, [count], "command count for {given:?}");
-                for (part, (expected_x, command)) in sizes.into_iter().zip(records.chunks_exact(4)).enumerate() {
-                    assert_eq!(command, [part as u32 * PART, expected_x, given[1], given[2]], "input {given:?}");
+                for (part, (expected_x, command)) in
+                    sizes.into_iter().zip(records.chunks_exact(4)).enumerate()
+                {
+                    assert_eq!(
+                        command,
+                        [part as u32 * PART, expected_x, given[1], given[2]],
+                        "input {given:?}"
+                    );
                 }
             }
             assert_eq!(hits.len(), PROBE_GROUPS as usize);
-            assert_eq!(hits.iter().position(|&value| value != PROBE_VALUE), None, "each logical group must execute exactly once");
+            assert_eq!(
+                hits.iter().position(|&value| value != PROBE_VALUE),
+                None,
+                "each logical group must execute exactly once"
+            );
             readback.Unmap(0, None);
         }
     }

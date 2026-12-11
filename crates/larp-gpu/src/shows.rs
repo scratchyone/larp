@@ -27,7 +27,11 @@ pub(crate) use on::shown_object;
 /// The descriptor at `at` was written by `by`: a view of `object`, or one
 /// of no host object (a null view, a constant view, a structure's).
 #[inline]
-pub(crate) fn wrote(at: D3D12_CPU_DESCRIPTOR_HANDLE, object: Option<&ID3D12Resource>, by: &'static str) {
+pub(crate) fn wrote(
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    object: Option<&ID3D12Resource>,
+    by: &'static str,
+) {
     #[cfg(feature = "diagnostics")]
     on::wrote(at.ptr, object, by);
     #[cfg(not(feature = "diagnostics"))]
@@ -112,7 +116,12 @@ mod on {
         let mut guard = record();
         let r = guard.get_or_insert_with(Default::default);
         let range = cpu..cpu + step as usize * ends[2] as usize;
-        let Record { shown, objects, stale, heaps } = r;
+        let Record {
+            shown,
+            objects,
+            stale,
+            heaps,
+        } = r;
         shown.retain(|at, s| {
             let out = !range.contains(at);
             if !out && let Some(n) = objects.get_mut(&s.object) {
@@ -123,7 +132,11 @@ mod on {
         stale.retain(|at, _| !range.contains(at));
         STALE.store(stale.len(), Relaxed);
         heaps.retain(|h| !range.contains(&h.cpu));
-        heaps.push(Heap { cpu, step: step as usize, ends });
+        heaps.push(Heap {
+            cpu,
+            step: step as usize,
+            ends,
+        });
     }
 
     /// Where the descriptor at `at` is.
@@ -161,7 +174,18 @@ mod on {
                 STALE.store(r.stale.len(), Relaxed);
                 N[N_REWRITTEN].fetch_add(1, Relaxed);
             }
-            let old = if raw == 0 { r.shown.remove(&at) } else { r.shown.insert(at, Shown { object: raw, by, frame }) };
+            let old = if raw == 0 {
+                r.shown.remove(&at)
+            } else {
+                r.shown.insert(
+                    at,
+                    Shown {
+                        object: raw,
+                        by,
+                        frame,
+                    },
+                )
+            };
             if old.is_some_and(|o| o.object == raw) {
                 return;
             }
@@ -191,7 +215,13 @@ mod on {
                 object,
                 format!(
                     "{}x{}x{} levels={} format={} flags={:#x} dimension={}, object {raw:#x}",
-                    d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format.0, d.Flags.0, d.Dimension.0
+                    d.Width,
+                    d.Height,
+                    d.DepthOrArraySize,
+                    d.MipLevels,
+                    d.Format.0,
+                    d.Flags.0,
+                    d.Dimension.0
                 ),
             );
         }
@@ -209,7 +239,12 @@ mod on {
             if r.objects.remove(&object).is_none_or(|n| n == 0) {
                 return;
             }
-            let at: Vec<(usize, Shown)> = r.shown.iter().filter(|(_, s)| s.object == object).map(|(&at, &s)| (at, s)).collect();
+            let at: Vec<(usize, Shown)> = r
+                .shown
+                .iter()
+                .filter(|(_, s)| s.object == object)
+                .map(|(&at, &s)| (at, s))
+                .collect();
             if at.is_empty() {
                 return;
             }
@@ -218,8 +253,21 @@ mod on {
             let shape: std::sync::Arc<str> = shape.into();
             for (at, s) in at {
                 r.shown.remove(&at);
-                said.push(format!("{}, written {} in frame {}", place(&r.heaps, at), s.by, s.frame));
-                r.stale.insert(at, Stale { shape: shape.clone(), by: s.by, frames: [s.frame, frame], said: false });
+                said.push(format!(
+                    "{}, written {} in frame {}",
+                    place(&r.heaps, at),
+                    s.by,
+                    s.frame
+                ));
+                r.stale.insert(
+                    at,
+                    Stale {
+                        shape: shape.clone(),
+                        by: s.by,
+                        frames: [s.frame, frame],
+                        said: false,
+                    },
+                );
             }
             STALE.store(r.stale.len(), Relaxed);
         }
@@ -243,7 +291,11 @@ mod on {
     /// A bind of `program` reads the list of slots `words` (a word with its
     /// top bit set is no slot); `cpu` gives a slot's handle. Said for each
     /// stale descriptor a list names, once.
-    pub(crate) fn listed(words: &[u32], cpu: impl Fn(u32) -> usize, program: impl FnOnce() -> String) {
+    pub(crate) fn listed(
+        words: &[u32],
+        cpu: impl Fn(u32) -> usize,
+        program: impl FnOnce() -> String,
+    ) {
         if !stale_any() {
             return;
         }
@@ -258,7 +310,9 @@ mod on {
                     continue;
                 }
                 let at = cpu(word);
-                let Some(s) = r.stale.get_mut(&at) else { continue };
+                let Some(s) = r.stale.get_mut(&at) else {
+                    continue;
+                };
                 named += 1;
                 if !s.said {
                     s.said = true;
@@ -298,15 +352,22 @@ mod on {
         let (now, kinds) = {
             let guard = record();
             let Some(r) = guard.as_ref() else { return };
-            let mut kinds: std::collections::BTreeMap<(String, &'static str), u32> = std::collections::BTreeMap::new();
+            let mut kinds: std::collections::BTreeMap<(String, &'static str), u32> =
+                std::collections::BTreeMap::new();
             for (&at, s) in &r.stale {
                 let place = place(&r.heaps, at);
-                let region = place.split_once('(').map_or(place.as_str(), |p| p.1.trim_end_matches(')')).to_owned();
+                let region = place
+                    .split_once('(')
+                    .map_or(place.as_str(), |p| p.1.trim_end_matches(')'))
+                    .to_owned();
                 *kinds.entry((region, s.by)).or_default() += 1;
             }
             (r.stale.len(), kinds)
         };
-        let kinds: Vec<String> = kinds.into_iter().map(|((region, by), n)| format!("{n} {region} written {by}")).collect();
+        let kinds: Vec<String> = kinds
+            .into_iter()
+            .map(|((region, by), n)| format!("{n} {region} written {by}"))
+            .collect();
         tracing::debug!(
             "  descriptors of destroyed objects (must be 0): since the start {} objects destroyed while {} descriptors showed \
              them, {} of those written again since, {} binds whose list of slots named one; now {now}: {}",
@@ -314,7 +375,11 @@ mod on {
             n[N_SLOTS],
             n[N_REWRITTEN],
             n[N_LISTED],
-            if kinds.is_empty() { "none".to_owned() } else { kinds.join(", ") }
+            if kinds.is_empty() {
+                "none".to_owned()
+            } else {
+                kinds.join(", ")
+            }
         );
     }
 }

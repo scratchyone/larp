@@ -17,10 +17,10 @@
 //! so the frame line says where the layer's preparing goes (the card's idle
 //! time "waiting on the layer" is that preparing while the queue is drained).
 
+use larp_tracy::Zone;
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
-use larp_tracy::Zone;
 
 /// A place or stage that has a zone.
 #[derive(Clone, Copy)]
@@ -143,7 +143,10 @@ static STAGE_US: [AtomicU64; STAGES.len()] = [const { AtomicU64::new(0) }; STAGE
 
 /// Adds the time since `since` to stage `stage` ([`STAGE_US`]).
 fn charge(stage: usize, since: Instant, now: Instant) {
-    STAGE_US[stage].fetch_add(now.saturating_duration_since(since).as_micros() as u64, Ordering::Relaxed);
+    STAGE_US[stage].fetch_add(
+        now.saturating_duration_since(since).as_micros() as u64,
+        Ordering::Relaxed,
+    );
 }
 
 thread_local! {
@@ -178,7 +181,11 @@ fn stages_text(us: [u64; STAGES.len()], frames: f64) -> Option<String> {
     Some(format!(
         "  the layer's submissions on the CPU, {:.2} ms a frame, by stage: {}",
         total as f64 / 1000.0 / frames,
-        if parts.is_empty() { "each under 0.05".to_owned() } else { parts.join(", ") }
+        if parts.is_empty() {
+            "each under 0.05".to_owned()
+        } else {
+            parts.join(", ")
+        }
     ))
 }
 
@@ -234,11 +241,19 @@ pub(crate) struct Opened {
 /// In `place` until the guard goes.
 pub(crate) fn enter(place: Place) -> Opened {
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None, timed: None };
+        return Opened {
+            zone: None,
+            outer: None,
+            timed: None,
+        };
     }
     let zone = of(place);
     let outer = STAGE.with(|s| s.take());
-    Opened { zone: Some(zone), outer, timed: None }
+    Opened {
+        zone: Some(zone),
+        outer,
+        timed: None,
+    }
 }
 
 /// `Host::submit` until the guard goes: its first stage is the lock.
@@ -249,11 +264,19 @@ pub(crate) fn submission() -> Opened {
         charge(stage, since, now);
     }
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None, timed: Some(timed) };
+        return Opened {
+            zone: None,
+            outer: None,
+            timed: Some(timed),
+        };
     }
     let zone = larp_tracy::zone!("submission");
     let outer = STAGE.with(|s| s.replace(Some(of(Place::Lock))));
-    Opened { zone: Some(zone), outer, timed: Some(timed) }
+    Opened {
+        zone: Some(zone),
+        outer,
+        timed: Some(timed),
+    }
 }
 
 /// [`Place::Lock`]'s index in [`STAGES`]: a submission's first stage.
@@ -345,7 +368,14 @@ mod tests {
             assert_eq!(place.stage(), Some(i));
         }
         assert_eq!(STAGES[STAGES_LOCK].1, "lock");
-        for place in [Place::Queue, Place::Join, Place::Most, Place::Land, Place::Release, Place::Present] {
+        for place in [
+            Place::Queue,
+            Place::Join,
+            Place::Most,
+            Place::Land,
+            Place::Release,
+            Place::Present,
+        ] {
             assert_eq!(place.stage(), None);
         }
     }

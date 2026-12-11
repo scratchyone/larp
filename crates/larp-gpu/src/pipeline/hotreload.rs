@@ -58,12 +58,18 @@ static ONE: Mutex<()> = Mutex::new(());
 pub(crate) fn reload() -> Result<Outcome, String> {
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let scan = shader_replace::rescan()?;
-    let mut out = Outcome { errors: scan.errors, ..Outcome::default() };
+    let mut out = Outcome {
+        errors: scan.errors,
+        ..Outcome::default()
+    };
     if scan.changes.is_empty() {
         return Ok(out);
     }
     let all: Vec<&Change> = scan.changes.iter().collect();
-    let of = |s: &Shader| all.iter().position(|c| c.hash == s.hash && c.stage == s.stage);
+    let of = |s: &Shader| {
+        all.iter()
+            .position(|c| c.hash == s.hash && c.stage == s.stage)
+    };
 
     // The programs translated already: made again below, with the replacements in use then.
     let shaders = super::shaders_where(|s| s.was_translated() && of(s).is_some());
@@ -81,16 +87,24 @@ pub(crate) fn reload() -> Result<Outcome, String> {
             _ => continue,
         };
         if failed.insert(at) {
-            out.errors.push(format!("{}.{}: {why}; kept as it was", all[at].hash, all[at].stage));
+            out.errors.push(format!(
+                "{}.{}: {why}; kept as it was",
+                all[at].hash, all[at].stage
+            ));
         }
     }
 
     // Every pipeline made (or found not makeable) with a program that changed, made again.
-    let pipelines = make::every_where(|p| p.made_or_failed() && !p.left_out() && p.shaders().iter().any(|s| of(s).is_some()));
+    let pipelines = make::every_where(|p| {
+        p.made_or_failed() && !p.left_out() && p.shaders().iter().any(|s| of(s).is_some())
+    });
     let was_made: Vec<bool> = pipelines.iter().map(|p| make::peek(p).is_some()).collect();
     let mut built = build_all(&pipelines);
     let quad: Vec<bool> = pipelines.iter().map(|p| p.is_quad_variant()).collect();
-    let changes_of: Vec<Vec<usize>> = pipelines.iter().map(|p| p.shaders().iter().filter_map(|s| of(s)).collect()).collect();
+    let changes_of: Vec<Vec<usize>> = pipelines
+        .iter()
+        .map(|p| p.shaders().iter().filter_map(|s| of(s)).collect())
+        .collect();
     let ok: Vec<bool> = built.iter().map(Option::is_some).collect();
     let refused_before = failed.clone();
     let actions = settle(&quad, &was_made, &ok, &changes_of, &mut failed);
@@ -125,7 +139,10 @@ pub(crate) fn reload() -> Result<Outcome, String> {
                 p.put_made(Some(Arc::new(made)));
                 out.pipelines += 1;
             }
-            None => out.errors.push(format!("a pipeline with {:?} is not made again; the one in use is kept", p.shaders())),
+            None => out.errors.push(format!(
+                "a pipeline with {:?} is not made again; the one in use is kept",
+                p.shaders()
+            )),
         }
     }
     for (at, c) in all.iter().enumerate() {
@@ -160,7 +177,13 @@ enum Action {
 /// `failed` with those the host refused already. All or nothing for each
 /// replacement: a pipeline with one that failed keeps the one in use, or is
 /// made again with the rest of its changes.
-fn settle(quad: &[bool], was_made: &[bool], ok: &[bool], changes_of: &[Vec<usize>], failed: &mut HashSet<usize>) -> Vec<Action> {
+fn settle(
+    quad: &[bool],
+    was_made: &[bool],
+    ok: &[bool],
+    changes_of: &[Vec<usize>],
+    failed: &mut HashSet<usize>,
+) -> Vec<Action> {
     for i in 0..ok.len() {
         if !quad[i] && was_made[i] && !ok[i] {
             failed.extend(&changes_of[i]);
@@ -170,7 +193,11 @@ fn settle(quad: &[bool], was_made: &[bool], ok: &[bool], changes_of: &[Vec<usize
         .map(|i| {
             let changes = &changes_of[i];
             if changes.iter().any(|at| failed.contains(at)) {
-                if changes.iter().all(|at| failed.contains(at)) { Action::Keep } else { Action::Again }
+                if changes.iter().all(|at| failed.contains(at)) {
+                    Action::Keep
+                } else {
+                    Action::Again
+                }
             } else if ok[i] {
                 Action::Put
             } else if quad[i] {
@@ -209,7 +236,9 @@ fn build_all(pipelines: &[Arc<Pending>]) -> Vec<Option<HostPipeline>> {
             });
         }
     });
-    made.into_iter().map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()).0).collect()
+    made.into_iter()
+        .map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()).0)
+        .collect()
 }
 
 /// A pipeline made while a reload committed (its making began at reload
@@ -218,7 +247,11 @@ fn build_all(pipelines: &[Arc<Pending>]) -> Vec<Option<HostPipeline>> {
 pub(super) fn made_during_reload(p: &Arc<Pending>, since: u64) {
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let snap = shader_replace::current();
-    if !p.shaders().iter().any(|s| snap.changed_at(&s.hash, s.stage) > since) {
+    if !p
+        .shaders()
+        .iter()
+        .any(|s| snap.changed_at(&s.hash, s.stage) > since)
+    {
         return;
     }
     if let Some(made) = p.build_again() {
@@ -267,13 +300,28 @@ mod tests {
         let mut failed = HashSet::new();
         let actions = settle(&quad, &was_made, &ok, &changes, &mut failed);
         assert_eq!(failed, HashSet::from([1]));
-        assert_eq!(actions, vec![Action::Put, Action::Keep, Action::Again, Action::Put, Action::Keep]);
+        assert_eq!(
+            actions,
+            vec![
+                Action::Put,
+                Action::Keep,
+                Action::Again,
+                Action::Put,
+                Action::Keep
+            ]
+        );
     }
 
     #[test]
     fn a_replacement_the_host_refused_keeps_every_pipeline_with_it() {
         let mut failed = HashSet::from([0]);
-        let actions = settle(&[false, false], &[true, true], &[true, true], &[vec![0], vec![0, 1]], &mut failed);
+        let actions = settle(
+            &[false, false],
+            &[true, true],
+            &[true, true],
+            &[vec![0], vec![0, 1]],
+            &mut failed,
+        );
         assert_eq!(actions, vec![Action::Keep, Action::Again]);
         assert_eq!(failed, HashSet::from([0]));
     }
@@ -281,7 +329,13 @@ mod tests {
     #[test]
     fn a_quad_mask_variant_with_none_now_is_drawn_whole_and_blames_nothing() {
         let mut failed = HashSet::new();
-        let actions = settle(&[true, false], &[true, true], &[false, true], &[vec![0], vec![0]], &mut failed);
+        let actions = settle(
+            &[true, false],
+            &[true, true],
+            &[false, true],
+            &[vec![0], vec![0]],
+            &mut failed,
+        );
         assert!(failed.is_empty());
         assert_eq!(actions, vec![Action::Unmake, Action::Put]);
     }

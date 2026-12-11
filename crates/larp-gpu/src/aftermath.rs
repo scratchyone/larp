@@ -148,10 +148,16 @@ fn said(result: u32) -> String {
         0xBAD0_000C => "the driver is too old",
         0xBAD0_0014 => "this D3D12 runtime is not supported",
         0xBAD0_0015 => "a tool that intercepts D3D12 is in the process (PIX)",
-        0xBAD0_0016 => "forced off for this user (registry, NVIDIA Corporation\\Nsight Aftermath\\ForceOff)",
+        0xBAD0_0016 => {
+            "forced off for this user (registry, NVIDIA Corporation\\Nsight Aftermath\\ForceOff)"
+        }
         _ => "",
     };
-    if name.is_empty() { format!("result {result:#x}") } else { format!("{name} (result {result:#x})") }
+    if name.is_empty() {
+        format!("result {result:#x}")
+    } else {
+        format!("{name} (result {result:#x})")
+    }
 }
 
 /// Loads the library and enables crash dumps, if the switch is set; says
@@ -233,7 +239,10 @@ pub(crate) fn enable() {
         )
     };
     if !ok(result) {
-        tracing::warn!("Aftermath: crash dumps were not enabled: {}; off", said(result));
+        tracing::warn!(
+            "Aftermath: crash dumps were not enabled: {}; off",
+            said(result)
+        );
         return;
     }
     let _ = LIB.set(lib);
@@ -274,8 +283,15 @@ pub(crate) fn wait_dump() {
             tracing::error!("Aftermath: the dump's state was not said: {}", said(result));
             return;
         }
-        let limit = if status == NOT_STARTED || status == UNKNOWN { 10 } else { 30 };
-        if status == FINISHED || status == COLLECTING_FAILED || began.elapsed() > Duration::from_secs(limit) {
+        let limit = if status == NOT_STARTED || status == UNKNOWN {
+            10
+        } else {
+            30
+        };
+        if status == FINISHED
+            || status == COLLECTING_FAILED
+            || began.elapsed() > Duration::from_secs(limit)
+        {
             break;
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -284,7 +300,9 @@ pub(crate) fn wait_dump() {
         // Said by `on_dump`.
         FINISHED => {}
         COLLECTING_FAILED => tracing::error!("Aftermath: the driver could not collect its dump"),
-        NOT_STARTED | UNKNOWN => tracing::error!("Aftermath: no dump, the driver named no fault of the card in 10 s"),
+        NOT_STARTED | UNKNOWN => {
+            tracing::error!("Aftermath: no dump, the driver named no fault of the card in 10 s")
+        }
         _ => tracing::error!("Aftermath: the dump was not whole after 30 s (state {status})"),
     }
 }
@@ -295,7 +313,10 @@ fn stamp() -> String {
     let mut t = windows_sys::Win32::Foundation::SYSTEMTIME::default();
     // SAFETY: a plain query into a structure of ours.
     unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut t) };
-    format!("{:04}{:02}{:02}_{:02}{:02}{:02}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond)
+    format!(
+        "{:04}{:02}{:02}_{:02}{:02}{:02}",
+        t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
+    )
 }
 
 impl Lib {
@@ -353,10 +374,16 @@ unsafe extern "C" fn on_dump(dump: *const c_void, size: u32, _user: *mut c_void)
     }
     // SAFETY: the library's data, valid for this call.
     let bytes = unsafe { std::slice::from_raw_parts(dump.cast::<u8>(), size as usize) };
-    let path = lib.folder.join(format!("larp-{}-{}.nv-gpudmp", std::process::id(), stamp()));
+    let path = lib
+        .folder
+        .join(format!("larp-{}-{}.nv-gpudmp", std::process::id(), stamp()));
     match std::fs::write(&path, bytes) {
-        Ok(()) => tracing::error!(path = %path.display(), bytes = size, "Aftermath: the card driver's dump of a fault"),
-        Err(error) => tracing::error!(path = %path.display(), %error, "Aftermath: the dump could not be written"),
+        Ok(()) => {
+            tracing::error!(path = %path.display(), bytes = size, "Aftermath: the card driver's dump of a fault")
+        }
+        Err(error) => {
+            tracing::error!(path = %path.display(), %error, "Aftermath: the dump could not be written")
+        }
     }
     // SAFETY: the dump as handed over.
     match unsafe { lib.json(dump, size) } {
@@ -364,7 +391,9 @@ unsafe extern "C" fn on_dump(dump: *const c_void, size: u32, _user: *mut c_void)
             let path = path.with_extension("json");
             match std::fs::write(&path, text) {
                 Ok(()) => tracing::error!(path = %path.display(), "Aftermath: the dump decoded"),
-                Err(error) => tracing::error!(path = %path.display(), %error, "Aftermath: the decoded dump could not be written"),
+                Err(error) => {
+                    tracing::error!(path = %path.display(), %error, "Aftermath: the decoded dump could not be written")
+                }
             }
         }
         Err(why) => tracing::error!("Aftermath: the dump was not decoded: {why}"),
@@ -389,12 +418,17 @@ unsafe extern "C" fn on_debug_info(data: *const c_void, size: u32, _user: *mut c
     // SAFETY: the call as the header declares it, on the library's data.
     let result = unsafe { (lib.identifier)(API, data, size, &mut id) };
     if !ok(result) {
-        tracing::error!("Aftermath: a shader's debug information has no identifier: {}", said(result));
+        tracing::error!(
+            "Aftermath: a shader's debug information has no identifier: {}",
+            said(result)
+        );
         return;
     }
     // SAFETY: the library's data, valid for this call.
     let bytes = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), size as usize) };
-    let path = lib.folder.join(format!("shader-{:016x}-{:016x}.nvdbg", id[0], id[1]));
+    let path = lib
+        .folder
+        .join(format!("shader-{:016x}-{:016x}.nvdbg", id[0], id[1]));
     if let Err(error) = std::fs::write(&path, bytes) {
         tracing::error!(path = %path.display(), %error, "Aftermath: a shader's debug information could not be written");
     }

@@ -66,7 +66,10 @@ pub(crate) fn frame_cpu() -> FrameCpu {
 }
 
 fn method_name(t: u8, slot: u16) -> &'static str {
-    super::methods::METHODS.iter().find(|m| m.0 == t && m.1 == slot).map_or("?", |m| m.2)
+    super::methods::METHODS
+        .iter()
+        .find(|m| m.0 == t && m.1 == slot)
+        .map_or("?", |m| m.2)
 }
 
 /// What a play did.
@@ -118,7 +121,11 @@ impl Report {
             let _ = writeln!(s, "note x{n}: {what}");
         }
         for (kind, (n, bytes)) in &self.kinds {
-            let _ = writeln!(s, "stream {kind}: {n} records, {:.1} MB", *bytes as f64 / 1e6);
+            let _ = writeln!(
+                s,
+                "stream {kind}: {n} records, {:.1} MB",
+                *bytes as f64 / 1e6
+            );
         }
         s
     }
@@ -135,7 +142,10 @@ static REPORT: Mutex<Option<Report>> = Mutex::new(None);
 static FRAMES: AtomicU64 = AtomicU64::new(0);
 
 fn report<R>(f: impl FnOnce(&mut Report) -> R) -> R {
-    f(REPORT.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default())
+    f(REPORT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_default())
 }
 
 pub(crate) fn missing_object(run: u64) {
@@ -144,7 +154,10 @@ pub(crate) fn missing_object(run: u64) {
         r.missing_objects
     });
     if n <= 20 {
-        tracing::warn!(run = format_args!("{run:#x}"), "replay: an object of the run the player has not made");
+        tracing::warn!(
+            run = format_args!("{run:#x}"),
+            "replay: an object of the run the player has not made"
+        );
     }
 }
 
@@ -197,7 +210,10 @@ static FENCES: Mutex<BTreeMap<u64, u64>> = Mutex::new(BTreeMap::new());
 /// A fence the player made (the call that made it handed it out last).
 pub(crate) fn fence_made(ours: u64) {
     let run = LAST_HANDED.with(std::cell::Cell::get);
-    FENCES.lock().unwrap_or_else(|e| e.into_inner()).insert(run, ours);
+    FENCES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(run, ours);
 }
 
 /// An address the title names in a list (waits, writes, copies): one inside
@@ -216,7 +232,9 @@ pub(crate) fn address(run: u64) -> u64 {
 /// Commits `[at, at + len)` (reserved by the player before anything else,
 /// else reserved here): the run's address. Null if it can't be had.
 pub(crate) fn commit(at: usize, len: usize) -> *mut u8 {
-    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
+    };
     if len == 0 {
         return at as *mut u8;
     }
@@ -228,10 +246,19 @@ pub(crate) fn commit(at: usize, len: usize) -> *mut u8 {
             return at as *mut u8;
         }
         let base = at & !0xffff;
-        let p = VirtualAlloc(base as *const _, at + len - base, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        let p = VirtualAlloc(
+            base as *const _,
+            at + len - base,
+            MEM_RESERVE | MEM_COMMIT,
+            PAGE_READWRITE,
+        );
         if p.is_null() {
             note("an address of the run could not be had");
-            tracing::error!(at = format_args!("{at:#x}"), len, "replay: the run's address is taken in this process");
+            tracing::error!(
+                at = format_args!("{at:#x}"),
+                len,
+                "replay: the run's address is taken in this process"
+            );
             return std::ptr::null_mut();
         }
     }
@@ -249,7 +276,11 @@ pub fn play(dir: &std::path::Path, options: &Options) -> anyhow::Result<Report> 
     let started = std::time::Instant::now();
     let path = super::pack::stream_path(dir);
     let packed = super::pack::is_packed(&path);
-    let map = if packed { None } else { Some(Mapped::open(&path)?) };
+    let map = if packed {
+        None
+    } else {
+        Some(Mapped::open(&path)?)
+    };
     super::set_mode(super::Mode::Replay);
     commit_on_touch();
     *REPORT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Report::default());
@@ -259,7 +290,11 @@ pub fn play(dir: &std::path::Path, options: &Options) -> anyhow::Result<Report> 
         (Some(m), true) => trim_plan(&rec::records(m.bytes())?, options.window)?,
         (None, true) => trim_plan_packed(&path, options.window)?,
     };
-    let mut unpacker = if packed { Some(super::pack::Unpacker::open(&path, UNPACK_THREADS, false)?) } else { None };
+    let mut unpacker = if packed {
+        Some(super::pack::Unpacker::open(&path, UNPACK_THREADS, false)?)
+    } else {
+        None
+    };
     let mut pending: HashMap<u32, VecDeque<(usize, usize)>> = HashMap::new();
     let mut memory_bytes = 0u64;
     let mut side_buffers = super::side::Buffers::default();
@@ -283,7 +318,10 @@ pub fn play(dir: &std::path::Path, options: &Options) -> anyhow::Result<Report> 
                 }
             }
             (Some(bytes), _) => {
-                anyhow::ensure!(bytes.len() >= 8 && &bytes[..8] == rec::MAGIC, "not a replay capture stream");
+                anyhow::ensure!(
+                    bytes.len() >= 8 && &bytes[..8] == rec::MAGIC,
+                    "not a replay capture stream"
+                );
                 bytes
             }
             (None, Some(u)) => match u.next() {
@@ -296,9 +334,15 @@ pub fn play(dir: &std::path::Path, options: &Options) -> anyhow::Result<Report> 
             (None, None) => break,
         };
         let mut records = Vec::new();
-        rec::records_from(data, if packed || keep.passing() { 0 } else { 8 }, &mut records)?;
+        rec::records_from(
+            data,
+            if packed || keep.passing() { 0 } else { 8 },
+            &mut records,
+        )?;
         for r in &records {
-            let e = kind_counts.entry((r.table, if r.table == rec::T_EVENT { r.slot } else { 0 })).or_default();
+            let e = kind_counts
+                .entry((r.table, if r.table == rec::T_EVENT { r.slot } else { 0 }))
+                .or_default();
             e.0 += 1;
             e.1 += r.payload.len() as u64 + 4 + rec::HEADER as u64;
         }
@@ -317,8 +361,16 @@ pub fn play(dir: &std::path::Path, options: &Options) -> anyhow::Result<Report> 
                     }
                     s if s == Ev::Reserved as u16 => {
                         let (base, len): (u64, u64) = (rd.v(), rd.v());
-                        let (kind, flags, protect, placed): (u32, u64, u32, u8) = (rd.v(), rd.v(), rd.v(), rd.v());
-                        crate::regions::reserved(base as usize, len as usize, kind, flags, protect, placed != 0);
+                        let (kind, flags, protect, placed): (u32, u64, u32, u8) =
+                            (rd.v(), rd.v(), rd.v(), rd.v());
+                        crate::regions::reserved(
+                            base as usize,
+                            len as usize,
+                            kind,
+                            flags,
+                            protect,
+                            placed != 0,
+                        );
                     }
                     s if s == Ev::Remapped as u16 => {
                         let (at, len): (u64, u64) = (rd.v(), rd.v());
@@ -326,7 +378,10 @@ pub fn play(dir: &std::path::Path, options: &Options) -> anyhow::Result<Report> 
                     }
                     s if s == Ev::Block as u16 => {
                         let (at, len): (u64, u64) = (rd.v(), rd.v());
-                        pending.entry(r.thread).or_default().push_back((at as usize, len as usize));
+                        pending
+                            .entry(r.thread)
+                            .or_default()
+                            .push_back((at as usize, len as usize));
                     }
                     s if s == Ev::Memory as u16 => {
                         let started = std::time::Instant::now();
@@ -338,7 +393,9 @@ pub fn play(dir: &std::path::Path, options: &Options) -> anyhow::Result<Report> 
                             let p = commit(from as usize, part.len());
                             if !p.is_null() {
                                 // SAFETY: committed above, at the run's address.
-                                unsafe { std::ptr::copy_nonoverlapping(part.as_ptr(), p, part.len()) };
+                                unsafe {
+                                    std::ptr::copy_nonoverlapping(part.as_ptr(), p, part.len())
+                                };
                             }
                             translate_records(from, part.len() as u64);
                         }
@@ -360,14 +417,20 @@ pub fn play(dir: &std::path::Path, options: &Options) -> anyhow::Result<Report> 
                     s if s == Ev::Side as u16 => {
                         let started = std::time::Instant::now();
                         let blocks = pending.remove(&r.thread).unwrap_or_default();
-                        let (payload, buffers) = (Raw::of(r.payload), Raw(&raw mut side_buffers as usize));
+                        let (payload, buffers) =
+                            (Raw::of(r.payload), Raw(&raw mut side_buffers as usize));
                         let (result, left) = threads.run(r.thread, move || {
                             BLOCKS.with(|b| *b.borrow_mut() = blocks);
                             // SAFETY: the player waits for this job; the
                             // payload and the buffers outlive it.
                             let mut rd = Rd::new(unsafe { payload.slice() });
-                            let result = super::side::play(&mut rd, unsafe { &mut *(buffers.0 as *mut super::side::Buffers) });
-                            (result, BLOCKS.with(|b| std::mem::take(&mut *b.borrow_mut())).len())
+                            let result = super::side::play(&mut rd, unsafe {
+                                &mut *(buffers.0 as *mut super::side::Buffers)
+                            });
+                            (
+                                result,
+                                BLOCKS.with(|b| std::mem::take(&mut *b.borrow_mut())).len(),
+                            )
                         });
                         if let Err(why) = result {
                             report(|rep| {
@@ -423,7 +486,11 @@ pub fn play(dir: &std::path::Path, options: &Options) -> anyhow::Result<Report> 
             // counts are not the run's. Objects are kept to the end instead: a
             // release played early would free what a later call still names.
             if r.slot == 1 || r.slot == 2 {
-                report(|rep| *rep.notes.entry("references not played (objects kept)").or_default() += 1);
+                report(|rep| {
+                    *rep.notes
+                        .entry("references not played (objects kept)")
+                        .or_default() += 1
+                });
                 continue;
             }
             calls += 1;
@@ -439,7 +506,10 @@ pub fn play(dir: &std::path::Path, options: &Options) -> anyhow::Result<Report> 
                 // SAFETY: the player waits for this job; the payload outlives it.
                 let mut rd = Rd::new(unsafe { payload.slice() });
                 let result = super::methods::play(table, slot, &mut rd);
-                (result, BLOCKS.with(|b| std::mem::take(&mut *b.borrow_mut())).len())
+                (
+                    result,
+                    BLOCKS.with(|b| std::mem::take(&mut *b.borrow_mut())).len(),
+                )
             });
             let took = started.elapsed();
             frame_cpu_add(|c| {
@@ -470,15 +540,34 @@ pub fn play(dir: &std::path::Path, options: &Options) -> anyhow::Result<Report> 
             }
         }
     }
-    let mut out = REPORT.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+    let mut out = REPORT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+        .unwrap_or_default();
     out.records = count;
     out.calls = calls;
     out.frames = FRAMES.load(Ordering::Relaxed);
     out.memory_bytes = memory_bytes;
-    out.kinds = kind_counts.into_iter().map(|((t, slot), v)| (if t == rec::T_EVENT { format!("event {slot}") } else { format!("table {t}") }, v)).collect();
+    out.kinds = kind_counts
+        .into_iter()
+        .map(|((t, slot), v)| {
+            (
+                if t == rec::T_EVENT {
+                    format!("event {slot}")
+                } else {
+                    format!("table {t}")
+                },
+                v,
+            )
+        })
+        .collect();
     out.seconds = started.elapsed().as_secs_f64();
     if COMMITTED_ON_TOUCH.load(Ordering::Relaxed) > 0 {
-        out.notes.insert("title memory pages committed on first touch", COMMITTED_ON_TOUCH.load(Ordering::Relaxed));
+        out.notes.insert(
+            "title memory pages committed on first touch",
+            COMMITTED_ON_TOUCH.load(Ordering::Relaxed),
+        );
     }
     Ok(out)
 }
@@ -502,7 +591,11 @@ impl Loop {
     fn new(options: &Options) -> Loop {
         let on = options.loops > 0 && options.last_frame > options.first;
         if options.loops > 0 && !on {
-            tracing::warn!(first = options.first, last = options.last_frame, "replay: a loop needs `--frames a:b`; played once");
+            tracing::warn!(
+                first = options.first,
+                last = options.last_frame,
+                "replay: a loop needs `--frames a:b`; played once"
+            );
         }
         Loop {
             first: options.first,
@@ -537,7 +630,13 @@ impl Loop {
                 .map(|&ours| (ours, crate::fence::value(ours as This)))
                 .collect();
             super::bench::window_begins();
-            tracing::info!(first = self.first, end = self.end, loops = self.loops, fences = self.fences.len(), "replay: the loop's frames are kept as they play");
+            tracing::info!(
+                first = self.first,
+                end = self.end,
+                loops = self.loops,
+                fences = self.fences.len(),
+                "replay: the loop's frames are kept as they play"
+            );
         }
         let len = (rec::HEADER + r.payload.len()) as u32;
         out.reserve(4 + len as usize);
@@ -576,7 +675,12 @@ impl Loop {
         }
         FRAMES.store(self.first, Ordering::Relaxed);
         super::bench::pass_begins(self.first, self.passes);
-        tracing::info!(pass = self.passes, of = self.loops, ms = format_args!("{:.1}", started.elapsed().as_secs_f64() * 1e3), "replay: the loop plays its frames again");
+        tracing::info!(
+            pass = self.passes,
+            of = self.loops,
+            ms = format_args!("{:.1}", started.elapsed().as_secs_f64() * 1e3),
+            "replay: the loop plays its frames again"
+        );
         true
     }
 }
@@ -596,15 +700,29 @@ fn trim_plan_packed(path: &std::path::Path, index: u32) -> anyhow::Result<Skip> 
             kept.push((r.seq, r.thread, r.table, r.slot, r.payload.to_vec()));
         }
     }
-    let records: Vec<rec::Record<'_>> =
-        kept.iter().map(|(seq, thread, table, slot, payload)| rec::Record { seq: *seq, thread: *thread, table: *table, slot: *slot, payload }).collect();
+    let records: Vec<rec::Record<'_>> = kept
+        .iter()
+        .map(|(seq, thread, table, slot, payload)| rec::Record {
+            seq: *seq,
+            thread: *thread,
+            table: *table,
+            slot: *slot,
+            payload,
+        })
+        .collect();
     trim_plan(&records, index)
 }
 
 /// The records [`trim_plan`] looks at.
 fn trim_reads(r: &rec::Record<'_>) -> bool {
     (r.table == rec::T_EVENT && (r.slot == Ev::Window as u16 || r.slot == Ev::WindowEnd as u16))
-        || matches!((r.table, r.slot), (rec::T_QUEUE, 10 | 33) | (rec::T_NEWER_QUEUE, 10 | 35) | (rec::T_LIST, 10 | 137) | (rec::T_NEWER_LIST, 10 | 139))
+        || matches!(
+            (r.table, r.slot),
+            (rec::T_QUEUE, 10 | 33)
+                | (rec::T_NEWER_QUEUE, 10 | 35)
+                | (rec::T_LIST, 10 | 137)
+                | (rec::T_NEWER_LIST, 10 | 139)
+        )
 }
 
 /// Makes the player's device as the run's was made.
@@ -613,7 +731,10 @@ fn make_device(version: u32, newer: bool) -> anyhow::Result<This> {
     let iid = crate::device::creation_iid(newer);
     let mut out: This = std::ptr::null();
     let hr = crate::device::create(std::ptr::null(), params.as_ptr(), &iid, &mut out);
-    anyhow::ensure!(hr == 0 && !out.is_null(), "replay: the device could not be made ({hr:#x})");
+    anyhow::ensure!(
+        hr == 0 && !out.is_null(),
+        "replay: the device could not be made ({hr:#x})"
+    );
     Ok(out)
 }
 
@@ -647,23 +768,43 @@ impl Skip {
 /// before it.
 fn trim_plan(records: &[rec::Record<'_>], index: u32) -> anyhow::Result<Skip> {
     let window_index = |r: &rec::Record<'_>| {
-        (r.table == rec::T_EVENT && r.slot == Ev::Window as u16)
-            .then(|| if r.payload.len() >= 12 { u32::from_le_bytes(r.payload[8..12].try_into().unwrap_or_default()) } else { 0 })
+        (r.table == rec::T_EVENT && r.slot == Ev::Window as u16).then(|| {
+            if r.payload.len() >= 12 {
+                u32::from_le_bytes(r.payload[8..12].try_into().unwrap_or_default())
+            } else {
+                0
+            }
+        })
     };
     let window = records
         .iter()
         .find(|r| window_index(r) == Some(index))
         .map(|r| r.seq)
-        .ok_or_else(|| anyhow::anyhow!("replay: this capture has no window {index} (LARP_REPLAY_WINDOW); play it whole"))?;
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "replay: this capture has no window {index} (LARP_REPLAY_WINDOW); play it whole"
+            )
+        })?;
     let end = records
         .iter()
-        .find(|r| r.seq > window && r.table == rec::T_EVENT && r.slot == Ev::WindowEnd as u16 && r.payload.get(..4).is_some_and(|p| p == index.to_le_bytes()))
+        .find(|r| {
+            r.seq > window
+                && r.table == rec::T_EVENT
+                && r.slot == Ev::WindowEnd as u16
+                && r.payload.get(..4).is_some_and(|p| p == index.to_le_bytes())
+        })
         .map_or(u64::MAX, |r| r.seq);
     let execute = |r: &rec::Record<'_>| {
-        matches!((r.table, r.slot), (rec::T_QUEUE, 10 | 33) | (rec::T_NEWER_QUEUE, 10 | 35))
+        matches!(
+            (r.table, r.slot),
+            (rec::T_QUEUE, 10 | 33) | (rec::T_NEWER_QUEUE, 10 | 35)
+        )
     };
     let mut submitted = std::collections::HashSet::new();
-    for r in records.iter().filter(|r| r.seq >= window && r.seq < end && execute(r)) {
+    for r in records
+        .iter()
+        .filter(|r| r.seq >= window && r.seq < end && execute(r))
+    {
         let mut rd = Rd::new(r.payload);
         let _queue = rd.p();
         let _count: u32 = rd.v();
@@ -673,7 +814,12 @@ fn trim_plan(records: &[rec::Record<'_>], index: u32) -> anyhow::Result<Skip> {
             submitted.insert(unsafe { p.add(k * 8).cast::<u64>().read_unaligned() });
         }
     }
-    let reset = |r: &rec::Record<'_>| matches!((r.table, r.slot), (rec::T_LIST, 10 | 137) | (rec::T_NEWER_LIST, 10 | 139));
+    let reset = |r: &rec::Record<'_>| {
+        matches!(
+            (r.table, r.slot),
+            (rec::T_LIST, 10 | 137) | (rec::T_NEWER_LIST, 10 | 139)
+        )
+    };
     let mut lists = HashMap::new();
     for r in records.iter().filter(|r| r.seq < window && reset(r)) {
         let this = u64::from_le_bytes(r.payload[..8].try_into().unwrap_or_default());
@@ -695,20 +841,33 @@ struct Mapped {
 impl Mapped {
     fn open(path: &std::path::Path) -> anyhow::Result<Mapped> {
         use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_READ, MapViewOfFile, PAGE_READONLY};
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_READ, MapViewOfFile, PAGE_READONLY,
+        };
         let file = std::fs::File::open(path)?;
         let len = usize::try_from(file.metadata()?.len())?;
         anyhow::ensure!(len > 0, "{}: empty", path.display());
         // SAFETY: a mapping of a file we hold open, read-only.
         let view = unsafe {
-            let mapping = CreateFileMappingW(file.as_raw_handle(), std::ptr::null(), PAGE_READONLY, 0, 0, std::ptr::null());
+            let mapping = CreateFileMappingW(
+                file.as_raw_handle(),
+                std::ptr::null(),
+                PAGE_READONLY,
+                0,
+                0,
+                std::ptr::null(),
+            );
             anyhow::ensure!(!mapping.is_null(), "{}: no file mapping", path.display());
             let view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
             windows_sys::Win32::Foundation::CloseHandle(mapping);
             view.Value.cast::<u8>().cast_const()
         };
         anyhow::ensure!(!view.is_null(), "{}: not mapped", path.display());
-        Ok(Mapped { view, len, _file: file })
+        Ok(Mapped {
+            view,
+            len,
+            _file: file,
+        })
     }
 
     fn bytes(&self) -> &[u8] {
@@ -721,9 +880,11 @@ impl Drop for Mapped {
     fn drop(&mut self) {
         // SAFETY: the view `open` mapped.
         unsafe {
-            windows_sys::Win32::System::Memory::UnmapViewOfFile(windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS {
-                Value: self.view.cast_mut().cast(),
-            })
+            windows_sys::Win32::System::Memory::UnmapViewOfFile(
+                windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS {
+                    Value: self.view.cast_mut().cast(),
+                },
+            )
         };
     }
 }
@@ -734,20 +895,35 @@ impl Drop for Mapped {
 /// page) commits them on the spot, as the run's memory had them (zeroed).
 fn commit_on_touch() {
     use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, NTSTATUS};
-    use windows_sys::Win32::System::Diagnostics::Debug::{AddVectoredExceptionHandler, EXCEPTION_POINTERS};
-    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_READWRITE, VirtualAlloc, VirtualQuery};
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        AddVectoredExceptionHandler, EXCEPTION_POINTERS,
+    };
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_READWRITE, VirtualAlloc,
+        VirtualQuery,
+    };
     const CONTINUE_EXECUTION: i32 = -1;
     const CONTINUE_SEARCH: i32 = 0;
     unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
         // SAFETY: the system passes a live record.
         let record = unsafe { &*(*info).ExceptionRecord };
-        if record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION as NTSTATUS || record.NumberParameters < 2 {
+        if record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION as NTSTATUS
+            || record.NumberParameters < 2
+        {
             return CONTINUE_SEARCH;
         }
         let at = record.ExceptionInformation[1];
         let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         // SAFETY: a query of our own address space.
-        if unsafe { VirtualQuery(at as *const _, &mut m, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 || m.State != MEM_RESERVE {
+        if unsafe {
+            VirtualQuery(
+                at as *const _,
+                &mut m,
+                size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        } == 0
+            || m.State != MEM_RESERVE
+        {
             // SAFETY: the system's live context record.
             let rip = unsafe { (*(*info).ContextRecord).Rip };
             fault_report(at, rip as usize);
@@ -781,10 +957,17 @@ fn fault_report(at: usize, rip: usize) {
     let (seq, table, slot) = PLAYING.try_lock().map_or((0, 0, 0), |p| *p);
     let mut frames = [std::ptr::null_mut(); 48];
     // SAFETY: room for 48 frames.
-    let n = unsafe { RtlCaptureStackBackTrace(0, 48, frames.as_mut_ptr(), std::ptr::null_mut()) } as usize;
+    let n = unsafe { RtlCaptureStackBackTrace(0, 48, frames.as_mut_ptr(), std::ptr::null_mut()) }
+        as usize;
     let offsets: Vec<String> = std::iter::once(rip)
         .chain(frames[..n].iter().map(|&f| f as usize))
-        .map(|f| if f >= base && f - base < 0x1000_0000 { format!("+{:#x}", f - base) } else { format!("{f:#x}") })
+        .map(|f| {
+            if f >= base && f - base < 0x1000_0000 {
+                format!("+{:#x}", f - base)
+            } else {
+                format!("{f:#x}")
+            }
+        })
         .collect();
     eprintln!(
         "replay: fault reading/writing {at:#x} while playing record seq {seq} ({}); stack (larp_engine offsets): {}",
@@ -795,7 +978,10 @@ fn fault_report(at: usize, rip: usize) {
 }
 
 fn module_base() -> usize {
-    use windows_sys::Win32::System::LibraryLoader::{GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleHandleExW};
+    use windows_sys::Win32::System::LibraryLoader::{
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        GetModuleHandleExW,
+    };
     let mut module = std::ptr::null_mut();
     // SAFETY: an address inside this module.
     unsafe {
@@ -813,7 +999,9 @@ fn module_base() -> usize {
 static OURS: Mutex<BTreeMap<u64, u64>> = Mutex::new(BTreeMap::new());
 
 pub(crate) fn ours_alone(start: u64, len: u64) {
-    OURS.lock().unwrap_or_else(|e| e.into_inner()).insert(start, len);
+    OURS.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(start, len);
 }
 
 /// The parts of `[at, at + len)` outside [`OURS`].
@@ -853,7 +1041,11 @@ pub fn apply_run_settings(dir: &std::path::Path) -> anyhow::Result<Vec<String>> 
     use std::io::Read;
     let path = super::pack::stream_path(dir);
     let head = if super::pack::is_packed(&path) {
-        let first = super::pack::Unpacker::open(&path, 1, false)?.next().transpose()?.map(|b| b.to_vec()).unwrap_or_default();
+        let first = super::pack::Unpacker::open(&path, 1, false)?
+            .next()
+            .transpose()?
+            .map(|b| b.to_vec())
+            .unwrap_or_default();
         [rec::MAGIC.as_slice(), &first].concat()
     } else {
         let mut head = vec![0u8; 1 << 20];
@@ -861,16 +1053,30 @@ pub fn apply_run_settings(dir: &std::path::Path) -> anyhow::Result<Vec<String>> 
         head.truncate(n);
         head
     };
-    anyhow::ensure!(head.len() >= 8 && &head[..8] == rec::MAGIC, "not a replay capture stream");
+    anyhow::ensure!(
+        head.len() >= 8 && &head[..8] == rec::MAGIC,
+        "not a replay capture stream"
+    );
     let len = u32::from_le_bytes(head[8..12].try_into()?) as usize;
-    let body = head.get(12..12 + len).ok_or_else(|| anyhow::anyhow!("first record cut short"))?;
-    anyhow::ensure!(body[12] == rec::T_EVENT && u16::from_le_bytes([body[13], body[14]]) == Ev::Meta as u16, "the first record is not the capture's facts");
+    let body = head
+        .get(12..12 + len)
+        .ok_or_else(|| anyhow::anyhow!("first record cut short"))?;
+    anyhow::ensure!(
+        body[12] == rec::T_EVENT && u16::from_le_bytes([body[13], body[14]]) == Ev::Meta as u16,
+        "the first record is not the capture's facts"
+    );
     let text = String::from_utf8_lossy(&body[rec::HEADER..]).into_owned();
     let mut applied = Vec::new();
     for line in text.lines() {
-        let Some((k, v)) = line.split_once('=') else { continue };
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
         match k {
-            "console" => crate::console::set(if v == "1" { crate::console::Console::SeriesS } else { crate::console::Console::SeriesX }),
+            "console" => crate::console::set(if v == "1" {
+                crate::console::Console::SeriesS
+            } else {
+                crate::console::Console::SeriesX
+            }),
             "card_budget" => crate::cardmem::ask(v.parse::<u64>().ok().filter(|&b| b != 0)),
             _ => {
                 if let Some(var) = k.strip_prefix("env.")
@@ -908,11 +1114,21 @@ pub(crate) fn record_made(run: [u32; 3], ours: [u32; 3]) {
         return;
     }
     note("a view's record names another entry than the run's (translated)");
-    RECORDS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().entries.insert((run[1], run[2]), (ours[1], ours[2]));
+    RECORDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_default()
+        .entries
+        .insert((run[1], run[2]), (ours[1], ours[2]));
 }
 
 pub(crate) fn record_heap(start: u64, len: u64, stride: u64) {
-    RECORDS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().heaps.insert(start, (len, stride));
+    RECORDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_default()
+        .heaps
+        .insert(start, (len, stride));
 }
 
 /// The run's bytes just written at `[at, at + len)`: records there name
@@ -1008,7 +1224,11 @@ fn wait_for(flag: &std::sync::atomic::AtomicBool) {
 }
 
 impl RunThreads {
-    fn run<R: Send + 'static>(&mut self, thread: u32, job: impl FnOnce() -> R + Send + 'static) -> R {
+    fn run<R: Send + 'static>(
+        &mut self,
+        thread: u32,
+        job: impl FnOnce() -> R + Send + 'static,
+    ) -> R {
         let hand = self
             .map
             .entry(thread)
@@ -1056,7 +1276,10 @@ impl RunThreads {
             w.unpark();
         }
         wait_for(&hand.done);
-        out.lock().unwrap_or_else(|e| e.into_inner()).take().expect("replay: a call gave nothing back")
+        out.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .expect("replay: a call gave nothing back")
     }
 }
 

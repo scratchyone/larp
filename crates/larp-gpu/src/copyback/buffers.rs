@@ -111,7 +111,15 @@ const CASES: usize = 5;
 impl Case {
     /// The case of its number (`crate::replay`'s record of an ask).
     pub(crate) fn from_u8(n: u8) -> Option<Case> {
-        [Case::RegionMap, Case::QueryTarget, Case::WaterTarget, Case::Item, Case::ReadMap].into_iter().find(|c| *c as u8 == n)
+        [
+            Case::RegionMap,
+            Case::QueryTarget,
+            Case::WaterTarget,
+            Case::Item,
+            Case::ReadMap,
+        ]
+        .into_iter()
+        .find(|c| *c as u8 == n)
     }
 }
 
@@ -132,14 +140,20 @@ impl Block {
     /// must find no memory ([`release`]).
     fn make(size: u64) -> Option<Block> {
         let host = crate::host::host()?;
-        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_READBACK,
+            ..Default::default()
+        };
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
             Width: size.max(1),
             Height: 1,
             DepthOrArraySize: 1,
             MipLevels: 1,
-            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
             Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
             ..Default::default()
         };
@@ -173,7 +187,11 @@ impl Block {
         crate::hostmem::committed(crate::hostmem::Pool::ReadBack, &heap, &buffer);
         add(MADE, 1);
         add(MADE_BYTES, size);
-        Some(Block { buffer, data: data as usize, size })
+        Some(Block {
+            buffer,
+            data: data as usize,
+            size,
+        })
     }
 }
 
@@ -340,7 +358,11 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
     // SAFETY: a live texture.
     let d = unsafe { copy.texture.GetDesc() };
     let parts = u32::from(d.MipLevels).max(1)
-        * if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(d.DepthOrArraySize).max(1) };
+        * if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+            1
+        } else {
+            u32::from(d.DepthOrArraySize).max(1)
+        };
     if parts > 1 {
         add(MORE_PARTS + case as usize, 1);
         once_by!(
@@ -373,14 +395,19 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
     // Every row whole, the last's padding included: a reader may read the
     // last row at the row pitch.
     let total = total.max(
-        u64::from(footprint.Footprint.RowPitch) * u64::from(rows) * u64::from(footprint.Footprint.Depth.max(1)),
+        u64::from(footprint.Footprint.RowPitch)
+            * u64::from(rows)
+            * u64::from(footprint.Footprint.Depth.max(1)),
     );
     // The readers find texels in the console's plain layout, rows at its
     // pitch of level 0: the buffer's rows must be at the same.
     let console = crate::resource::texture_layout(&desc).and_then(|texture| {
         let plane = texture.planes.first()?;
         let mip = plane.layout.mips.first()?;
-        Some((plane.layout.desc.swizzle.0 == 0, u64::from(mip.pitch) * u64::from(plane.layout.desc.element_bytes)))
+        Some((
+            plane.layout.desc.swizzle.0 == 0,
+            u64::from(mip.pitch) * u64::from(plane.layout.desc.element_bytes),
+        ))
     });
     if console != Some((true, u64::from(footprint.Footprint.RowPitch))) {
         add(PITCH_DIFFERS + case as usize, 1);
@@ -413,7 +440,11 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
             // Asked for on two threads at once: the first made stands.
             let data = other.data;
             drop(kepts);
-            release(Block { buffer: k.buffer.clone(), data: k.data, size: k.size });
+            release(Block {
+                buffer: k.buffer.clone(),
+                data: k.data,
+                size: k.size,
+            });
             return Ok(data);
         }
         kepts.by_resource.insert(resource, k.clone());
@@ -451,7 +482,11 @@ pub(crate) fn forget(resource: usize) {
         kepts.first.retain(|(f, _)| !Arc::ptr_eq(f, &k));
         k
     };
-    release(Block { buffer: k.buffer.clone(), data: k.data, size: k.size });
+    release(Block {
+        buffer: k.buffer.clone(),
+        data: k.data,
+        size: k.size,
+    });
 }
 
 /// The buffers to copy behind a submission of `runs`: of each texture the
@@ -512,12 +547,16 @@ pub(super) fn record(list: &ID3D12GraphicsCommandList, work: &[(Arc<Kept>, Arc<H
             let dst = D3D12_TEXTURE_COPY_LOCATION {
                 pResource: std::mem::transmute_copy(&k.buffer),
                 Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: k.footprint },
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: k.footprint,
+                },
             };
             let src = D3D12_TEXTURE_COPY_LOCATION {
                 pResource: std::mem::transmute_copy(&copy.texture),
                 Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    SubresourceIndex: 0,
+                },
             };
             list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
         }
@@ -529,7 +568,10 @@ pub(super) fn sent(work: &[(Arc<Kept>, Arc<HostTexture>)], frame: u64) {
     for (k, _) in work {
         add(COPIES_BY + k.case as usize, 1);
         add(COPY_BYTES_BY + k.case as usize, k.size);
-        k.in_air.lock().unwrap_or_else(|e| e.into_inner()).push_back(frame);
+        k.in_air
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back(frame);
     }
 }
 
@@ -539,7 +581,9 @@ pub(super) fn not_recorded(work: &[(Arc<Kept>, Arc<HostTexture>)]) {
     add(NOT_RECORDED, work.len() as u64);
     let mut kepts = kept_mut();
     for (k, copy) in work {
-        if kepts.by_resource.values().any(|live| Arc::ptr_eq(live, k)) && !kepts.first.iter().any(|(f, _)| Arc::ptr_eq(f, k)) {
+        if kepts.by_resource.values().any(|live| Arc::ptr_eq(live, k))
+            && !kepts.first.iter().any(|(f, _)| Arc::ptr_eq(f, k))
+        {
             kepts.first.push((k.clone(), copy.clone()));
         }
     }
@@ -548,7 +592,10 @@ pub(super) fn not_recorded(work: &[(Arc<Kept>, Arc<HostTexture>)]) {
 /// A copy sent in `frame` has run (its submission's lists have): counted,
 /// nothing else to do.
 pub(super) fn ran(k: &Kept, frame: u64) {
-    k.in_air.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+    k.in_air
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pop_front();
     k.ran_sent.store(frame + 1, Relaxed);
     let waited = crate::frame::current().saturating_sub(frame);
     add(RAN, 1);
@@ -584,46 +631,94 @@ pub fn card_written(resource: usize) -> bool {
 /// ([`card_written`]) of the title's level `level` and slice `slice`,
 /// rows at the item's pitch `pitch`, at least `size` bytes: its address.
 /// `Err` says why there is none.
-pub fn item_block(resource: usize, level: u32, slice: u32, pitch: u32, size: u32) -> Result<usize, &'static str> {
+pub fn item_block(
+    resource: usize,
+    level: u32,
+    slice: u32,
+    pitch: u32,
+    size: u32,
+) -> Result<usize, &'static str> {
     let got = item_block_now(resource, level, slice, pitch, size);
     // (a capture records it: the player makes its own block and maps the run's address to it)
-    crate::replay::side::item_block(resource, level, slice, pitch, size, got.map_or(0, |a| a as u64));
+    crate::replay::side::item_block(
+        resource,
+        level,
+        slice,
+        pitch,
+        size,
+        got.map_or(0, |a| a as u64),
+    );
     got
 }
 
-fn item_block_now(resource: usize, level: u32, slice: u32, pitch: u32, size: u32) -> Result<usize, &'static str> {
+fn item_block_now(
+    resource: usize,
+    level: u32,
+    slice: u32,
+    pitch: u32,
+    size: u32,
+) -> Result<usize, &'static str> {
     let this = resource as crate::object::This;
     let copy = crate::resource::host_copy(this).ok_or("no host copy of the texture")?;
     let host = crate::host::host().ok_or("no host")?;
     // SAFETY: a live texture.
     let d = unsafe { copy.texture.GetDesc() };
     let mips = u32::from(d.MipLevels).max(1);
-    let subresource =
-        if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { level } else { level + slice * mips };
+    let subresource = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+        level
+    } else {
+        level + slice * mips
+    };
     let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
     let mut rows = 0u32;
     // SAFETY: outputs for one subresource.
     unsafe {
-        host.device.GetCopyableFootprints(&d, subresource, 1, 0, Some(&raw mut footprint), Some(&raw mut rows), None, None)
+        host.device.GetCopyableFootprints(
+            &d,
+            subresource,
+            1,
+            0,
+            Some(&raw mut footprint),
+            Some(&raw mut rows),
+            None,
+            None,
+        )
     };
     if footprint.Footprint.RowPitch == 0 || rows == 0 {
         return Err("no copyable footprint of the item's level");
     }
     // Rows in order at the item's pitch, which its getter reads with; a
     // pitch the host's copy cannot write is said, and the host's taken.
-    if pitch >= footprint.Footprint.RowPitch && pitch.is_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT) {
+    if pitch >= footprint.Footprint.RowPitch
+        && pitch.is_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT)
+    {
         footprint.Footprint.RowPitch = pitch;
     } else {
         add(ITEM_PITCH, 1);
-        once!(pitch, host = footprint.Footprint.RowPitch, "a readback item's row pitch is not one the host's copy can write: its block's rows are at the host's");
+        once!(
+            pitch,
+            host = footprint.Footprint.RowPitch,
+            "a readback item's row pitch is not one the host's copy can write: its block's rows are at the host's"
+        );
     }
-    let bytes = u64::from(footprint.Footprint.RowPitch) * u64::from(rows) * u64::from(footprint.Footprint.Depth.max(1));
+    let bytes = u64::from(footprint.Footprint.RowPitch)
+        * u64::from(rows)
+        * u64::from(footprint.Footprint.Depth.max(1));
     let block = Block::make(bytes.max(u64::from(size))).ok_or("no read-back buffer")?;
     let data = block.data;
     add(MADE_BY + Case::Item as usize, 1);
     add(MADE_BYTES_BY + Case::Item as usize, block.size);
     add(ITEMS, 1);
-    kept_mut().items.insert(data, ItemBlock { block, resource, subresource, footprint, rows });
+    kept_mut().items.insert(
+        data,
+        ItemBlock {
+            block,
+            resource,
+            subresource,
+            footprint,
+            rows,
+        },
+    );
     Ok(data)
 }
 
@@ -640,18 +735,37 @@ pub fn item_copy(list: usize, block: usize) -> bool {
 }
 
 fn item_copy_now(list: usize, block: usize) -> bool {
-    let found =
-        kept().items.get(&block).map(|b| (b.block.buffer.clone(), b.resource, b.subresource, b.footprint, b.rows));
+    let found = kept().items.get(&block).map(|b| {
+        (
+            b.block.buffer.clone(),
+            b.resource,
+            b.subresource,
+            b.footprint,
+            b.rows,
+        )
+    });
     let Some((buffer, resource, subresource, footprint, rows)) = found else {
         return false;
     };
-    if crate::list::copy_into_block(list as crate::object::This, resource as crate::object::This, subresource, &buffer, footprint) {
+    if crate::list::copy_into_block(
+        list as crate::object::This,
+        resource as crate::object::This,
+        subresource,
+        &buffer,
+        footprint,
+    ) {
         add(ITEM_COPIES, 1);
         add(COPIES_BY + Case::Item as usize, 1);
-        add(COPY_BYTES_BY + Case::Item as usize, u64::from(footprint.Footprint.RowPitch) * u64::from(rows));
+        add(
+            COPY_BYTES_BY + Case::Item as usize,
+            u64::from(footprint.Footprint.RowPitch) * u64::from(rows),
+        );
     } else {
         add(ITEM_NOT_COPIED, 1);
-        once!(resource, "a readback item's copy into its block was not recorded");
+        once!(
+            resource,
+            "a readback item's copy into its block was not recorded"
+        );
     }
     true
 }
@@ -699,7 +813,12 @@ pub(super) fn judge_read(address: usize) {
     if k.ran_sent.load(Relaxed) == 0 {
         add(READ_BEFORE_ANY + case, 1);
     }
-    let oldest = k.in_air.lock().unwrap_or_else(|e| e.into_inner()).front().copied();
+    let oldest = k
+        .in_air
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .front()
+        .copied();
     if oldest.is_some_and(|sent| frame >= sent + 2) {
         add(READ_LATE + case, 1);
     }
@@ -786,7 +905,11 @@ pub(super) fn report(frames: f64) {
         per(FIRST_COPIES),
         per(NOT_RECORDED),
         per(RAN),
-        if ran > 0 { d[LATENCY_FRAMES] as f64 / ran as f64 } else { 0.0 },
+        if ran > 0 {
+            d[LATENCY_FRAMES] as f64 / ran as f64
+        } else {
+            0.0
+        },
         ever[LATENCY_MOST],
         ever[ITEMS],
         ever[ITEM_COPIES],

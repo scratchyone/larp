@@ -80,7 +80,9 @@ pub fn backend_streamline() -> bool {
     *ON.get_or_init(|| {
         let on = asks_streamline(std::env::var_os("LARP_FG_BACKEND").as_deref());
         if on {
-            tracing::info!("frame generation: Streamline backend asked for (LARP_FG_BACKEND=streamline)");
+            tracing::info!(
+                "frame generation: Streamline backend asked for (LARP_FG_BACKEND=streamline)"
+            );
         }
         on || PREFERRED.load(Acquire)
     })
@@ -192,7 +194,11 @@ pub(crate) fn reflex_ready() -> bool {
 pub(crate) fn buffers() -> u32 {
     static N: OnceLock<u32> = OnceLock::new();
     *N.get_or_init(|| {
-        std::env::var("LARP_SL_BUFFERS").ok().and_then(|v| v.trim().parse::<u32>().ok()).filter(|n| (2..=8).contains(n)).unwrap_or(4)
+        std::env::var("LARP_SL_BUFFERS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .filter(|n| (2..=8).contains(n))
+            .unwrap_or(4)
     })
 }
 
@@ -202,13 +208,18 @@ pub fn dir() -> Option<PathBuf> {
     if let Some(v) = std::env::var_os("LARP_STREAMLINE_DIR").filter(|v| !v.is_empty()) {
         return Some(PathBuf::from(v));
     }
-    usual_dirs().into_iter().find(|d| d.join(INTERPOSER).is_file())
+    usual_dirs()
+        .into_iter()
+        .find(|d| d.join(INTERPOSER).is_file())
 }
 
 /// The usual places of Streamline's folder, in the order they are tried.
 fn usual_dirs() -> Vec<PathBuf> {
     let mut candidates = Vec::new();
-    if let Some(exe_dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)) {
+    if let Some(exe_dir) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+    {
         candidates.push(exe_dir.join("streamline"));
         candidates.push(exe_dir.join("dlss"));
     }
@@ -220,7 +231,12 @@ fn usual_dirs() -> Vec<PathBuf> {
 
 /// What Streamline loads from its folder for frame generation, besides the
 /// interposer: the plugins of the features [`init`] asks for.
-const PLUGINS: [&str; 4] = ["sl.common.dll", "sl.dlss_g.dll", "sl.reflex.dll", "sl.pcl.dll"];
+const PLUGINS: [&str; 4] = [
+    "sl.common.dll",
+    "sl.dlss_g.dll",
+    "sl.reflex.dll",
+    "sl.pcl.dll",
+];
 
 /// A file of Streamline's that is not there, and the folders it was looked
 /// for in.
@@ -239,10 +255,16 @@ pub fn find_runtime() -> Result<PathBuf, MissingFile> {
             Some(v) => vec![PathBuf::from(v)],
             None => usual_dirs(),
         };
-        return Err(MissingFile { file: INTERPOSER, searched });
+        return Err(MissingFile {
+            file: INTERPOSER,
+            searched,
+        });
     };
     match PLUGINS.iter().find(|file| !dir.join(file).is_file()) {
-        Some(&file) => Err(MissingFile { file, searched: vec![dir] }),
+        Some(&file) => Err(MissingFile {
+            file,
+            searched: vec![dir],
+        }),
         None => Ok(dir),
     }
 }
@@ -276,24 +298,34 @@ fn load_and_init() -> Result<(), String> {
         return Err(format!("no {INTERPOSER} in {}", dir.display()));
     }
     if std::env::var("LARP_STREAMLINE_VERIFY").is_ok_and(|v| v.trim() == "0") {
-        tracing::warn!("Streamline: the interposer's signature is not checked (LARP_STREAMLINE_VERIFY=0)");
+        tracing::warn!(
+            "Streamline: the interposer's signature is not checked (LARP_STREAMLINE_VERIFY=0)"
+        );
     } else {
         verify_signature(&path)?;
     }
     let loaded = load(&path)?;
     let _ = SL.set(loaded);
     let sl = SL.get().ok_or("Streamline was loaded twice")?;
-    let dlss_dir = crate::dlss::model_folder().map(PathBuf::from).filter(|d| d.is_dir());
+    let dlss_dir = crate::dlss::model_folder()
+        .map(PathBuf::from)
+        .filter(|d| d.is_dir());
     let search_dirs = plugin_search_paths(&dir, dlss_dir.as_deref());
     let wide_dirs: Vec<Vec<u16>> = search_dirs.iter().map(|p| wide(p)).collect();
     let paths: Vec<*const u16> = wide_dirs.iter().map(|w| w.as_ptr()).collect();
-    let log_dir = std::env::var_os("LARP_STREAMLINE_LOG").filter(|v| !v.is_empty() && v != "0").map(PathBuf::from);
+    let log_dir = std::env::var_os("LARP_STREAMLINE_LOG")
+        .filter(|v| !v.is_empty() && v != "0")
+        .map(PathBuf::from);
     let log_wide = log_dir.as_deref().map(wide);
     let features = [abi::FEATURE_DLSS_G, abi::FEATURE_REFLEX, abi::FEATURE_PCL];
     let preferences = abi::Preferences {
         base: abi::BaseStructure::new(abi::PREFERENCES, 1),
         show_console: false,
-        log_level: if log_dir.is_some() { abi::LOG_VERBOSE } else { abi::LOG_DEFAULT },
+        log_level: if log_dir.is_some() {
+            abi::LOG_VERBOSE
+        } else {
+            abi::LOG_DEFAULT
+        },
         paths_to_plugins: paths.as_ptr(),
         num_paths_to_plugins: paths.len() as u32,
         path_to_logs_and_data: log_wide.as_ref().map_or(std::ptr::null(), |w| w.as_ptr()),
@@ -317,7 +349,10 @@ fn load_and_init() -> Result<(), String> {
     // SAFETY: a filled preferences structure; the library copies what it keeps.
     let code = unsafe { (sl.init)(&preferences, abi::SDK_VERSION) };
     if code != 0 {
-        return Err(format!("slInit failed: {} ({code})", abi::result_name(code)));
+        return Err(format!(
+            "slInit failed: {} ({code})",
+            abi::result_name(code)
+        ));
     }
     let adapter = default_adapter();
     let luid = adapter.as_ref().map(|a| a.1);
@@ -336,10 +371,17 @@ fn load_and_init() -> Result<(), String> {
         let code = unsafe { (sl.is_feature_supported)(feature, &info) };
         let needs = requirements(sl, feature);
         if code == abi::RESULT_OK {
-            tracing::info!(requirements = needs, "Streamline: {name} is supported on this GPU");
+            tracing::info!(
+                requirements = needs,
+                "Streamline: {name} is supported on this GPU"
+            );
             true
         } else {
-            tracing::warn!(requirements = needs, "Streamline: {name} is not supported here: {} ({code})", abi::result_name(code));
+            tracing::warn!(
+                requirements = needs,
+                "Streamline: {name} is not supported here: {} ({code})",
+                abi::result_name(code)
+            );
             false
         }
     };
@@ -353,7 +395,9 @@ fn load_and_init() -> Result<(), String> {
         "Streamline loaded (manual hooking, no downloads)"
     );
     if !(framegen && reflex) {
-        return Err("DLSS Frame Generation or Reflex is not supported on this adapter (see above)".into());
+        return Err(
+            "DLSS Frame Generation or Reflex is not supported on this adapter (see above)".into(),
+        );
     }
     SUPPORTED.store(true, Release);
     Ok(())
@@ -373,8 +417,16 @@ fn requirements(sl: &Sl, feature: u32) -> String {
         r.os_version_required,
         r.driver_version_detected,
         r.driver_version_required,
-        if r.flags & abi::REQUIRES_HARDWARE_SCHEDULING != 0 { ", hardware GPU scheduling" } else { "" },
-        if r.flags & abi::REQUIRES_VSYNC_OFF != 0 { ", v-sync off" } else { "" },
+        if r.flags & abi::REQUIRES_HARDWARE_SCHEDULING != 0 {
+            ", hardware GPU scheduling"
+        } else {
+            ""
+        },
+        if r.flags & abi::REQUIRES_VSYNC_OFF != 0 {
+            ", v-sync off"
+        } else {
+            ""
+        },
     )
 }
 
@@ -406,8 +458,15 @@ fn default_adapter() -> Option<(String, windows::Win32::Foundation::LUID)> {
                 .GetDesc1()
                 .ok()?,
         };
-        let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
-        Some((String::from_utf16_lossy(&desc.Description[..len]), desc.AdapterLuid))
+        let len = desc
+            .Description
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(desc.Description.len());
+        Some((
+            String::from_utf16_lossy(&desc.Description[..len]),
+            desc.AdapterLuid,
+        ))
     }
 }
 
@@ -461,7 +520,8 @@ fn wide(path: &Path) -> Vec<u16> {
 /// init to fail with `0xBAD00004` (`FeatureNotFound`) unless `nvngx_dlss.dll`
 /// is duplicated into `<exe>\streamline` (issue #1080).
 fn plugin_search_paths(streamline_dir: &Path, dlss_dir: Option<&Path>) -> Vec<PathBuf> {
-    let primary = std::path::absolute(streamline_dir).unwrap_or_else(|_| streamline_dir.to_path_buf());
+    let primary =
+        std::path::absolute(streamline_dir).unwrap_or_else(|_| streamline_dir.to_path_buf());
     let mut dirs = vec![primary.clone()];
     if let Some(dlss) = dlss_dir {
         let secondary = std::path::absolute(dlss).unwrap_or_else(|_| dlss.to_path_buf());
@@ -524,15 +584,24 @@ fn verify_signature(path: &Path) -> Result<(), String> {
 
 fn load(path: &Path) -> Result<Sl, String> {
     use windows_sys::Win32::System::LibraryLoader::{
-        GetProcAddress, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+        GetProcAddress, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
+        LoadLibraryExW,
     };
     let file = wide(path);
     // Its own folder and System32 only, never the current folder.
     // SAFETY: a NUL-terminated full path.
-    let module =
-        unsafe { LoadLibraryExW(file.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32) };
+    let module = unsafe {
+        LoadLibraryExW(
+            file.as_ptr(),
+            std::ptr::null_mut(),
+            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
+        )
+    };
     if module.is_null() {
-        return Err(format!("{INTERPOSER} did not load ({})", std::io::Error::last_os_error()));
+        return Err(format!(
+            "{INTERPOSER} did not load ({})",
+            std::io::Error::last_os_error()
+        ));
     }
     let library = Library(module);
     let find = |name: &CStr| {
@@ -659,7 +728,10 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
     // SAFETY: the native device.
     let code = unsafe { (sl.set_d3d_device)(device.as_raw()) };
     if code != 0 {
-        tracing::warn!("Streamline: slSetD3DDevice failed: {} ({code}); frame generation through it stays off", abi::result_name(code));
+        tracing::warn!(
+            "Streamline: slSetD3DDevice failed: {} ({code}); frame generation through it stays off",
+            abi::result_name(code)
+        );
         return None;
     }
     let function = |feature: u32, name: &CStr| -> Option<*mut c_void> {
@@ -667,7 +739,11 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
         // SAFETY: a NUL-terminated name and an out pointer.
         let code = unsafe { (sl.get_feature_function)(feature, name.as_ptr(), &mut f) };
         if code != 0 || f.is_null() {
-            tracing::warn!("Streamline: no {} ({}, {code})", name.to_string_lossy(), abi::result_name(code));
+            tracing::warn!(
+                "Streamline: no {} ({}, {code})",
+                name.to_string_lossy(),
+                abi::result_name(code)
+            );
             return None;
         }
         Some(f)
@@ -679,22 +755,43 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
         };
     }
     let functions = Functions {
-        dlssg_set_options: f!(abi::FEATURE_DLSS_G, c"slDLSSGSetOptions", abi::SlDlssgSetOptions),
-        dlssg_get_state: f!(abi::FEATURE_DLSS_G, c"slDLSSGGetState", abi::SlDlssgGetState),
-        reflex_set_options: f!(abi::FEATURE_REFLEX, c"slReflexSetOptions", abi::SlReflexSetOptions),
+        dlssg_set_options: f!(
+            abi::FEATURE_DLSS_G,
+            c"slDLSSGSetOptions",
+            abi::SlDlssgSetOptions
+        ),
+        dlssg_get_state: f!(
+            abi::FEATURE_DLSS_G,
+            c"slDLSSGGetState",
+            abi::SlDlssgGetState
+        ),
+        reflex_set_options: f!(
+            abi::FEATURE_REFLEX,
+            c"slReflexSetOptions",
+            abi::SlReflexSetOptions
+        ),
         reflex_sleep: f!(abi::FEATURE_REFLEX, c"slReflexSleep", abi::SlReflexSleep),
         pcl_set_marker: f!(abi::FEATURE_PCL, c"slPCLSetMarker", abi::SlPclSetMarker),
     };
     log_version(sl, abi::FEATURE_DLSS_G, "DLSS Frame Generation");
     log_version(sl, abi::FEATURE_REFLEX, "Reflex");
-    let reflex = functions.reflex_set_options.is_some() && functions.reflex_sleep.is_some() && functions.pcl_set_marker.is_some();
-    let have = reflex && functions.dlssg_set_options.is_some() && functions.dlssg_get_state.is_some();
+    let reflex = functions.reflex_set_options.is_some()
+        && functions.reflex_sleep.is_some()
+        && functions.pcl_set_marker.is_some();
+    let have =
+        reflex && functions.dlssg_set_options.is_some() && functions.dlssg_get_state.is_some();
     let _ = FUNCTIONS.set(functions);
     REFLEX_READY.store(reflex, Release);
-    let queue = if have { proxied_queue(sl, device) } else { None };
+    let queue = if have {
+        proxied_queue(sl, device)
+    } else {
+        None
+    };
     FG_READY.store(queue.is_some(), Release);
     if queue.is_none() {
-        tracing::warn!("Streamline: DLSS Frame Generation stays off: the device hand-over did not complete");
+        tracing::warn!(
+            "Streamline: DLSS Frame Generation stays off: the device hand-over did not complete"
+        );
     }
     queue
 }
@@ -705,12 +802,18 @@ fn proxied_queue(sl: &Sl, device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
     // that holds its own reference to the device.
     let code = unsafe { (sl.upgrade_interface)(&mut raw) };
     if code != 0 || raw.is_null() || raw == device.as_raw() {
-        tracing::warn!("Streamline: the device was not upgraded: {} ({code})", abi::result_name(code));
+        tracing::warn!(
+            "Streamline: the device was not upgraded: {} ({code})",
+            abi::result_name(code)
+        );
         return None;
     }
     // SAFETY: the proxy's one reference, now ours.
     let proxy_device = unsafe { ID3D12Device::from_raw(raw) };
-    let desc = D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() };
+    let desc = D3D12_COMMAND_QUEUE_DESC {
+        Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+        ..Default::default()
+    };
     // SAFETY: plain queue creation through the proxy.
     let proxy_queue: ID3D12CommandQueue = match unsafe { proxy_device.CreateCommandQueue(&desc) } {
         Ok(q) => q,
@@ -723,19 +826,29 @@ fn proxied_queue(sl: &Sl, device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
     // SAFETY: a proxy queue; the native one comes back with a reference.
     let code = unsafe { (sl.get_native_interface)(proxy_queue.as_raw(), &mut native) };
     if code != 0 || native.is_null() {
-        tracing::warn!("Streamline: no native queue behind the proxy: {} ({code})", abi::result_name(code));
+        tracing::warn!(
+            "Streamline: no native queue behind the proxy: {} ({code})",
+            abi::result_name(code)
+        );
         return None;
     }
     // SAFETY: the reference slGetNativeInterface added.
     let native = unsafe { ID3D12CommandQueue::from_raw(native) };
-    tracing::info!("Streamline: the direct queue was made through the device proxy (frame generation)");
-    let _ = PROXIES.set(Proxies { _device: proxy_device, queue: proxy_queue });
+    tracing::info!(
+        "Streamline: the direct queue was made through the device proxy (frame generation)"
+    );
+    let _ = PROXIES.set(Proxies {
+        _device: proxy_device,
+        queue: proxy_queue,
+    });
     Some(native)
 }
 
 /// Streamline's proxy of `factory` and its proxy of the direct queue, for
 /// the swap chain; `None` where frame generation through it is not ready.
-pub(crate) fn swap_chain_factory(factory: &IDXGIFactory2) -> Option<(IDXGIFactory2, ID3D12CommandQueue)> {
+pub(crate) fn swap_chain_factory(
+    factory: &IDXGIFactory2,
+) -> Option<(IDXGIFactory2, ID3D12CommandQueue)> {
     if !FG_READY.load(Acquire) {
         return None;
     }
@@ -745,7 +858,10 @@ pub(crate) fn swap_chain_factory(factory: &IDXGIFactory2) -> Option<(IDXGIFactor
     // SAFETY: as for the device: a new proxy with its own reference.
     let code = unsafe { (sl.upgrade_interface)(&mut raw) };
     if code != 0 || raw.is_null() || raw == factory.as_raw() {
-        tracing::warn!("Streamline: the DXGI factory was not upgraded: {} ({code})", abi::result_name(code));
+        tracing::warn!(
+            "Streamline: the DXGI factory was not upgraded: {} ({code})",
+            abi::result_name(code)
+        );
         FG_READY.store(false, Release);
         return None;
     }
@@ -756,7 +872,10 @@ pub(crate) fn swap_chain_factory(factory: &IDXGIFactory2) -> Option<(IDXGIFactor
 pub(crate) fn swap_chain_made(proxied: bool, error: Option<&windows::core::Error>) {
     SWAP_CHAIN_PROXIED.store(proxied, Release);
     if proxied {
-        tracing::info!(buffers = buffers(), "Streamline: our swap chain is Streamline's proxy; DLSS Frame Generation runs on its presents");
+        tracing::info!(
+            buffers = buffers(),
+            "Streamline: our swap chain is Streamline's proxy; DLSS Frame Generation runs on its presents"
+        );
     } else {
         FG_READY.store(false, Release);
         tracing::warn!(
@@ -802,7 +921,9 @@ pub(crate) fn reflex_set(mode: u32) -> i32 {
 }
 
 fn reflex_options(mode: u32, frame_limit_us: u32) -> i32 {
-    let Some(set) = FUNCTIONS.get().and_then(|f| f.reflex_set_options) else { return -1 };
+    let Some(set) = FUNCTIONS.get().and_then(|f| f.reflex_set_options) else {
+        return -1;
+    };
     let options = abi::ReflexOptions {
         base: abi::BaseStructure::new(abi::REFLEX_OPTIONS, 1),
         mode,
@@ -843,7 +964,11 @@ fn dynamic_frame_limit_us(dynamic_on: bool, target: f32, display_hz: u32) -> u32
     if !dynamic_on {
         return 0;
     }
-    let fps = if target > 0.0 { target } else { display_hz as f32 };
+    let fps = if target > 0.0 {
+        target
+    } else {
+        display_hz as f32
+    };
     if !fps.is_finite() || fps < 1.0 {
         return 0;
     }
@@ -863,24 +988,40 @@ fn hold_reflex_limit(limit: u32) {
     let code = (*given).map(|mode| reflex_options(mode, limit));
     tracing::info!(
         frame_limit_us = limit,
-        shown_fps = if limit == 0 { "-".to_owned() } else { format!("{:.1}", 1e6 / f64::from(limit)) },
-        code = code.map_or_else(|| "with the first Reflex mode".to_owned(), |c| c.to_string()),
+        shown_fps = if limit == 0 {
+            "-".to_owned()
+        } else {
+            format!("{:.1}", 1e6 / f64::from(limit))
+        },
+        code = code.map_or_else(
+            || "with the first Reflex mode".to_owned(),
+            |c| c.to_string()
+        ),
         "Streamline: Reflex frame limit for Dynamic Multi Frame Generation (0: none)"
     );
 }
 
 /// `slReflexSleep` for frame `frame`.
 pub(crate) fn reflex_sleep(frame: u64) -> i32 {
-    let (Some(sl), Some(sleep)) = (SL.get(), FUNCTIONS.get().and_then(|f| f.reflex_sleep)) else { return -1 };
-    let Some(token) = frame_token(sl, index(frame)) else { return -1 };
+    let (Some(sl), Some(sleep)) = (SL.get(), FUNCTIONS.get().and_then(|f| f.reflex_sleep)) else {
+        return -1;
+    };
+    let Some(token) = frame_token(sl, index(frame)) else {
+        return -1;
+    };
     // SAFETY: a live frame token.
     unsafe { sleep(token) }
 }
 
 /// `slPCLSetMarker` of `kind` (NVAPI's numbering) for frame `frame`.
 pub(crate) fn pcl_marker(frame: u64, kind: u32) -> i32 {
-    let (Some(sl), Some(marker)) = (SL.get(), FUNCTIONS.get().and_then(|f| f.pcl_set_marker)) else { return -1 };
-    let Some(token) = frame_token(sl, index(frame)) else { return -1 };
+    let (Some(sl), Some(marker)) = (SL.get(), FUNCTIONS.get().and_then(|f| f.pcl_set_marker))
+    else {
+        return -1;
+    };
+    let Some(token) = frame_token(sl, index(frame)) else {
+        return -1;
+    };
     // SAFETY: a live frame token.
     unsafe { marker(kind, token) }
 }
@@ -920,7 +1061,12 @@ fn tag_backbuffer_enabled() -> bool {
     *ON.get_or_init(|| {
         std::env::var("LARP_SL_TAG_BACKBUFFER")
             .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
+            .is_some_and(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "on" | "yes"
+                )
+            })
     })
 }
 
@@ -948,15 +1094,18 @@ fn look_at_display(window: windows::Win32::Foundation::HWND) {
     drop(looked);
     let hz = refresh_hz(window).unwrap_or(0);
     if DISPLAY_HZ.swap(hz, Relaxed) != hz {
-        tracing::info!(hz, "Streamline: the window's display refreshes at this rate (bounds the dynamic frame generation target)");
+        tracing::info!(
+            hz,
+            "Streamline: the window's display refreshes at this rate (bounds the dynamic frame generation target)"
+        );
     }
 }
 
 /// The current refresh rate of the display that holds `window`.
 fn refresh_hz(window: windows::Win32::Foundation::HWND) -> Option<u32> {
     use windows::Win32::Graphics::Gdi::{
-        DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-        MONITORINFOEXW, MonitorFromWindow,
+        DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW,
+        MONITOR_DEFAULTTONEAREST, MONITORINFO, MONITORINFOEXW, MonitorFromWindow,
     };
     // SAFETY: a window handle (a stale one gives the nearest display), and
     // structures sized as the calls expect.
@@ -967,8 +1116,17 @@ fn refresh_hz(window: windows::Win32::Foundation::HWND) -> Option<u32> {
         if !GetMonitorInfoW(monitor, (&raw mut info).cast::<MONITORINFO>()).as_bool() {
             return None;
         }
-        let mut mode = DEVMODEW { dmSize: size_of::<DEVMODEW>() as u16, ..Default::default() };
-        if !EnumDisplaySettingsW(windows::core::PCWSTR(info.szDevice.as_ptr()), ENUM_CURRENT_SETTINGS, &mut mode).as_bool() {
+        let mut mode = DEVMODEW {
+            dmSize: size_of::<DEVMODEW>() as u16,
+            ..Default::default()
+        };
+        if !EnumDisplaySettingsW(
+            windows::core::PCWSTR(info.szDevice.as_ptr()),
+            ENUM_CURRENT_SETTINGS,
+            &mut mode,
+        )
+        .as_bool()
+        {
             return None;
         }
         Some(mode.dmDisplayFrequency).filter(|&hz| hz > 1)
@@ -1002,7 +1160,11 @@ fn dynamic_target() -> f32 {
 /// and both gamut matrices with HDR10 output) into a texture of its own,
 /// only makes a less exact copy of it. `LARP_SL_HUDLESS_COMPOSE=1` keeps
 /// that pass.
-pub(crate) fn hudless_as_is(desc: &D3D12_RESOURCE_DESC, size: [u32; 2], format: DXGI_FORMAT) -> bool {
+pub(crate) fn hudless_as_is(
+    desc: &D3D12_RESOURCE_DESC,
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+) -> bool {
     static COMPOSE: OnceLock<bool> = OnceLock::new();
     let compose = *COMPOSE.get_or_init(|| {
         let on = larp_core::switch::on("LARP_SL_HUDLESS_COMPOSE");
@@ -1059,12 +1221,19 @@ impl Hudless {
                 .inspect_err(|error| once!(warn, %error, "Streamline: could not create the HUD-free composer"))
                 .ok()?);
         }
-        let state = if self.output.as_ref().is_none_or(|(old_size, old_format, _)| (*old_size, *old_format) != (size, format)) {
+        let state = if self
+            .output
+            .as_ref()
+            .is_none_or(|(old_size, old_format, _)| (*old_size, *old_format) != (size, format))
+        {
             let mut texture = None;
             // SAFETY: a new render target owned by this completed list slot.
             unsafe {
                 host.device.CreateCommittedResource(
-                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                    &D3D12_HEAP_PROPERTIES {
+                        Type: D3D12_HEAP_TYPE_DEFAULT,
+                        ..Default::default()
+                    },
                     D3D12_HEAP_FLAG_NONE,
                     &D3D12_RESOURCE_DESC {
                         Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
@@ -1073,7 +1242,10 @@ impl Hudless {
                         DepthOrArraySize: 1,
                         MipLevels: 1,
                         Format: format,
-                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        SampleDesc: DXGI_SAMPLE_DESC {
+                            Count: 1,
+                            Quality: 0,
+                        },
                         Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
                         ..Default::default()
                     },
@@ -1082,10 +1254,15 @@ impl Hudless {
                     &mut texture,
                 )
             }
-            .inspect_err(|error| once!(warn, %error, "Streamline: could not allocate the HUD-free output"))
+            .inspect_err(
+                |error| once!(warn, %error, "Streamline: could not allocate the HUD-free output"),
+            )
             .ok()?;
             let texture = texture?;
-            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let heap = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_DEFAULT,
+                ..Default::default()
+            };
             crate::hostmem::committed(crate::hostmem::Pool::FrameGen, &heap, &texture);
             self.output = Some((size, format, texture));
             D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
@@ -1096,15 +1273,30 @@ impl Hudless {
         // SAFETY: this slot's output has the state left by its previous
         // submitted recording, or the initial state when just allocated.
         unsafe {
-            list.ResourceBarrier(&[crate::host::transition(texture, state, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+            list.ResourceBarrier(&[crate::host::transition(
+                texture,
+                state,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+            )]);
         }
-        let recorded = self.composer.as_mut()?.record(host, list, texture, size, format, output_color_space, base, &[]);
+        let recorded = self.composer.as_mut()?.record(
+            host,
+            list,
+            texture,
+            size,
+            format,
+            output_color_space,
+            base,
+            &[],
+        );
         // SAFETY: the compositor leaves the output in render-target state.
         // Restore its state even when no draw was recorded; the caller still
         // submits the main presentation list when the optional tag is absent.
         unsafe {
             list.ResourceBarrier(&[crate::host::transition(
-                texture, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                texture,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
             )]);
         }
         recorded.then(|| texture.clone())
@@ -1133,7 +1325,11 @@ impl Hudless {
         under: Option<&ID3D12Resource>,
         panels: Option<(&ID3D12Resource, &[crate::overlay::Placed])>,
     ) -> Option<ID3D12Resource> {
-        if self.interface.as_ref().is_none_or(|(made, _)| *made != size) {
+        if self
+            .interface
+            .as_ref()
+            .is_none_or(|(made, _)| *made != size)
+        {
             let mut texture = None;
             // SAFETY: a new texture owned by this completed list slot.
             unsafe {
@@ -1159,7 +1355,10 @@ impl Hudless {
             .inspect_err(|error| once!(warn, %error, "Streamline: could not allocate the interface's colour and alpha"))
             .ok()?;
             let texture = texture?;
-            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let heap = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_DEFAULT,
+                ..Default::default()
+            };
             crate::hostmem::committed(crate::hostmem::Pool::FrameGen, &heap, &texture);
             self.interface = Some((size, texture));
         }
@@ -1175,7 +1374,8 @@ impl Hudless {
         }
         let recorded = crate::uicolour::record(list, size, shown, bare, under, output);
         let panels = panels.filter(|_| recorded).and_then(|(back, placed)| {
-            self.panels_shown(host, list, size, back, placed).map(|copy| (copy, placed))
+            self.panels_shown(host, list, size, back, placed)
+                .map(|copy| (copy, placed))
         });
         if let Some((back, placed)) = panels {
             // SAFETY: an open list; the interface's writes before the
@@ -1220,7 +1420,11 @@ impl Hudless {
     ) -> Option<ID3D12Resource> {
         // SAFETY: a live texture.
         let format = unsafe { back.GetDesc() }.Format;
-        if self.panels_shown.as_ref().is_none_or(|(made, f, _)| *made != size || *f != format) {
+        if self
+            .panels_shown
+            .as_ref()
+            .is_none_or(|(made, f, _)| *made != size || *f != format)
+        {
             let mut texture = None;
             // SAFETY: a new texture owned by this completed list slot.
             unsafe {
@@ -1245,7 +1449,10 @@ impl Hudless {
             .inspect_err(|error| once!(warn, %error, "Streamline: could not allocate the copy of the layer's panels"))
             .ok()?;
             let texture = texture?;
-            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let heap = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_DEFAULT,
+                ..Default::default()
+            };
             crate::hostmem::committed(crate::hostmem::Pool::FrameGen, &heap, &texture);
             self.panels_shown = Some((size, format, texture));
         }
@@ -1254,7 +1461,9 @@ impl Hudless {
             // SAFETY: a borrowed pointer the location never releases.
             pResource: unsafe { std::mem::transmute_copy(resource) },
             Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                SubresourceIndex: 0,
+            },
         };
         let (to, from) = (location(copy), location(back));
         // SAFETY: an open list; ours goes to a copy's destination and back;
@@ -1272,7 +1481,14 @@ impl Hudless {
                 if p.at.0 >= right || p.at.1 >= bottom {
                     continue;
                 }
-                let area = D3D12_BOX { left: p.at.0, top: p.at.1, front: 0, right, bottom, back: 1 };
+                let area = D3D12_BOX {
+                    left: p.at.0,
+                    top: p.at.1,
+                    front: 0,
+                    right,
+                    bottom,
+                    back: 1,
+                };
                 list.CopyTextureRegion(&to, p.at.0, p.at.1, 0, &from, Some(&area));
             }
             list.ResourceBarrier(&[crate::host::transition(
@@ -1313,7 +1529,9 @@ pub(crate) fn before_present(
     if crate::dlssfg::dynamic_asked() {
         look_at_display(window);
     }
-    let (Some(sl), Some(functions)) = (SL.get(), FUNCTIONS.get()) else { return };
+    let (Some(sl), Some(functions)) = (SL.get(), FUNCTIONS.get()) else {
+        return;
+    };
     PRESENTS.fetch_add(1, Relaxed);
     let wanted = crate::dlssfg::asked_count();
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -1323,7 +1541,10 @@ pub(crate) fn before_present(
     if frame == 0 {
         // Reflex is not active: no frame number, no markers, no generation.
         if wanted != 0 {
-            once!(warn, "Streamline: a present without a Reflex frame number (Reflex refused?): frame generation needs Reflex");
+            once!(
+                warn,
+                "Streamline: a present without a Reflex frame number (Reflex refused?): frame generation needs Reflex"
+            );
         }
         switch(functions, state, false, wanted, size, false);
         return;
@@ -1397,15 +1618,48 @@ pub(crate) fn before_present(
     if !tagged && state.on {
         // A menu, load or rejected input invalidates the previous tags.
         let tags = [
-            abi::ResourceTag::new(std::ptr::null_mut(), abi::BUFFER_DEPTH, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)),
-            abi::ResourceTag::new(std::ptr::null_mut(), abi::BUFFER_MOTION_VECTORS, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)),
-            abi::ResourceTag::new(std::ptr::null_mut(), abi::BUFFER_HUDLESS_COLOR, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)),
-            abi::ResourceTag::new(std::ptr::null_mut(), abi::BUFFER_UI_COLOR_AND_ALPHA, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)),
-            abi::ResourceTag::new(std::ptr::null_mut(), abi::BUFFER_BACKBUFFER, abi::ONLY_VALID_NOW, abi::Extent::sized(size)),
+            abi::ResourceTag::new(
+                std::ptr::null_mut(),
+                abi::BUFFER_DEPTH,
+                abi::VALID_UNTIL_PRESENT,
+                abi::Extent::sized(size),
+            ),
+            abi::ResourceTag::new(
+                std::ptr::null_mut(),
+                abi::BUFFER_MOTION_VECTORS,
+                abi::VALID_UNTIL_PRESENT,
+                abi::Extent::sized(size),
+            ),
+            abi::ResourceTag::new(
+                std::ptr::null_mut(),
+                abi::BUFFER_HUDLESS_COLOR,
+                abi::VALID_UNTIL_PRESENT,
+                abi::Extent::sized(size),
+            ),
+            abi::ResourceTag::new(
+                std::ptr::null_mut(),
+                abi::BUFFER_UI_COLOR_AND_ALPHA,
+                abi::VALID_UNTIL_PRESENT,
+                abi::Extent::sized(size),
+            ),
+            abi::ResourceTag::new(
+                std::ptr::null_mut(),
+                abi::BUFFER_BACKBUFFER,
+                abi::ONLY_VALID_NOW,
+                abi::Extent::sized(size),
+            ),
         ];
         let tag_count = if tag_bb { 5 } else { 4 };
         // SAFETY: null tags.
-        unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tag_count, std::ptr::null_mut()) };
+        unsafe {
+            (sl.set_tag_for_frame)(
+                token,
+                &viewport,
+                tags.as_ptr(),
+                tag_count,
+                std::ptr::null_mut(),
+            )
+        };
     }
     if tagged { &TAGGED } else { &UNTAGGED }.fetch_add(1, Relaxed);
     if let Some(f) = inputs {
@@ -1442,7 +1696,9 @@ fn switch(
     size: [u32; 2],
     ui_recomp: bool,
 ) {
-    let Some(set_options) = functions.dlssg_set_options else { return };
+    let Some(set_options) = functions.dlssg_set_options else {
+        return;
+    };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     let on = on && wanted != 0;
     if on && state.native_most == 0 {
@@ -1453,9 +1709,15 @@ fn switch(
         options.color_height = size[1];
         let mut s = abi::DlssgState::default();
         // SAFETY: a structure to fill, options informing the estimate.
-        let code = functions.dlssg_get_state.map_or(-1, |get| unsafe { get(&viewport, &mut s, &options) });
+        let code = functions
+            .dlssg_get_state
+            .map_or(-1, |get| unsafe { get(&viewport, &mut s, &options) });
         crate::mfg::try_unlock_loaded_providers();
-        let native_most = if code == 0 { s.num_frames_to_generate_max.clamp(1, 5) } else { 1 };
+        let native_most = if code == 0 {
+            s.num_frames_to_generate_max.clamp(1, 5)
+        } else {
+            1
+        };
         state.native_most = native_most;
         state.most = crate::mfg::effective_max_generated(native_most).clamp(1, 5);
         state.dynamic_offered = code == 0 && s.is_dynamic_mfg_supported == abi::TRUE;
@@ -1475,9 +1737,17 @@ fn switch(
     }
     let generated = if on { wanted.min(state.most.max(1)) } else { 0 };
     let dynamic = on && state.dynamic_offered && crate::dlssfg::dynamic_asked();
-    let target = if dynamic { dynamic_target().to_bits() } else { 0 };
+    let target = if dynamic {
+        dynamic_target().to_bits()
+    } else {
+        0
+    };
     let ui_recomp = on && ui_recomp;
-    let limit = if reflex_limit_wanted() { dynamic_frame_limit_us(dynamic, f32::from_bits(target), DISPLAY_HZ.load(Relaxed)) } else { 0 };
+    let limit = if reflex_limit_wanted() {
+        dynamic_frame_limit_us(dynamic, f32::from_bits(target), DISPLAY_HZ.load(Relaxed))
+    } else {
+        0
+    };
     hold_reflex_limit(limit);
     if on && !state.dynamic_offered && crate::dlssfg::dynamic_asked() {
         once!(
@@ -1503,7 +1773,11 @@ fn switch(
         let mut options = abi::DlssgOptions::new(mode);
         // Ignored by the dynamic mode, which picks its own count.
         options.num_frames_to_generate = gen_count.max(1);
-        options.dynamic_target_frame_rate = if mode == abi::DLSSG_DYNAMIC { f32::from_bits(target) } else { 0.0 };
+        options.dynamic_target_frame_rate = if mode == abi::DLSSG_DYNAMIC {
+            f32::from_bits(target)
+        } else {
+            0.0
+        };
         options.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
         options.num_back_buffers = buffers();
         options.color_width = size[0];
@@ -1543,10 +1817,14 @@ fn switch(
         state.color_size = if on { size } else { [0, 0] };
         if on && !crate::mfg::gate_patched() {
             crate::mfg::try_unlock_loaded_providers();
-            let unlocked = crate::mfg::effective_max_generated(state.native_most.max(1)).clamp(1, 5);
+            let unlocked =
+                crate::mfg::effective_max_generated(state.native_most.max(1)).clamp(1, 5);
             if unlocked > state.most {
                 state.most = unlocked;
-                tracing::info!(most = state.most, "Streamline: DLSS Frame Generation: Ada MFG gate unlocked after provider load");
+                tracing::info!(
+                    most = state.most,
+                    "Streamline: DLSS Frame Generation: Ada MFG gate unlocked after provider load"
+                );
             }
         }
         if !on {
@@ -1557,7 +1835,10 @@ fn switch(
     if dynamic {
         // Refused in the dynamic mode: the fixed count from the next present
         // (which steps down from there as below if that is refused too).
-        tracing::warn!(code, "Streamline: DLSS-G refused Dynamic Multi Frame Generation; the fixed count generates from the next present");
+        tracing::warn!(
+            code,
+            "Streamline: DLSS-G refused Dynamic Multi Frame Generation; the fixed count generates from the next present"
+        );
         state.dynamic_offered = false;
         return;
     }
@@ -1598,7 +1879,11 @@ fn switch(
 unsafe extern "C" fn present_error(error: *const i32) {
     // SAFETY: the error for the call.
     let code = unsafe { error.as_ref() }.copied().unwrap_or(0);
-    once!(warn, hresult = format_args!("{:#x}", code as u32), "Streamline: DLSS Frame Generation: a present failed");
+    once!(
+        warn,
+        hresult = format_args!("{:#x}", code as u32),
+        "Streamline: DLSS Frame Generation: a present failed"
+    );
 }
 
 /// After the present: what DLSS-G says it showed.
@@ -1606,8 +1891,14 @@ pub(crate) fn after_present() {
     if !live() {
         return;
     }
-    let Some(get_state) = FUNCTIONS.get().and_then(|f| f.dlssg_get_state) else { return };
-    let on = STATE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.on);
+    let Some(get_state) = FUNCTIONS.get().and_then(|f| f.dlssg_get_state) else {
+        return;
+    };
+    let on = STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|s| s.on);
     if !on {
         return;
     }
@@ -1636,7 +1927,9 @@ pub(crate) fn resizing() {
         return;
     }
     crate::dlssfg::clear_streamline_history();
-    let Some(set_options) = FUNCTIONS.get().and_then(|f| f.dlssg_set_options) else { return };
+    let Some(set_options) = FUNCTIONS.get().and_then(|f| f.dlssg_set_options) else {
+        return;
+    };
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(s) = state.as_mut().filter(|s| s.on) {
         let options = abi::DlssgOptions::new(abi::DLSSG_OFF);
@@ -1677,8 +1970,16 @@ pub(crate) fn generating() -> Generating {
     if !live() || crate::dlssfg::asked_count() == 0 {
         return Generating::Off;
     }
-    let on = STATE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.on);
-    if on && FG_PER.load(Relaxed) > 1 { Generating::On } else { Generating::Paused }
+    let on = STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|s| s.on);
+    if on && FG_PER.load(Relaxed) > 1 {
+        Generating::On
+    } else {
+        Generating::Paused
+    }
 }
 
 /// The GPU-profile name of the timestamp bracket around the swap chain's
@@ -1687,17 +1988,26 @@ pub(crate) fn generating() -> Generating {
 /// DLSS-G work and its queue waits), not larp's present or overlay; those
 /// are the separate "layer: the present's copy" list.
 pub(crate) const PRESENT_MARK: &str = "present: swap chain Present";
-pub(crate) const PRESENT_MARK_DLSSG: &str = "frame generation: DLSS-G inside Streamline's swap chain Present";
+pub(crate) const PRESENT_MARK_DLSSG: &str =
+    "frame generation: DLSS-G inside Streamline's swap chain Present";
 
 pub(crate) fn present_mark_for(dlssg_on: bool) -> &'static str {
-    if dlssg_on { PRESENT_MARK_DLSSG } else { PRESENT_MARK }
+    if dlssg_on {
+        PRESENT_MARK_DLSSG
+    } else {
+        PRESENT_MARK
+    }
 }
 
 /// The bracket's name for the present about to be made.
 pub(crate) fn present_mark() -> &'static str {
     let on = live()
         && crate::dlssfg::asked_count() != 0
-        && STATE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.on);
+        && STATE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|s| s.on);
     present_mark_for(on)
 }
 
@@ -1729,20 +2039,30 @@ pub(crate) fn status() -> Option<String> {
             let asked = crate::dlssfg::target_fps();
             let hz = DISPLAY_HZ.load(Relaxed);
             let aim = match (target > 0.0, hz) {
-                (true, _) if asked > target + 0.5 => format!("{target:.0} fps (asked {asked:.0}; the display refreshes at {hz} Hz)"),
+                (true, _) if asked > target + 0.5 => {
+                    format!("{target:.0} fps (asked {asked:.0}; the display refreshes at {hz} Hz)")
+                }
                 (true, _) => format!("{target:.0} fps"),
                 (false, 0) => "the display's refresh rate".to_owned(),
                 (false, hz) => format!("the display's refresh rate ({hz} Hz)"),
             };
-            format!("DLSS-G through Streamline: dynamic, aiming at {aim} (shown {}x).", FG_PER.load(Relaxed))
+            format!(
+                "DLSS-G through Streamline: dynamic, aiming at {aim} (shown {}x).",
+                FG_PER.load(Relaxed)
+            )
         }
         Some(s) if s.on => format!(
             "DLSS-G through Streamline: {}x{} (shown {}x).",
             s.generated + 1,
-            if crate::dlssfg::dynamic_asked() { ", fixed: dynamic not offered here" } else { "" },
+            if crate::dlssfg::dynamic_asked() {
+                ", fixed: dynamic not offered here"
+            } else {
+                ""
+            },
             FG_PER.load(Relaxed)
         ),
-        _ => "DLSS-G through Streamline: off (on at the next frame with the upscaler's inputs).".to_owned(),
+        _ => "DLSS-G through Streamline: off (on at the next frame with the upscaler's inputs)."
+            .to_owned(),
     };
     drop(state);
     if let Some(note) = crate::mfg::status_note() {
@@ -1788,26 +2108,69 @@ mod tests {
             DepthOrArraySize: 1,
             MipLevels: 1,
             Format: format,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
             Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
             ..Default::default()
         };
         assert!(laid_as_is(&ring, size, format));
-        assert!(laid_as_is(&D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_NONE, ..ring }, size, format), "a copy's");
+        assert!(
+            laid_as_is(
+                &D3D12_RESOURCE_DESC {
+                    Flags: D3D12_RESOURCE_FLAG_NONE,
+                    ..ring
+                },
+                size,
+                format
+            ),
+            "a copy's"
+        );
         let others = [
-            D3D12_RESOURCE_DESC { Width: 1920, ..ring },
-            D3D12_RESOURCE_DESC { Height: 2176, ..ring },
-            D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R16G16B16A16_FLOAT, ..ring },
-            D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R10G10B10A2_TYPELESS, ..ring },
-            D3D12_RESOURCE_DESC { MipLevels: 2, ..ring },
-            D3D12_RESOURCE_DESC { DepthOrArraySize: 2, ..ring },
-            D3D12_RESOURCE_DESC { SampleDesc: DXGI_SAMPLE_DESC { Count: 4, Quality: 0 }, ..ring },
-            D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D, ..ring },
+            D3D12_RESOURCE_DESC {
+                Width: 1920,
+                ..ring
+            },
+            D3D12_RESOURCE_DESC {
+                Height: 2176,
+                ..ring
+            },
+            D3D12_RESOURCE_DESC {
+                Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+                ..ring
+            },
+            D3D12_RESOURCE_DESC {
+                Format: DXGI_FORMAT_R10G10B10A2_TYPELESS,
+                ..ring
+            },
+            D3D12_RESOURCE_DESC {
+                MipLevels: 2,
+                ..ring
+            },
+            D3D12_RESOURCE_DESC {
+                DepthOrArraySize: 2,
+                ..ring
+            },
+            D3D12_RESOURCE_DESC {
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 4,
+                    Quality: 0,
+                },
+                ..ring
+            },
+            D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+                ..ring
+            },
         ];
         for other in others {
             assert!(!laid_as_is(&other, size, format), "{other:?}");
         }
-        let sdr = D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R8G8B8A8_UNORM, ..ring };
+        let sdr = D3D12_RESOURCE_DESC {
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            ..ring
+        };
         assert!(laid_as_is(&sdr, size, DXGI_FORMAT_R8G8B8A8_UNORM));
         assert!(!laid_as_is(&sdr, size, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB));
     }
@@ -1888,9 +2251,18 @@ mod tests {
     #[test]
     fn present_mark_names_dlssg_as_frame_generation_not_present() {
         use crate::gpuprof::report::Category;
-        assert_eq!(Category::of(None, present_mark_for(true)), Category::FrameGeneration);
-        assert_eq!(Category::of(None, present_mark_for(false)), Category::Present);
-        assert_eq!(Category::of(None, "layer: the present's copy"), Category::Present);
+        assert_eq!(
+            Category::of(None, present_mark_for(true)),
+            Category::FrameGeneration
+        );
+        assert_eq!(
+            Category::of(None, present_mark_for(false)),
+            Category::Present
+        );
+        assert_eq!(
+            Category::of(None, "layer: the present's copy"),
+            Category::Present
+        );
     }
 
     #[test]

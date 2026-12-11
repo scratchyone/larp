@@ -11,15 +11,18 @@
 mod convert;
 pub(crate) mod gbuffer;
 
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::*};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT,
+};
 
 use crate::host::HostList;
 
-pub const BUILT_IN: &str = "pass:29/28/28/28/34/28,albedo:0,specular:2f0sq,normals:1oct24,roughness:1gloss";
+pub const BUILT_IN: &str =
+    "pass:29/28/28/28/34/28,albedo:0,specular:2f0sq,normals:1oct24,roughness:1gloss";
 
 const FFX_HDR: u32 = 1 << 0;
 const FRESH_FRAMES: u64 = 4;
@@ -38,9 +41,13 @@ static VIEW: Mutex<Option<View>> = Mutex::new(None);
 
 fn parse_env_flag(value: &str) -> Option<bool> {
     let t = value.trim();
-    if t.eq_ignore_ascii_case("1") || t.eq_ignore_ascii_case("on") || t.eq_ignore_ascii_case("true") {
+    if t.eq_ignore_ascii_case("1") || t.eq_ignore_ascii_case("on") || t.eq_ignore_ascii_case("true")
+    {
         Some(true)
-    } else if t.eq_ignore_ascii_case("0") || t.eq_ignore_ascii_case("off") || t.eq_ignore_ascii_case("false") {
+    } else if t.eq_ignore_ascii_case("0")
+        || t.eq_ignore_ascii_case("off")
+        || t.eq_ignore_ascii_case("false")
+    {
         Some(false)
     } else {
         None
@@ -52,7 +59,9 @@ pub(crate) fn first_env(names: &[&str]) -> Option<String> {
 }
 
 fn first_env_flag(names: &[&str]) -> Option<bool> {
-    names.iter().find_map(|name| std::env::var(name).ok().and_then(|v| parse_env_flag(&v)))
+    names
+        .iter()
+        .find_map(|name| std::env::var(name).ok().and_then(|v| parse_env_flag(&v)))
 }
 
 fn env_asked() -> bool {
@@ -126,7 +135,9 @@ fn parse_hit(value: Option<&str>) -> &'static [HitSource] {
 
 fn env_hit() -> &'static [HitSource] {
     static ENV: OnceLock<&'static [HitSource]> = OnceLock::new();
-    ENV.get_or_init(|| parse_hit(first_env(&["LARP_DLSS_RR_HIT", "LARP_RR_HIT", "DARNER_RR_HIT"]).as_deref()))
+    ENV.get_or_init(|| {
+        parse_hit(first_env(&["LARP_DLSS_RR_HIT", "LARP_RR_HIT", "DARNER_RR_HIT"]).as_deref())
+    })
 }
 
 pub fn ask(on: Option<bool>) {
@@ -152,7 +163,8 @@ pub(crate) fn ready() -> bool {
 
 pub fn status() -> String {
     if !crate::dlss::rr_available() {
-        return "Unavailable (NGX SuperSamplingDenoising missing; check bin/dlss/nvngx_dlssd.dll).".to_owned();
+        return "Unavailable (NGX SuperSamplingDenoising missing; check bin/dlss/nvngx_dlssd.dll)."
+            .to_owned();
     }
     if GIVEN_UP.load(Relaxed) {
         return "Fell back to DLSS SR after driver refusals.".to_owned();
@@ -255,16 +267,21 @@ pub(crate) struct Map {
 
 fn slot_and_suffix(key: &str, value: &str) -> Result<(usize, String), String> {
     let digits = value.chars().take_while(char::is_ascii_digit).count();
-    let slot = value[..digits].parse::<usize>().map_err(|_| format!("{key}: `{value}` is not a slot number"))?;
+    let slot = value[..digits]
+        .parse::<usize>()
+        .map_err(|_| format!("{key}: `{value}` is not a slot number"))?;
     Ok((slot, value[digits..].trim().to_ascii_lowercase()))
 }
 
 impl Map {
     pub(crate) fn parse(spec: &str) -> Result<Map, String> {
         let mut pass = None;
-        let (mut albedo, mut specular, mut normals, mut roughness, mut specular_motion) = (None, None, None, None, None);
+        let (mut albedo, mut specular, mut normals, mut roughness, mut specular_motion) =
+            (None, None, None, None, None);
         for part in spec.split(',').map(str::trim).filter(|p| !p.is_empty()) {
-            let (key, value) = part.split_once(':').ok_or_else(|| format!("`{part}` is not key:value"))?;
+            let (key, value) = part
+                .split_once(':')
+                .ok_or_else(|| format!("`{part}` is not key:value"))?;
             let (key, value) = (key.trim().to_ascii_lowercase(), value.trim());
             let plain = |v: &str| match slot_and_suffix(&key, v)? {
                 (n, s) if s.is_empty() => Ok(n),
@@ -276,7 +293,9 @@ impl Map {
                         .split('/')
                         .map(|f| match f.trim() {
                             "_" => Ok(0),
-                            f => f.parse::<u32>().map_err(|_| format!("pass: `{f}` is not a format number")),
+                            f => f
+                                .parse::<u32>()
+                                .map_err(|_| format!("pass: `{f}` is not a format number")),
                         })
                         .collect::<Result<Vec<_>, _>>()?;
                     pass = Some(formats);
@@ -320,17 +339,43 @@ impl Map {
         let (rough_slot, how) = roughness.ok_or_else(|| missing("roughness"))?;
         let red_free = normals_kind == Normals::Oct24;
         let roughness = match (how.as_str(), rough_slot == normals) {
-            ("a", true) if red_free => return Err(format!("roughness:{rough_slot}a conflicts with oct24 normals")),
+            ("a", true) if red_free => {
+                return Err(format!(
+                    "roughness:{rough_slot}a conflicts with oct24 normals"
+                ));
+            }
             ("a", true) => Roughness::Packed,
-            ("a", false) => return Err(format!("roughness:{rough_slot}a must match normals slot ({normals})")),
-            (_, true) if !red_free => return Err(format!("roughness:{rough_slot} collides with plain normals")),
+            ("a", false) => {
+                return Err(format!(
+                    "roughness:{rough_slot}a must match normals slot ({normals})"
+                ));
+            }
+            (_, true) if !red_free => {
+                return Err(format!(
+                    "roughness:{rough_slot} collides with plain normals"
+                ));
+            }
             ("gloss", _) => Roughness::Gloss(rough_slot),
             _ => Roughness::Slot(rough_slot),
         };
-        let map = Map { pass, albedo, specular, specular_kind, normals, normals_kind, roughness, specular_motion };
+        let map = Map {
+            pass,
+            albedo,
+            specular,
+            specular_kind,
+            normals,
+            normals_kind,
+            roughness,
+            specular_motion,
+        };
         for (name, slot) in map.slots() {
             match map.pass.get(slot) {
-                None => return Err(format!("{name}:{slot}: pass has only {} slots", map.pass.len())),
+                None => {
+                    return Err(format!(
+                        "{name}:{slot}: pass has only {} slots",
+                        map.pass.len()
+                    ));
+                }
                 Some(0) => return Err(format!("{name}:{slot}: null slot")),
                 Some(_) => {}
             }
@@ -339,7 +384,11 @@ impl Map {
     }
 
     pub(crate) fn slots(&self) -> Vec<(&'static str, usize)> {
-        let mut slots = vec![("albedo", self.albedo), ("specular", self.specular), ("normals", self.normals)];
+        let mut slots = vec![
+            ("albedo", self.albedo),
+            ("specular", self.specular),
+            ("normals", self.normals),
+        ];
         if let Roughness::Slot(s) | Roughness::Gloss(s) = self.roughness {
             slots.push(("roughness", s));
         }
@@ -373,7 +422,11 @@ impl Map {
 pub(crate) fn map() -> Option<Result<&'static Map, String>> {
     static MAP: OnceLock<Option<Result<Map, String>>> = OnceLock::new();
     MAP.get_or_init(|| {
-        let raw = first_env(&["LARP_DLSS_RR_GBUFFER", "LARP_RR_GBUFFER", "DARNER_RR_GBUFFER"]);
+        let raw = first_env(&[
+            "LARP_DLSS_RR_GBUFFER",
+            "LARP_RR_GBUFFER",
+            "DARNER_RR_GBUFFER",
+        ]);
         let spec = raw.as_deref().unwrap_or(BUILT_IN).trim();
         if spec.eq_ignore_ascii_case("none") {
             None
@@ -390,7 +443,30 @@ fn srgb(format: u32) -> bool {
 }
 
 pub(crate) fn typeless(format: u32) -> bool {
-    matches!(format, 1 | 5 | 9 | 15 | 19 | 23 | 27 | 33 | 39 | 48 | 53 | 60 | 70 | 73 | 76 | 79 | 82 | 83 | 90 | 92 | 94 | 97)
+    matches!(
+        format,
+        1 | 5
+            | 9
+            | 15
+            | 19
+            | 23
+            | 27
+            | 33
+            | 39
+            | 48
+            | 53
+            | 60
+            | 70
+            | 73
+            | 76
+            | 79
+            | 82
+            | 83
+            | 90
+            | 92
+            | 94
+            | 97
+    )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -407,14 +483,20 @@ impl View {
             return None;
         }
         let w = |i: usize| f32::from_bits(words[i]);
-        let block = |at: usize| -> [[f32; 4]; 4] { std::array::from_fn(|r| std::array::from_fn(|c| w(at + r * 4 + c))) };
+        let block = |at: usize| -> [[f32; 4]; 4] {
+            std::array::from_fn(|r| std::array::from_fn(|c| w(at + r * 4 + c)))
+        };
         let (rotation, inverse) = (block(0), block(32));
         let dot = |a: &[f32; 4], b: &[f32; 4]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
         let rotation_rows = (0..3).all(|i| {
-            (0..3).all(|j| (dot(&rotation[i], &rotation[j]) - f32::from(u8::from(i == j))).abs() < 1e-3) && rotation[i][3] == 0.0
+            (0..3).all(|j| {
+                (dot(&rotation[i], &rotation[j]) - f32::from(u8::from(i == j))).abs() < 1e-3
+            }) && rotation[i][3] == 0.0
         });
-        let no_translation = rotation[3] == [0.0, 0.0, 0.0, 1.0] && inverse[3] == [0.0, 0.0, 0.0, 1.0];
-        let transposed = (0..3).all(|i| (0..3).all(|j| (rotation[i][j] - inverse[j][i]).abs() < 1e-4));
+        let no_translation =
+            rotation[3] == [0.0, 0.0, 0.0, 1.0] && inverse[3] == [0.0, 0.0, 0.0, 1.0];
+        let transposed =
+            (0..3).all(|i| (0..3).all(|j| (rotation[i][j] - inverse[j][i]).abs() < 1e-4));
         let scale = [w(16), w(21)].map(|s| if s.is_finite() && s > 0.0 { s } else { 0.0 });
         if !(rotation_rows && no_translation && transposed) {
             return None;
@@ -429,10 +511,17 @@ impl View {
         // Row-vector convention (`v_row * M`, per NVIDIA DLSS-RR Guide §3.4.9):
         // row 3 holds `-pos * R` so `[pos, 1] * WTV == [0, 0, 0, 1]`.
         for j in 0..3 {
-            world_to_view[3][j] = -(position[0] * rotation[0][j] + position[1] * rotation[1][j] + position[2] * rotation[2][j]);
+            world_to_view[3][j] = -(position[0] * rotation[0][j]
+                + position[1] * rotation[1][j]
+                + position[2] * rotation[2][j]);
         }
         world_to_view[3][3] = 1.0;
-        Some(View { world_to_view, view_to_world: inverse, position, scale })
+        Some(View {
+            world_to_view,
+            view_to_world: inverse,
+            position,
+            scale,
+        })
     }
 
     /// Builds a validated [`View`] directly from the title's live viewport
@@ -448,20 +537,36 @@ impl View {
         let axis = |i: usize| [f64::from(m[i][0]), f64::from(m[i][1]), f64::from(m[i][2])];
         let (right, up, back, at) = (axis(0), axis(1), axis(2), axis(3));
         let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-        if ![right, up, back, at].iter().flatten().all(|v| v.is_finite()) {
+        if ![right, up, back, at]
+            .iter()
+            .flatten()
+            .all(|v| v.is_finite())
+        {
             return None;
         }
         let unit = |a: [f64; 3]| (dot(a, a) - 1.0).abs() < 0.02;
         let square = |a: [f64; 3], b: [f64; 3]| dot(a, b).abs() < 0.02;
-        if !(unit(right) && unit(up) && unit(back) && square(right, up) && square(up, back) && square(back, right)) {
+        if !(unit(right)
+            && unit(up)
+            && unit(back)
+            && square(right, up)
+            && square(up, back)
+            && square(back, right))
+        {
             return None;
         }
-        let (near, far) = (f64::from(camera.near.min(camera.far)), f64::from(camera.near.max(camera.far)));
+        let (near, far) = (
+            f64::from(camera.near.min(camera.far)),
+            f64::from(camera.near.max(camera.far)),
+        );
         let cam_fov = f64::from(camera.fov_degrees).to_radians();
         if !(near > 0.0 && far > near && far.is_finite() && cam_fov > 0.01 && cam_fov < 3.1) {
             return None;
         }
-        let (least, most) = (f64::from(planes[0].min(planes[1])), f64::from(planes[0].max(planes[1])));
+        let (least, most) = (
+            f64::from(planes[0].min(planes[1])),
+            f64::from(planes[0].max(planes[1])),
+        );
         let close = |a: f64, b: f64| (a - b).abs() <= 1e-3 * a.abs().max(b.abs());
         if !(close(near, least) && close(far, most) && close(cam_fov, f64::from(fov))) {
             return None;
@@ -490,7 +595,12 @@ impl View {
             [right[0] as f32, up[0] as f32, back[0] as f32, 0.0],
             [right[1] as f32, up[1] as f32, back[1] as f32, 0.0],
             [right[2] as f32, up[2] as f32, back[2] as f32, 0.0],
-            [-dot(at, right) as f32, -dot(at, up) as f32, -dot(at, back) as f32, 1.0],
+            [
+                -dot(at, right) as f32,
+                -dot(at, up) as f32,
+                -dot(at, back) as f32,
+                1.0,
+            ],
         ];
         Some(View {
             world_to_view,
@@ -545,9 +655,14 @@ pub(crate) fn note_view(words: &[u32]) {
 pub(crate) fn note_hit_distance(source: HitSource, resource: usize) {
     static SAID: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
     if !SAID[source.index()].swap(true, Relaxed) {
-        tracing::info!(resource = format_args!("{resource:#x}"), "Ray Reconstruction: captured {}", source.name());
+        tracing::info!(
+            resource = format_args!("{resource:#x}"),
+            "Ray Reconstruction: captured {}",
+            source.name()
+        );
     }
-    HIT.lock().unwrap_or_else(|e| e.into_inner())[source.index()] = Some((resource, crate::queue::presented() + 1));
+    HIT.lock().unwrap_or_else(|e| e.into_inner())[source.index()] =
+        Some((resource, crate::queue::presented() + 1));
 }
 
 /// The hit-distance resource `source` last named, if its pass read it in
@@ -556,7 +671,10 @@ fn fresh_hit(source: HitSource, noted: Option<(usize, u64)>, now: u64) -> Result
     match noted {
         None => Err(format!("{}: not yet dispatched", source.name())),
         Some((res, frame)) if now.saturating_sub(frame) <= FRESH_FRAMES => Ok(res),
-        Some(_) => Err(format!("{}: not dispatched in the last {FRESH_FRAMES} frames", source.name())),
+        Some(_) => Err(format!(
+            "{}: not dispatched in the last {FRESH_FRAMES} frames",
+            source.name()
+        )),
     }
 }
 
@@ -568,12 +686,20 @@ fn hit_state(state: Result<(HitSource, String), String>) {
     if last.as_ref() != Some(&state) {
         match &state {
             Ok((source, skipped)) if skipped.is_empty() => {
-                tracing::info!("Ray Reconstruction: specular hit distance from {}", source.name());
+                tracing::info!(
+                    "Ray Reconstruction: specular hit distance from {}",
+                    source.name()
+                );
             }
             Ok((source, skipped)) => {
-                tracing::info!("Ray Reconstruction: specular hit distance from {} ({skipped})", source.name());
+                tracing::info!(
+                    "Ray Reconstruction: specular hit distance from {} ({skipped})",
+                    source.name()
+                );
             }
-            Err(why) => tracing::info!("Ray Reconstruction: no specular hit distance this frame ({why})"),
+            Err(why) => {
+                tracing::info!("Ray Reconstruction: no specular hit distance this frame ({why})")
+            }
         }
         *last = Some(state);
     }
@@ -625,7 +751,10 @@ pub(crate) fn eval_succeeded() {
 pub(crate) fn eval_failed(result: u32) {
     let streak = FAILED_IN_A_ROW.fetch_add(1, Relaxed) + 1;
     if streak == 1 {
-        tracing::warn!(result = format_args!("{result:#x}"), "Ray Reconstruction: NGX evaluate failed; falling back to DLSS SR");
+        tracing::warn!(
+            result = format_args!("{result:#x}"),
+            "Ray Reconstruction: NGX evaluate failed; falling back to DLSS SR"
+        );
     }
     if streak >= GIVE_UP_AFTER && !GIVEN_UP.swap(true, Relaxed) {
         tracing::error!(
@@ -677,12 +806,20 @@ fn prepared_texture(
     // SAFETY: live D3D12 resource pinned in `held`.
     let desc = unsafe { tex.GetDesc() };
     if desc.Width < u64::from(least[0]) || desc.Height < least[1] {
-        return Err(format!("{name} is {}x{}, smaller than render {}x{}", desc.Width, desc.Height, least[0], least[1]));
+        return Err(format!(
+            "{name} is {}x{}, smaller than render {}x{}",
+            desc.Width, desc.Height, least[0], least[1]
+        ));
     }
     Ok(tex.clone())
 }
 
-pub(crate) fn gather(list: &HostList, render: [u32; 2], flags: u32, live_view: Option<View>) -> Option<Guides> {
+pub(crate) fn gather(
+    list: &HostList,
+    render: [u32; 2],
+    flags: u32,
+    live_view: Option<View>,
+) -> Option<Guides> {
     if !ready() {
         return None;
     }
@@ -719,7 +856,10 @@ pub(crate) fn gather(list: &HostList, render: [u32; 2], flags: u32, live_view: O
                 ));
             }
             None => {
-                return fallback(&format!("G-buffer {} not yet seen", gbuffer::pass_key(&map.pass)));
+                return fallback(&format!(
+                    "G-buffer {} not yet seen",
+                    gbuffer::pass_key(&map.pass)
+                ));
             }
         },
     };
@@ -732,13 +872,21 @@ pub(crate) fn gather(list: &HostList, render: [u32; 2], flags: u32, live_view: O
         for &source in env_hit() {
             let found = fresh_hit(source, noted[source.index()], now).and_then(|res| {
                 if !map.converts() {
-                    return Err(format!("{}: needs the G-buffer conversion pass to remap misses", source.name()));
+                    return Err(format!(
+                        "{}: needs the G-buffer conversion pass to remap misses",
+                        source.name()
+                    ));
                 }
                 let tex = prepared_texture(list, res, source.name(), &mut held, [1, 1])?;
                 // SAFETY: live D3D12 resource pinned in `held`.
                 let desc = unsafe { tex.GetDesc() };
                 if desc.Format.0 as u32 != source.format() {
-                    return Err(format!("{}: format {} is not {}", source.name(), desc.Format.0, source.format()));
+                    return Err(format!(
+                        "{}: format {} is not {}",
+                        source.name(),
+                        desc.Format.0,
+                        source.format()
+                    ));
                 }
                 Ok((tex, [desc.Width as u32, desc.Height]))
             });
@@ -757,7 +905,10 @@ pub(crate) fn gather(list: &HostList, render: [u32; 2], flags: u32, live_view: O
         }
     }
     let mut slot_tex = |slot: usize, name: &str| -> Result<ID3D12Resource, String> {
-        let &addr = bound.slots.get(slot).ok_or_else(|| format!("{name}: slot {slot} missing"))?;
+        let &addr = bound
+            .slots
+            .get(slot)
+            .ok_or_else(|| format!("{name}: slot {slot} missing"))?;
         prepared_texture(list, addr, name, &mut held, render)
     };
     if map.converts() {
@@ -787,10 +938,22 @@ pub(crate) fn gather(list: &HostList, render: [u32; 2], flags: u32, live_view: O
             Err(why) => return fallback(&why),
         };
         let inputs = [
-            convert::Input { texture: &albedo_in, view_format: map.pass[map.albedo] },
-            convert::Input { texture: &normals_in, view_format: map.pass[map.normals] },
-            convert::Input { texture: &rough_in, view_format: map.pass[map.roughness_slot()] },
-            convert::Input { texture: &specular_in, view_format: map.pass[map.specular] },
+            convert::Input {
+                texture: &albedo_in,
+                view_format: map.pass[map.albedo],
+            },
+            convert::Input {
+                texture: &normals_in,
+                view_format: map.pass[map.normals],
+            },
+            convert::Input {
+                texture: &rough_in,
+                view_format: map.pass[map.roughness_slot()],
+            },
+            convert::Input {
+                texture: &specular_in,
+                view_format: map.pass[map.specular],
+            },
         ];
         if let Some(why) = map.plain_normals_refused(convert::view_format(&inputs[1]).0 as u32) {
             return fallback(&format!("normals: {why}"));
@@ -800,7 +963,14 @@ pub(crate) fn gather(list: &HostList, render: [u32; 2], flags: u32, live_view: O
             .and_then(|slot| slot_tex(slot, "specular motion vectors").ok())
             // SAFETY: live D3D12 resource pinned in `held`.
             .filter(|t| matches!(unsafe { t.GetDesc() }.Format.0, 16 | 34));
-        let made = match convert::record(list, render, convert::Kinds::of(map), &inputs, hit_tex.as_ref().map(|(t, kind)| (t, *kind)), live_view.or_else(view)) {
+        let made = match convert::record(
+            list,
+            render,
+            convert::Kinds::of(map),
+            &inputs,
+            hit_tex.as_ref().map(|(t, kind)| (t, *kind)),
+            live_view.or_else(view),
+        ) {
             Ok(m) => m,
             Err(why) => return fallback(&why),
         };
@@ -863,7 +1033,10 @@ mod tests {
         let map = Map::parse(BUILT_IN).unwrap();
         assert_eq!(map.pass, vec![29, 28, 28, 28, 34, 28]);
         assert_eq!((map.albedo, map.specular, map.normals), (0, 2, 1));
-        assert_eq!((map.normals_kind, map.specular_kind, map.roughness), (Normals::Oct24, Specular::F0Squared, Roughness::Gloss(1)));
+        assert_eq!(
+            (map.normals_kind, map.specular_kind, map.roughness),
+            (Normals::Oct24, Specular::F0Squared, Roughness::Gloss(1))
+        );
         assert!(map.converts());
         assert_eq!(map.roughness_slot(), 1);
     }
@@ -871,11 +1044,19 @@ mod tests {
     #[test]
     fn hit_distance_is_fresh_for_four_frames() {
         for source in [HitSource::Full, HitSource::Half] {
-            assert!(fresh_hit(source, None, 10).unwrap_err().contains("not yet dispatched"));
+            assert!(
+                fresh_hit(source, None, 10)
+                    .unwrap_err()
+                    .contains("not yet dispatched")
+            );
             assert_eq!(fresh_hit(source, Some((0xabc, 10)), 10), Ok(0xabc));
             assert_eq!(fresh_hit(source, Some((0xabc, 6)), 10), Ok(0xabc));
             assert_eq!(fresh_hit(source, Some((0xabc, 12)), 10), Ok(0xabc));
-            assert!(fresh_hit(source, Some((0xabc, 5)), 10).unwrap_err().contains("last 4 frames"));
+            assert!(
+                fresh_hit(source, Some((0xabc, 5)), 10)
+                    .unwrap_err()
+                    .contains("last 4 frames")
+            );
         }
     }
 
@@ -899,13 +1080,17 @@ mod tests {
         assert!(Map::parse("albedo:0,specular:2,normals:1,roughness:1a").is_err());
         assert!(Map::parse("pass:29/28,albedo:0,specular:2,normals:1,roughness:1a").is_err());
         assert!(Map::parse("pass:29/28/_/28,albedo:0,specular:2,normals:1,roughness:1a").is_err());
-        assert!(Map::parse("pass:29/28/28,albedo:0,specular:2,normals:1oct24,roughness:1a").is_err());
+        assert!(
+            Map::parse("pass:29/28/28,albedo:0,specular:2,normals:1oct24,roughness:1a").is_err()
+        );
         assert!(Map::parse("pass:29/28/28,albedo:0,specular:2,normals:1,roughness:1").is_err());
     }
 
     #[test]
     fn map_parse_supports_unpacked_plain_layout() {
-        let map = Map::parse("pass:10/10/10/54/34,albedo:0,specular:2,normals:1,roughness:3,specmv:4").unwrap();
+        let map =
+            Map::parse("pass:10/10/10/54/34,albedo:0,specular:2,normals:1,roughness:3,specmv:4")
+                .unwrap();
         assert!(!map.converts());
         assert_eq!(map.roughness, Roughness::Slot(3));
         assert_eq!(map.specular_motion, Some(4));
@@ -1016,7 +1201,8 @@ mod tests {
             fov_degrees: 60.0,
             aspect: 16.0 / 9.0,
         };
-        let live = View::from_camera(&cam, [0.15, 10_000.0], 60.0f32.to_radians(), 16.0 / 9.0).expect("valid viewport camera");
+        let live = View::from_camera(&cam, [0.15, 10_000.0], 60.0f32.to_radians(), 16.0 / 9.0)
+            .expect("valid viewport camera");
 
         let mut words = vec![0u32; 51];
         for row in 0..3 {
@@ -1036,8 +1222,18 @@ mod tests {
 
         assert_eq!(constants.position, live.position);
         assert_eq!(constants.view_to_world[2], live.view_to_world[2]);
-        for (a, b) in constants.world_to_view.iter().flatten().zip(live.world_to_view.iter().flatten()) {
-            assert!((a - b).abs() < 1e-2, "{:?} != {:?}", constants.world_to_view, live.world_to_view);
+        for (a, b) in constants
+            .world_to_view
+            .iter()
+            .flatten()
+            .zip(live.world_to_view.iter().flatten())
+        {
+            assert!(
+                (a - b).abs() < 1e-2,
+                "{:?} != {:?}",
+                constants.world_to_view,
+                live.world_to_view
+            );
         }
     }
 
@@ -1073,7 +1269,8 @@ mod tests {
             aspect: 16.0 / 9.0,
         };
         let fov = 60.0f32.to_radians();
-        let view = View::from_camera(&cam, [10_000.0, 0.15], fov, 16.0 / 9.0).expect("valid viewport camera");
+        let view = View::from_camera(&cam, [10_000.0, 0.15], fov, 16.0 / 9.0)
+            .expect("valid viewport camera");
         let mul = |p: [f32; 4]| -> [f32; 4] {
             std::array::from_fn(|j| (0..4).map(|i| p[i] * view.world_to_view[i][j]).sum())
         };
@@ -1108,7 +1305,9 @@ mod tests {
         };
         let fov = 60.0f32.to_radians();
         // Mismatched FOV
-        assert!(View::from_camera(&cam, [0.15, 10_000.0], 45.0f32.to_radians(), 16.0 / 9.0).is_none());
+        assert!(
+            View::from_camera(&cam, [0.15, 10_000.0], 45.0f32.to_radians(), 16.0 / 9.0).is_none()
+        );
         // Mismatched near plane
         assert!(View::from_camera(&cam, [1.0, 10_000.0], fov, 16.0 / 9.0).is_none());
         // Non-unit axis

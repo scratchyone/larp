@@ -33,8 +33,8 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4,
 };
-use windows::core::{HRESULT, Interface, PCWSTR, w};
 use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
+use windows::core::{HRESULT, Interface, PCWSTR, w};
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, FILE_MAP_READ, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, PAGE_READONLY,
@@ -146,10 +146,8 @@ fn prepare_library(
     header[40..72].copy_from_slice(&stamp_bytes);
     header[72..88].copy_from_slice(&index_blake3_128);
 
-    let total_len = HEADER_SIZE
-        + d3d_blob.len()
-        + sorted_stored.len() * 16
-        + sorted_warm.len() * 16;
+    let total_len =
+        HEADER_SIZE + d3d_blob.len() + sorted_stored.len() * 16 + sorted_warm.len() * 16;
     PreparedLibrary {
         header,
         sorted_stored,
@@ -383,7 +381,10 @@ pub(super) fn compute_warm_stamp(
         u8::from(host.is_amd),
         u8::from(amd_glass_prepass),
     ]);
-    for list in [normalize_shader_list(leave_out), normalize_shader_list(skip_pipelines)] {
+    for list in [
+        normalize_shader_list(leave_out),
+        normalize_shader_list(skip_pipelines),
+    ] {
         h.update(&(list.len() as u64).to_le_bytes());
         for item in list {
             h.update(&(item.len() as u64).to_le_bytes());
@@ -401,8 +402,7 @@ fn current_warm_stamp(device: Option<&ID3D12Device>) -> Option<[u8; 32]> {
     let translator: Option<[u8; 32]> = None;
     let replace = crate::shader_replace::fingerprint();
     let leave_out = std::env::var("LARP_LEAVE_OUT").unwrap_or_default();
-    let amd_glass_prepass =
-        std::env::var_os("LARP_AMD_GLASS_PREPASS").is_some_and(|v| v == "1");
+    let amd_glass_prepass = std::env::var_os("LARP_AMD_GLASS_PREPASS").is_some_and(|v| v == "1");
     let skip_pipelines = std::env::var("LARP_SKIP_PIPELINES").unwrap_or_default();
     compute_warm_stamp(
         translator,
@@ -572,7 +572,9 @@ enum SlotState<T> {
 
 impl<T> LiveSlot<T> {
     const fn new() -> Self {
-        Self { state: RwLock::new(SlotState::Unopened) }
+        Self {
+            state: RwLock::new(SlotState::Unopened),
+        }
     }
 
     /// Whether an open was tried (whatever it gave). Never waits: while an
@@ -581,7 +583,9 @@ impl<T> LiveSlot<T> {
     fn opened(&self) -> bool {
         match self.state.try_read() {
             Ok(state) => !matches!(*state, SlotState::Unopened),
-            Err(std::sync::TryLockError::Poisoned(e)) => !matches!(*e.into_inner(), SlotState::Unopened),
+            Err(std::sync::TryLockError::Poisoned(e)) => {
+                !matches!(*e.into_inner(), SlotState::Unopened)
+            }
             Err(std::sync::TryLockError::WouldBlock) => false,
         }
     }
@@ -652,7 +656,10 @@ pub(crate) fn d3d12core_info() -> String {
     let ver = std::fs::read(&path)
         .ok()
         .and_then(|bytes| pe_fixed_file_version(&bytes))
-        .map_or_else(|| "unknown".to_owned(), |(a, b, c, d)| format!("{a}.{b}.{c}.{d}"));
+        .map_or_else(
+            || "unknown".to_owned(),
+            |(a, b, c, d)| format!("{a}.{b}.{c}.{d}"),
+        );
     format!("{path} ({ver})")
 }
 
@@ -661,12 +668,20 @@ fn pe_fixed_file_version(dll: &[u8]) -> Option<(u16, u16, u16, u16)> {
     let at = dll.windows(4).position(|w| w == sig)?;
     let ms = u32::from_le_bytes(dll.get(at + 8..at + 12)?.try_into().ok()?);
     let ls = u32::from_le_bytes(dll.get(at + 12..at + 16)?.try_into().ok()?);
-    Some(((ms >> 16) as u16, (ms & 0xffff) as u16, (ls >> 16) as u16, (ls & 0xffff) as u16))
+    Some((
+        (ms >> 16) as u16,
+        (ms & 0xffff) as u16,
+        (ls >> 16) as u16,
+        (ls & 0xffff) as u16,
+    ))
 }
 
 /// Safely preserves a refused/unreadable `.plib` file on disk by renaming it to
 /// `<file>.rejected` (never clobbering an existing larger `.rejected` backup).
-pub(super) fn preserve_rejected_file(dir: &Path, file_name: &str) -> std::io::Result<Option<PathBuf>> {
+pub(super) fn preserve_rejected_file(
+    dir: &Path,
+    file_name: &str,
+) -> std::io::Result<Option<PathBuf>> {
     let src = dir.join(file_name);
     let src_len = match std::fs::metadata(&src) {
         Ok(m) => m.len(),
@@ -699,7 +714,10 @@ pub(super) fn preserve_rejected_file(dir: &Path, file_name: &str) -> std::io::Re
 fn open_library_with_fallback(
     device1: &ID3D12Device1,
     loaded: LoadedMapping,
-) -> Result<(ID3D12PipelineLibrary, LibraryBacking, bool), (windows::core::Error, Option<windows::core::Error>, usize)> {
+) -> Result<
+    (ID3D12PipelineLibrary, LibraryBacking, bool),
+    (windows::core::Error, Option<windows::core::Error>, usize),
+> {
     let blob_len = loaded.d3d_blob().len();
     // SAFETY: `loaded.d3d_blob()` is 128-byte aligned and outlives `lib` inside `LibraryBacking::Mapped`.
     match unsafe { device1.CreatePipelineLibrary::<ID3D12PipelineLibrary>(loaded.d3d_blob()) } {
@@ -721,7 +739,10 @@ fn open_library_with_fallback(
 }
 
 /// A library made on `old`'s device from `backing`'s bytes, kept alive by it.
-fn remake_library(old: &ID3D12PipelineLibrary, backing: &Arc<LibraryBacking>) -> windows::core::Result<LiveLibrary> {
+fn remake_library(
+    old: &ID3D12PipelineLibrary,
+    backing: &Arc<LibraryBacking>,
+) -> windows::core::Result<LiveLibrary> {
     let mut device1: Option<ID3D12Device1> = None;
     // SAFETY: a plain query on a live object, into a local.
     unsafe { old.GetDevice(&mut device1) }?;
@@ -768,7 +789,10 @@ pub(super) const LARGE_LIBRARY_FLUSH_MAX_INTERVAL_MS: u64 = 900_000;
 
 pub(super) fn effective_periodic_flush_thresholds(stored_count: usize) -> (u64, u64) {
     if stored_count >= LARGE_LIBRARY_STORED_THRESHOLD {
-        (LARGE_LIBRARY_FLUSH_MIN_STORES, LARGE_LIBRARY_FLUSH_MAX_INTERVAL_MS)
+        (
+            LARGE_LIBRARY_FLUSH_MIN_STORES,
+            LARGE_LIBRARY_FLUSH_MAX_INTERVAL_MS,
+        )
     } else {
         (PERIODIC_FLUSH_MIN_STORES, PERIODIC_FLUSH_MAX_INTERVAL_MS)
     }
@@ -823,7 +847,9 @@ pub(crate) fn note_submission() {
 /// Whether gameplay is quiet at `now_ms`: no submission yet, none for
 /// `quiet_ms`, or `quiet_ms` 0 (never wait).
 pub(super) fn quiet_at(now_ms: u64, last_submission_ms: u64, quiet_ms: u64) -> bool {
-    quiet_ms == 0 || last_submission_ms == 0 || now_ms.saturating_sub(last_submission_ms) >= quiet_ms
+    quiet_ms == 0
+        || last_submission_ms == 0
+        || now_ms.saturating_sub(last_submission_ms) >= quiet_ms
 }
 
 fn gameplay_quiet() -> bool {
@@ -947,7 +973,10 @@ impl Drop for Domain {
         drop(self.live.take());
         drop(self.prev_live.take());
         *self.prewarm.get_mut().unwrap_or_else(|e| e.into_inner()) = PrewarmState::Unloaded;
-        *self.prev_prewarm.get_mut().unwrap_or_else(|e| e.into_inner()) = PrewarmState::Unloaded;
+        *self
+            .prev_prewarm
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner()) = PrewarmState::Unloaded;
         let deletes = std::mem::take(
             self.pending_deletes
                 .get_mut()
@@ -1020,11 +1049,7 @@ impl Domain {
         stamp
     }
 
-    fn load_file_into_prewarm(
-        &self,
-        prewarm: &mut PrewarmState,
-        device: Option<&ID3D12Device>,
-    ) {
+    fn load_file_into_prewarm(&self, prewarm: &mut PrewarmState, device: Option<&ID3D12Device>) {
         if !matches!(prewarm, PrewarmState::Unloaded) {
             return;
         }
@@ -1240,7 +1265,10 @@ impl Domain {
                 (&raw mut out).cast(),
             )
         };
-        match hr.ok().and_then(|()| out.ok_or_else(windows::core::Error::empty)) {
+        match hr
+            .ok()
+            .and_then(|()| out.ok_or_else(windows::core::Error::empty))
+        {
             Ok(lib) => {
                 let lib1 = lib.cast::<ID3D12PipelineLibrary1>().ok();
                 tracing::debug!(
@@ -1476,11 +1504,20 @@ impl Domain {
     }
 
     /// A store that found the library held by a flush: made once it lets go.
-    fn defer_store(&self, name_id: [u8; 16], pso: ID3D12PipelineState, pending_key: Option<[u8; 16]>) {
+    fn defer_store(
+        &self,
+        name_id: [u8; 16],
+        pso: ID3D12PipelineState,
+        pending_key: Option<[u8; 16]>,
+    ) {
         self.deferred_stores
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .push(DeferredStore { name_id, pso, pending_key });
+            .push(DeferredStore {
+                name_id,
+                pso,
+                pending_key,
+            });
         self.has_deferred.store(true, Ordering::Release);
     }
 
@@ -1496,7 +1533,10 @@ impl Domain {
             Err(std::sync::TryLockError::WouldBlock) => return,
         };
         let batch = {
-            let mut queue = self.deferred_stores.lock().unwrap_or_else(|e| e.into_inner());
+            let mut queue = self
+                .deferred_stores
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             self.has_deferred.store(false, Ordering::Release);
             std::mem::take(&mut *queue)
         };
@@ -1517,7 +1557,10 @@ impl Domain {
 
     #[cfg(test)]
     fn deferred_len(&self) -> usize {
-        self.deferred_stores.lock().unwrap_or_else(|e| e.into_inner()).len()
+        self.deferred_stores
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
     }
 
     fn record_warm_key(&self, key: [u8; 16]) {
@@ -1587,7 +1630,9 @@ impl Domain {
     }
 
     fn flush_inner(&self, quiet: &dyn Fn() -> bool) -> FlushOutcome {
-        let Some(dir) = &self.dir else { return FlushOutcome::Done };
+        let Some(dir) = &self.dir else {
+            return FlushOutcome::Done;
+        };
         let asked = || self.is_dirty() || self.recycle_asked.load(Ordering::Acquire);
         if !asked() {
             return FlushOutcome::Done;
@@ -1680,7 +1725,8 @@ impl Domain {
             if dirty {
                 self.dirty.store(false, Ordering::Release);
                 self.dirty_stores.store(0, Ordering::Release);
-                self.last_flush_ms.store(crate::host::now_ms().max(1), Ordering::Release);
+                self.last_flush_ms
+                    .store(crate::host::now_ms().max(1), Ordering::Release);
             }
             (backing, stored_vec, warm_vec, warm_stamp, retired)
         };
@@ -1739,7 +1785,11 @@ impl Domain {
             tracing::debug!(
                 domain = self.kind_name,
                 stored = stored_vec.len(),
-                warm = if warm_stamp.is_some() { warm_vec.len() } else { 0 },
+                warm = if warm_stamp.is_some() {
+                    warm_vec.len()
+                } else {
+                    0
+                },
                 mb = format_args!("{:.1}", total_len as f64 / 1e6),
                 "pipeline library: flushed"
             );
@@ -1751,8 +1801,16 @@ impl Domain {
     /// (the bytes `live` serialized to just now) in place of `live`, handing
     /// back the old one. `None`: `live` was replaced already or the driver
     /// refused its own bytes (the old library stays, as before a recycle).
-    fn recycle_primary(&self, live: &Arc<LiveLibrary>, backing: &Arc<LibraryBacking>) -> Option<Arc<LiveLibrary>> {
-        if !self.live.current().is_some_and(|now| Arc::ptr_eq(&now, live)) {
+    fn recycle_primary(
+        &self,
+        live: &Arc<LiveLibrary>,
+        backing: &Arc<LibraryBacking>,
+    ) -> Option<Arc<LiveLibrary>> {
+        if !self
+            .live
+            .current()
+            .is_some_and(|now| Arc::ptr_eq(&now, live))
+        {
             return None;
         }
         let next = match remake_library(&live.lib, backing) {
@@ -1915,13 +1973,7 @@ impl LibraryBackend {
                 false,
                 fixed_warm_stamp,
             ),
-            graphics: Domain::new(
-                "graphics",
-                GRAPHICS_FILE,
-                dir,
-                true,
-                fixed_warm_stamp,
-            ),
+            graphics: Domain::new("graphics", GRAPHICS_FILE, dir, true, fixed_warm_stamp),
         }
     }
 
@@ -1958,7 +2010,9 @@ impl LibraryBackend {
     pub(super) fn flush_periodic(&self, now_ms: u64, quiet: &dyn Fn() -> bool) -> FlushOutcome {
         let mut outcome = FlushOutcome::Done;
         for domain in [&self.compute, &self.graphics] {
-            if domain.periodic_flush_due(now_ms) && domain.flush_when(quiet) == FlushOutcome::Deferred {
+            if domain.periodic_flush_due(now_ms)
+                && domain.flush_when(quiet) == FlushOutcome::Deferred
+            {
                 outcome = FlushOutcome::Deferred;
             }
         }
@@ -2123,7 +2177,11 @@ pub(crate) fn recycle_soon(urgent: bool) {
     }
     let now = crate::host::now_ms();
     let last = LAST_RECYCLE_MS.load(Ordering::Relaxed);
-    let since = if last == 0 { u64::MAX } else { now.saturating_sub(last) };
+    let since = if last == 0 {
+        u64::MAX
+    } else {
+        now.saturating_sub(last)
+    };
     let pressure = !urgent && crate::cardmem::pressure();
     if !recycle_due(let_go, since, pressure, urgent) {
         return;
@@ -2138,7 +2196,8 @@ pub(crate) fn recycle_soon(urgent: bool) {
 
 fn any_recycle_asked() -> bool {
     BACKEND.get().and_then(Option::as_ref).is_some_and(|b| {
-        b.compute.recycle_asked.load(Ordering::Acquire) || b.graphics.recycle_asked.load(Ordering::Acquire)
+        b.compute.recycle_asked.load(Ordering::Acquire)
+            || b.graphics.recycle_asked.load(Ordering::Acquire)
     })
 }
 
@@ -2169,10 +2228,19 @@ fn enqueue_background_flush(all_domains: bool) {
                         wait_for_quiet();
                         let outcome = unsafe {
                             use windows::Win32::System::Threading::*;
-                            let bg = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN).is_ok();
-                            let outcome = if do_all { flush_in_quiet() } else { flush_periodic_in_quiet() };
+                            let bg =
+                                SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN)
+                                    .is_ok();
+                            let outcome = if do_all {
+                                flush_in_quiet()
+                            } else {
+                                flush_periodic_in_quiet()
+                            };
                             if bg {
-                                let _ = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END);
+                                let _ = SetThreadPriority(
+                                    GetCurrentThread(),
+                                    THREAD_MODE_BACKGROUND_END,
+                                );
                             }
                             outcome
                         };
@@ -2251,7 +2319,10 @@ pub(super) fn migrate_on_warm() -> bool {
     *ON.get_or_init(|| {
         let on = |name: &str| {
             std::env::var(name).is_ok_and(|v| {
-                matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "1" | "on" | "true" | "yes"
+                )
             })
         };
         on("LARP_PRELOAD") || on("LARP_LIBRARY_MIGRATE")
@@ -2533,7 +2604,12 @@ fn store_pipeline(
 }
 
 /// `StorePipeline` into the library live now; the caller holds `serialize_gate.read()`.
-fn store_now(name_id: &[u8; 16], name_w: &[u16; 33], pso: &ID3D12PipelineState, domain: &Domain) -> bool {
+fn store_now(
+    name_id: &[u8; 16],
+    name_w: &[u16; 33],
+    pso: &ID3D12PipelineState,
+    domain: &Domain,
+) -> bool {
     let _stripe = domain.stripes[usize::from(name_id[0])]
         .lock()
         .unwrap_or_else(|e| e.into_inner());

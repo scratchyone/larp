@@ -77,7 +77,9 @@ fn color_flags(color_space: DXGI_COLOR_SPACE_TYPE) -> u32 {
 fn switches() -> u32 {
     static FLAGS: OnceLock<u32> = OnceLock::new();
     *FLAGS.get_or_init(|| {
-        let Ok(list) = std::env::var("LARP_MVFG_OFF") else { return 0 };
+        let Ok(list) = std::env::var("LARP_MVFG_OFF") else {
+            return 0;
+        };
         let mut flags = 0;
         for name in list.split(',').map(str::trim) {
             flags |= match name {
@@ -92,7 +94,10 @@ fn switches() -> u32 {
             };
         }
         if flags != 0 {
-            tracing::info!(flags = format_args!("{flags:#x}"), "MVFG frame generation: rules off by LARP_MVFG_OFF={list}");
+            tracing::info!(
+                flags = format_args!("{flags:#x}"),
+                "MVFG frame generation: rules off by LARP_MVFG_OFF={list}"
+            );
         }
         flags
     })
@@ -156,13 +161,20 @@ unsafe impl Sync for Shared {}
 
 fn shared(device: &ID3D12Device) -> Result<&'static Shared, String> {
     static SHARED: OnceLock<Result<Shared, String>> = OnceLock::new();
-    SHARED.get_or_init(|| Shared::new(device)).as_ref().map_err(Clone::clone)
+    SHARED
+        .get_or_init(|| Shared::new(device))
+        .as_ref()
+        .map_err(Clone::clone)
 }
 
 fn compile(pass: usize) -> Result<Vec<u8>, String> {
     let source = format!("#define PASS {pass}\n{SOURCE}");
-    crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
-        .map_err(|error| format!("its pass {pass} did not compile ({error})"))
+    crate::host::compile(
+        &source,
+        windows::core::s!("main"),
+        windows::core::s!("cs_5_1"),
+    )
+    .map_err(|error| format!("its pass {pass} did not compile ({error})"))
 }
 
 impl Shared {
@@ -218,10 +230,14 @@ impl Shared {
             D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None)
                 .map_err(|e| format!("its root signature ({e})"))?;
             let blob = blob.ok_or("its root signature (no blob)")?;
-            let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+            let bytes = std::slice::from_raw_parts(
+                blob.GetBufferPointer().cast::<u8>(),
+                blob.GetBufferSize(),
+            );
             crate::pipeline::samplers::know_desc(device, &sampler);
-            let root: ID3D12RootSignature =
-                device.CreateRootSignature(0, bytes).map_err(|e| format!("its root signature ({e})"))?;
+            let root: ID3D12RootSignature = device
+                .CreateRootSignature(0, bytes)
+                .map_err(|e| format!("its root signature ({e})"))?;
             let views: ID3D12DescriptorHeap = device
                 .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: kind,
@@ -240,14 +256,20 @@ impl Shared {
             let pso = unsafe {
                 device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
                     pRootSignature: std::mem::transmute_copy(&root),
-                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: code.as_ptr().cast(),
+                        BytecodeLength: code.len(),
+                    },
                     ..Default::default()
                 })
             }
             .map_err(|e| format!("its pass {pass}'s pipeline ({e})"))?;
             pipelines.push(pso);
         }
-        tracing::info!(ms = started.elapsed().as_millis() as u64, "MVFG frame generation: {PASSES} passes compiled");
+        tracing::info!(
+            ms = started.elapsed().as_millis() as u64,
+            "MVFG frame generation: {PASSES} passes compiled"
+        );
         // SAFETY: plain queries of a live heap and device.
         unsafe {
             Ok(Shared {
@@ -294,23 +316,43 @@ unsafe impl Send for Context {}
 unsafe impl Sync for Context {}
 
 fn heap_default() -> D3D12_HEAP_PROPERTIES {
-    D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }
+    D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_DEFAULT,
+        ..Default::default()
+    }
 }
 
-fn make_resource(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES, what: &str) -> Result<ID3D12Resource, String> {
+fn make_resource(
+    desc: &D3D12_RESOURCE_DESC,
+    state: D3D12_RESOURCE_STATES,
+    what: &str,
+) -> Result<ID3D12Resource, String> {
     let host = crate::host::host().ok_or("no host device")?;
     let heap = heap_default();
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: plain creation of a resource.
-    unsafe { host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, desc, state, None, &mut made) }
-        .map_err(|e| format!("{what} could not be made ({e})"))?;
+    unsafe {
+        host.device.CreateCommittedResource(
+            &heap,
+            D3D12_HEAP_FLAG_NONE,
+            desc,
+            state,
+            None,
+            &mut made,
+        )
+    }
+    .map_err(|e| format!("{what} could not be made ({e})"))?;
     let made = made.ok_or_else(|| format!("{what} could not be made"))?;
     crate::hostmem::committed(crate::hostmem::Pool::FrameGen, &heap, &made);
     crate::residency::set_resource(&host.device, &made, crate::residency::Priority::Critical);
     Ok(made)
 }
 
-fn texture_desc(size: [u32; 2], format: DXGI_FORMAT, flags: D3D12_RESOURCE_FLAGS) -> D3D12_RESOURCE_DESC {
+fn texture_desc(
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+    flags: D3D12_RESOURCE_FLAGS,
+) -> D3D12_RESOURCE_DESC {
     D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
         Width: u64::from(size[0].max(1)),
@@ -318,7 +360,10 @@ fn texture_desc(size: [u32; 2], format: DXGI_FORMAT, flags: D3D12_RESOURCE_FLAGS
         DepthOrArraySize: 1,
         MipLevels: 1,
         Format: format,
-        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
         Flags: flags,
         ..Default::default()
     }
@@ -331,8 +376,12 @@ const HISTORY_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADE
 fn read_format(format: DXGI_FORMAT) -> DXGI_FORMAT {
     match format {
         DXGI_FORMAT_D32_FLOAT | DXGI_FORMAT_R32_TYPELESS => DXGI_FORMAT_R32_FLOAT,
-        DXGI_FORMAT_D32_FLOAT_S8X24_UINT | DXGI_FORMAT_R32G8X24_TYPELESS => DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS,
-        DXGI_FORMAT_D24_UNORM_S8_UINT | DXGI_FORMAT_R24G8_TYPELESS => DXGI_FORMAT_R24_UNORM_X8_TYPELESS,
+        DXGI_FORMAT_D32_FLOAT_S8X24_UINT | DXGI_FORMAT_R32G8X24_TYPELESS => {
+            DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS
+        }
+        DXGI_FORMAT_D24_UNORM_S8_UINT | DXGI_FORMAT_R24G8_TYPELESS => {
+            DXGI_FORMAT_R24_UNORM_X8_TYPELESS
+        }
         DXGI_FORMAT_D16_UNORM | DXGI_FORMAT_R16_TYPELESS => DXGI_FORMAT_R16_UNORM,
         DXGI_FORMAT_R16G16_TYPELESS => DXGI_FORMAT_R16G16_FLOAT,
         DXGI_FORMAT_R32G32_TYPELESS => DXGI_FORMAT_R32G32_FLOAT,
@@ -355,12 +404,20 @@ fn write_format(format: DXGI_FORMAT) -> DXGI_FORMAT {
 
 impl Context {
     /// A context for pictures of `size` and `format`, from inputs of `render` at most.
-    pub(crate) fn make(size: [u32; 2], format: DXGI_FORMAT, render: [u32; 2]) -> Result<Context, String> {
+    pub(crate) fn make(
+        size: [u32; 2],
+        format: DXGI_FORMAT,
+        render: [u32; 2],
+    ) -> Result<Context, String> {
         let host = crate::host::host().ok_or("no host device")?;
         shared(&host.device)?;
         let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
         let state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-        let dilated = make_resource(&texture_desc(render, DXGI_FORMAT_R16G16B16A16_FLOAT, uav), state, "the dilated motion")?;
+        let dilated = make_resource(
+            &texture_desc(render, DXGI_FORMAT_R16G16B16A16_FLOAT, uav),
+            state,
+            "the dilated motion",
+        )?;
         let elements = u64::from(render[0].max(1)) * u64::from(render[1].max(1));
         let keys_desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -369,7 +426,10 @@ impl Context {
             DepthOrArraySize: 1,
             MipLevels: 1,
             Format: DXGI_FORMAT_UNKNOWN,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
             Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
             Flags: uav,
             ..Default::default()
@@ -382,11 +442,21 @@ impl Context {
             if l > 0 {
                 s = [s[0].div_ceil(2).max(1), s[1].div_ceil(2).max(1)];
             }
-            levels.push(make_resource(&texture_desc(s, DXGI_FORMAT_R16G16B16A16_FLOAT, uav), state, "a motion level")?);
+            levels.push(make_resource(
+                &texture_desc(s, DXGI_FORMAT_R16G16B16A16_FLOAT, uav),
+                state,
+                "a motion level",
+            )?);
             level_size.push(s);
         }
-        let picture = make_resource(&texture_desc(size, format, D3D12_RESOURCE_FLAG_NONE), HISTORY_REST, "the picture before")?;
-        let memory = 8 * u64::from(render[0]) * u64::from(render[1]) * 2 + elements * 4 + 4 * u64::from(size[0]) * u64::from(size[1]);
+        let picture = make_resource(
+            &texture_desc(size, format, D3D12_RESOURCE_FLAG_NONE),
+            HISTORY_REST,
+            "the picture before",
+        )?;
+        let memory = 8 * u64::from(render[0]) * u64::from(render[1]) * 2
+            + elements * 4
+            + 4 * u64::from(size[0]) * u64::from(size[1]);
         Ok(Context {
             size,
             format,
@@ -409,11 +479,19 @@ impl Context {
 
     /// Records the generation of `f.outputs.len()` frames between the frame before and `f`'s picture on `list`,
     /// at even steps; Err: what failed.
-    pub(crate) fn generate(&self, list: &ID3D12GraphicsCommandList, f: &Frame) -> Result<(), String> {
+    pub(crate) fn generate(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        f: &Frame,
+    ) -> Result<(), String> {
         let host = crate::host::host().ok_or("no host device")?;
         let device = &host.device;
         let shared = shared(device)?;
-        if f.size != self.size || f.format != self.format || f.render[0] > self.render[0] || f.render[1] > self.render[1] {
+        if f.size != self.size
+            || f.format != self.format
+            || f.render[0] > self.render[0]
+            || f.render[1] > self.render[1]
+        {
             return Err(format!(
                 "the frame ({}x{} format {}, render {}x{}) does not fit the context",
                 f.size[0], f.size[1], f.format.0, f.render[0], f.render[1]
@@ -441,11 +519,20 @@ impl Context {
             })
         };
         if !fits(&history.depth, f.depth) || !fits(&history.vectors, f.vectors) {
-            history.depth = Some(make_resource(&like(f.depth), HISTORY_REST, "the depth before")?);
-            history.vectors = Some(make_resource(&like(f.vectors), HISTORY_REST, "the motion vectors before")?);
+            history.depth = Some(make_resource(
+                &like(f.depth),
+                HISTORY_REST,
+                "the depth before",
+            )?);
+            history.vectors = Some(make_resource(
+                &like(f.vectors),
+                HISTORY_REST,
+                "the motion vectors before",
+            )?);
             history.valid = false;
         }
-        let (Some(depth_a), Some(vectors_a)) = (history.depth.clone(), history.vectors.clone()) else {
+        let (Some(depth_a), Some(vectors_a)) = (history.depth.clone(), history.vectors.clone())
+        else {
             return Err("no copies of the frame before".to_owned());
         };
         let show_b = !history.valid || f.reset;
@@ -456,8 +543,16 @@ impl Context {
         if show_b {
             flags |= F_SHOW_B;
         }
-        let a_render = if history.valid { history.render } else { f.render };
-        let a_scale = if history.valid { history.vectors_scale } else { f.vectors_scale };
+        let a_render = if history.valid {
+            history.render
+        } else {
+            f.render
+        };
+        let a_scale = if history.valid {
+            history.vectors_scale
+        } else {
+            f.vectors_scale
+        };
         let base = Constants {
             rsz: [f.render[0].max(1), f.render[1].max(1)],
             rsz_a: [a_render[0].max(1), a_render[1].max(1)],
@@ -474,26 +569,40 @@ impl Context {
 
         // The tables: one per generated frame, alike but for the output.
         let first = shared.next.fetch_add(count as u32, Relaxed);
-        let srv = |resource: &ID3D12Resource, format: DXGI_FORMAT, at: D3D12_CPU_DESCRIPTOR_HANDLE| {
-            let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                Format: read_format(format),
-                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
-                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                    Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
-                },
+        let srv =
+            |resource: &ID3D12Resource, format: DXGI_FORMAT, at: D3D12_CPU_DESCRIPTOR_HANDLE| {
+                let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: read_format(format),
+                    ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Texture2D: D3D12_TEX2D_SRV {
+                            MostDetailedMip: 0,
+                            MipLevels: 1,
+                            ..Default::default()
+                        },
+                    },
+                };
+                // SAFETY: a live resource and a slot of our heap.
+                unsafe { device.CreateShaderResourceView(resource, Some(&desc), at) };
             };
-            // SAFETY: a live resource and a slot of our heap.
-            unsafe { device.CreateShaderResourceView(resource, Some(&desc), at) };
-        };
-        let uav_tex = |resource: &ID3D12Resource, format: DXGI_FORMAT, at: D3D12_CPU_DESCRIPTOR_HANDLE| {
+        let uav_tex = |resource: &ID3D12Resource,
+                       format: DXGI_FORMAT,
+                       at: D3D12_CPU_DESCRIPTOR_HANDLE| {
             let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
                 Format: format,
                 ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
-                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 } },
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Texture2D: D3D12_TEX2D_UAV {
+                        MipSlice: 0,
+                        PlaneSlice: 0,
+                    },
+                },
             };
             // SAFETY: a live resource and a slot of our heap.
-            unsafe { device.CreateUnorderedAccessView(resource, None::<&ID3D12Resource>, Some(&desc), at) };
+            unsafe {
+                device.CreateUnorderedAccessView(resource, None::<&ID3D12Resource>, Some(&desc), at)
+            };
         };
         let format_of = |r: &ID3D12Resource| {
             // SAFETY: a live resource.
@@ -502,7 +611,9 @@ impl Context {
         let mut tables = Vec::with_capacity(count);
         for k in 0..count {
             let slot = (first + k as u32) % TABLES * TABLE;
-            let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: shared.cpu + ((slot + at) * shared.step) as usize };
+            let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: shared.cpu + ((slot + at) * shared.step) as usize,
+            };
             srv(&history.picture, f.format, cpu(0));
             srv(f.picture, f.format, cpu(1));
             srv(f.depth, format_of(f.depth), cpu(2));
@@ -522,12 +633,21 @@ impl Context {
                 },
             };
             // SAFETY: a live buffer and a slot of our heap.
-            unsafe { device.CreateUnorderedAccessView(&self.keys, None::<&ID3D12Resource>, Some(&keys), cpu(7)) };
+            unsafe {
+                device.CreateUnorderedAccessView(
+                    &self.keys,
+                    None::<&ID3D12Resource>,
+                    Some(&keys),
+                    cpu(7),
+                )
+            };
             for (l, level) in self.levels.iter().enumerate() {
                 uav_tex(level, DXGI_FORMAT_R16G16B16A16_FLOAT, cpu(8 + l as u32));
             }
             uav_tex(&f.outputs[k], write_format(f.format), cpu(15));
-            tables.push(D3D12_GPU_DESCRIPTOR_HANDLE { ptr: shared.gpu + u64::from(slot * shared.step) });
+            tables.push(D3D12_GPU_DESCRIPTOR_HANDLE {
+                ptr: shared.gpu + u64::from(slot * shared.step),
+            });
         }
 
         let groups = |s: [u32; 2]| (s[0].div_ceil(8), s[1].div_ceil(8));
@@ -535,14 +655,19 @@ impl Context {
             Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
             Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
             Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(None) }),
+                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                    pResource: std::mem::ManuallyDrop::new(None),
+                }),
             },
         };
         // SAFETY: an open list; our heap, root signature and pipelines, live for the run; tables written above;
         // resources that live at least as long as the list (the context's, kept by the caller until its lists have
         // run; the caller's inputs and pictures, likewise).
         unsafe {
-            let dispatch = |pass: usize, table: D3D12_GPU_DESCRIPTOR_HANDLE, c: &Constants, size: [u32; 2]| {
+            let dispatch = |pass: usize,
+                            table: D3D12_GPU_DESCRIPTOR_HANDLE,
+                            c: &Constants,
+                            size: [u32; 2]| {
                 list.SetPipelineState(&shared.pipelines[pass]);
                 list.SetComputeRoot32BitConstants(0, CONSTANTS, (c as *const Constants).cast(), 0);
                 list.SetComputeRootDescriptorTable(1, table);
@@ -577,12 +702,20 @@ impl Context {
             // This frame becomes the frame before.
             let copy = |from: &ID3D12Resource, to: &ID3D12Resource| {
                 list.ResourceBarrier(&[
-                    transition(from, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                    transition(
+                        from,
+                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    ),
                     transition(to, HISTORY_REST, D3D12_RESOURCE_STATE_COPY_DEST),
                 ]);
                 list.CopyResource(to, from);
                 list.ResourceBarrier(&[
-                    transition(from, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                    transition(
+                        from,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    ),
                     transition(to, D3D12_RESOURCE_STATE_COPY_DEST, HISTORY_REST),
                 ]);
             };
@@ -621,7 +754,8 @@ pub(crate) fn interface(
     let shared = shared(device)?;
     // SAFETY: live resources.
     let (a, b) = unsafe { (picture.GetDesc(), hudless.GetDesc()) };
-    if (a.Width, a.Height) != (b.Width, b.Height) || read_format(a.Format) != read_format(b.Format) {
+    if (a.Width, a.Height) != (b.Width, b.Height) || read_format(a.Format) != read_format(b.Format)
+    {
         return Err(format!(
             "the picture ({}x{} format {}) and the one without the interface ({}x{} format {}) differ",
             a.Width, a.Height, a.Format.0, b.Width, b.Height, b.Format.0
@@ -630,7 +764,11 @@ pub(crate) fn interface(
     if outputs.is_empty() {
         return Ok(());
     }
-    let constants = Constants { osz: size, flags: color_flags(color_space), ..Default::default() };
+    let constants = Constants {
+        osz: size,
+        flags: color_flags(color_space),
+        ..Default::default()
+    };
     // One table a frame: t0 the picture, t1 the one without the interface, u9 the frame; the pass reads no other.
     let first = shared.next.fetch_add(outputs.len() as u32, Relaxed);
     let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -638,31 +776,46 @@ pub(crate) fn interface(
         ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
         Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
         Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-            Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
+            Texture2D: D3D12_TEX2D_SRV {
+                MostDetailedMip: 0,
+                MipLevels: 1,
+                ..Default::default()
+            },
         },
     };
     let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
         Format: write_format(format),
         ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
-        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 } },
+        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+            Texture2D: D3D12_TEX2D_UAV {
+                MipSlice: 0,
+                PlaneSlice: 0,
+            },
+        },
     };
     let mut tables = Vec::with_capacity(outputs.len());
     for (k, output) in outputs.iter().enumerate() {
         let slot = (first + k as u32) % TABLES * TABLE;
-        let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: shared.cpu + ((slot + at) * shared.step) as usize };
+        let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: shared.cpu + ((slot + at) * shared.step) as usize,
+        };
         // SAFETY: live resources and slots of our heap.
         unsafe {
             device.CreateShaderResourceView(picture, Some(&srv), cpu(0));
             device.CreateShaderResourceView(hudless, Some(&srv), cpu(1));
             device.CreateUnorderedAccessView(output, None::<&ID3D12Resource>, Some(&uav), cpu(15));
         }
-        tables.push(D3D12_GPU_DESCRIPTOR_HANDLE { ptr: shared.gpu + u64::from(slot * shared.step) });
+        tables.push(D3D12_GPU_DESCRIPTOR_HANDLE {
+            ptr: shared.gpu + u64::from(slot * shared.step),
+        });
     }
     let all_uav = D3D12_RESOURCE_BARRIER {
         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
         Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
         Anonymous: D3D12_RESOURCE_BARRIER_0 {
-            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(None) }),
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                pResource: std::mem::ManuallyDrop::new(None),
+            }),
         },
     };
     // SAFETY: an open list; our heap, root signature and pipeline, live for the run; tables written above; the

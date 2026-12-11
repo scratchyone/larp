@@ -53,7 +53,8 @@ const KINDS: [&str; 10] = [
 /// Since the last line, by place: tables looked at, then their entries by
 /// kind.
 static TABLES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-static ENTRIES: [[AtomicU64; KINDS.len()]; 2] = [const { [const { AtomicU64::new(0) }; KINDS.len()] }; 2];
+static ENTRIES: [[AtomicU64; KINDS.len()]; 2] =
+    [const { [const { AtomicU64::new(0) }; KINDS.len()] }; 2];
 
 /// A table entry whose slot named no texture: the place, the table, the
 /// entry, the slot and the kind.
@@ -97,7 +98,11 @@ fn kind(handle: u64) -> (usize, String) {
                     }
                 }
                 View::Unordered(_, _, desc) => {
-                    if view.is_buffer() || desc.is_some_and(|d| d[1] == BUFFER_DIMENSION) { BUFFER } else { UNORDERED }
+                    if view.is_buffer() || desc.is_some_and(|d| d[1] == BUFFER_DIMENSION) {
+                        BUFFER
+                    } else {
+                        UNORDERED
+                    }
                 }
                 View::Placed(unordered, resource, _) => {
                     if resource[0] == BUFFER_DIMENSION {
@@ -110,7 +115,11 @@ fn kind(handle: u64) -> (usize, String) {
                 }
                 View::Sampler(_) | View::ConsoleSampler(_) => OTHER_WORD,
             };
-            let what = if matches!(kind, TEXTURE | NULL_TEXTURE) { String::new() } else { format!("{view:?}") };
+            let what = if matches!(kind, TEXTURE | NULL_TEXTURE) {
+                String::new()
+            } else {
+                format!("{view:?}")
+            };
             (kind, what)
         }
     }
@@ -139,7 +148,14 @@ pub fn table(place: usize, material: usize, table: usize, base: u64, slots: &[u3
                 s.times += 1;
                 false
             } else if seen.len() < KEPT {
-                seen.insert(key, Seen { frames: [frame; 2], times: 1, material });
+                seen.insert(
+                    key,
+                    Seen {
+                        frames: [frame; 2],
+                        times: 1,
+                        material,
+                    },
+                );
                 true
             } else {
                 NOT_KEPT.fetch_add(1, Relaxed);
@@ -165,7 +181,8 @@ pub fn table(place: usize, material: usize, table: usize, base: u64, slots: &[u3
 pub(crate) fn line(frames: f64) {
     for (place, name) in PLACES.iter().enumerate() {
         let tables = TABLES[place].swap(0, Relaxed);
-        let entries: [u64; KINDS.len()] = std::array::from_fn(|k| ENTRIES[place][k].swap(0, Relaxed));
+        let entries: [u64; KINDS.len()] =
+            std::array::from_fn(|k| ENTRIES[place][k].swap(0, Relaxed));
         if tables == 0 {
             continue;
         }
@@ -179,7 +196,11 @@ pub(crate) fn line(frames: f64) {
             "  material tables at {name}, per frame: {:.1} tables, {:.1} entries that name a texture view; others: {}",
             tables as f64 / frames,
             entries[TEXTURE] as f64 / frames,
-            if by.is_empty() { "none".to_owned() } else { by.join(", ") }
+            if by.is_empty() {
+                "none".to_owned()
+            } else {
+                by.join(", ")
+            }
         );
     }
     let guard = SEEN.lock().unwrap_or_else(|e| e.into_inner());
@@ -197,10 +218,22 @@ pub(crate) fn line(frames: f64) {
         .iter()
         .enumerate()
         .filter(|(_, c)| c[0] != 0)
-        .map(|(k, c)| format!("{} of {} ({} seen in the last 600 frames)", c[0], KINDS[k], c[1]))
+        .map(|(k, c)| {
+            format!(
+                "{} of {} ({} seen in the last 600 frames)",
+                c[0], KINDS[k], c[1]
+            )
+        })
         .collect();
-    let mut long: Vec<(&Key, &Seen)> =
-        seen.iter().filter(|(k, _)| matches!(usize::from(k.4), BUFFER | CONSTANT | UNORDERED | WAITING | ENDED)).collect();
+    let mut long: Vec<(&Key, &Seen)> = seen
+        .iter()
+        .filter(|(k, _)| {
+            matches!(
+                usize::from(k.4),
+                BUFFER | CONSTANT | UNORDERED | WAITING | ENDED
+            )
+        })
+        .collect();
     long.sort_unstable_by_key(|(k, s)| (std::cmp::Reverse(s.frames[1] - s.frames[0]), **k));
     let long: Vec<String> = long
         .iter()
@@ -225,6 +258,10 @@ pub(crate) fn line(frames: f64) {
          kind, a held-back or an ended one, the 8 seen over the most frames: {}",
         by.join(", "),
         NOT_KEPT.load(Relaxed),
-        if long.is_empty() { "none".to_owned() } else { long.join("; ") }
+        if long.is_empty() {
+            "none".to_owned()
+        } else {
+            long.join("; ")
+        }
     );
 }
