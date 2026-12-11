@@ -802,7 +802,7 @@ fn start() -> bool {
     };
     let dir = PathBuf::from(dir);
     let others: Vec<PathBuf> =
-        ["LARP_DATA_DIR", "LARP_CACHE_DIR"].iter().filter_map(|v| crate::switch::var_os(v)).map(PathBuf::from).collect();
+        ["LARP_DATA_DIR", "LARP_CACHE_DIR"].iter().filter_map(crate::switch::var_os).map(PathBuf::from).collect();
     if let Err(why) = dir_allowed(&dir, &others) {
         tracing::warn!("hotab: off: LARP_HOTAB_DIR refused: {why}");
         return false;
