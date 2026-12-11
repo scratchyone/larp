@@ -3307,11 +3307,17 @@ impl LazySplit {
         // pixel stage: a vertex stage has no output limit), and the pixel
         // stage's own refusals checked against it.
         let Some(ms) = self.ms.translated().map(|t| t.host.dxil.as_slice()) else {
+            crate::meshsplit::refused_at(0, &self.ms.hash);
             return self.refuse();
         };
-        if larp_shader::emit::mesh_outputs_over_limit(ms)
-            || pixel.is_some_and(|px| larp_shader::emit::split_pixel_compatible(ms, px).is_err())
+        if larp_shader::emit::mesh_outputs_over_limit(ms) {
+            crate::meshsplit::refused_at(1, &self.ms.hash);
+            return self.refuse();
+        }
+        if let Some(px) = pixel
+            && let Err(e) = larp_shader::emit::split_pixel_compatible(ms, px)
         {
+            crate::meshsplit::refused_at(2, &format!("{}: {e}", self.ms.hash));
             return self.refuse();
         }
         match mesh_split(self, pixel) {
@@ -3345,8 +3351,10 @@ fn mesh_split(l: &LazySplit, pixel: Option<&[u8]>) -> Made {
     // aligned runs of the group's threads.
     if !larp_shader::emit::host_uses_wave32() {
         crate::meshsplit::MADE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        crate::meshsplit::refused_at(4, &l.ms.hash);
         return Made::Refused;
     }
+    // (A refusal of the split translation is counted where it is made.)
     let Some(split) = l.ms.split_code(None) else {
         return Made::Refused;
     };
@@ -3354,11 +3362,13 @@ fn mesh_split(l: &LazySplit, pixel: Option<&[u8]>) -> Made {
         if super::blobs::passed_over() {
             return Made::Later;
         }
-        if crate::meshsplit::MADE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
-            tracing::warn!(what, error = ?e, ?shaders, "mesh as vs: split pipelines not made, the mesh pipeline draws (said once)");
-        } else {
-            tracing::debug!(what, error = ?e, ?shaders, "mesh as vs: split pipelines not made");
-        }
+        crate::meshsplit::MADE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let step = match what {
+            "index program" => 6,
+            "graphics pipeline" => 7,
+            _ => 5,
+        };
+        crate::meshsplit::refused_at(step, &format!("{what}: {e:?} {shaders:?}"));
         Made::Refused
     };
     let Some(((gp, gs), (cp, cs))) = split_root_keys(&l.params, &l.samplers, l.first) else {

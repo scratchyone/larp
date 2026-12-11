@@ -98,6 +98,33 @@ pub(crate) fn is_mesh_only(class: u64) -> bool {
     MESH_ONLY_ANY.load(Relaxed) && MESH_ONLY.read().unwrap_or_else(|e| e.into_inner()).contains(&class)
 }
 
+/// Why a mesh pipeline's split was not made, by step ([`refused_at`]).
+pub(crate) const REFUSAL_STEPS: [&str; 8] = [
+    "no translation",
+    "outputs over the limit",
+    "pixel stage",
+    "split translation",
+    "not waves of 32",
+    "root signature",
+    "index program",
+    "graphics pipeline",
+];
+pub(crate) static REFUSED_AT: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+/// A mesh pipeline's split was not made at step `step` ([`REFUSAL_STEPS`]):
+/// counted, and the first of each step said at warn with `detail` (and the
+/// host's debug messages, when its debug layer is on).
+pub(crate) fn refused_at(step: usize, detail: &dyn std::fmt::Display) {
+    if REFUSED_AT[step].fetch_add(1, Relaxed) == 0 {
+        tracing::warn!(step = REFUSAL_STEPS[step], %detail, "mesh as vs: a split refused (said once a step)");
+        if let Some(messages) = crate::host::host().and_then(|h| h.log_messages()) {
+            tracing::warn!(%messages, "mesh as vs: the host's messages at that refusal");
+        }
+    } else {
+        tracing::debug!(step = REFUSAL_STEPS[step], %detail, "mesh as vs: a split refused");
+    }
+}
+
 /// Counts a mesh dispatch run as one for `why`, said once a reason.
 pub(crate) fn fell_back(why: Fallback) {
     let n = FELL_BACK[why as usize].fetch_add(1, Relaxed);
@@ -124,7 +151,7 @@ pub(crate) fn translated(hash: &str, result: Result<(), &larp_shader::ShaderErro
 /// translation or the disk).
 pub(crate) fn refused(hash: &str, why: &str) {
     TRANSLATED[1].fetch_add(1, Relaxed);
-    tracing::debug!(hash, why, "mesh as vs: not split");
+    refused_at(3, &format!("{hash}: {why}"));
 }
 
 /// A split mesh dispatch was drawn: said at the first and every power of
@@ -654,7 +681,7 @@ pub(crate) fn frame() {
     tracing::info!(
         "mesh_split: drawn_mesh={} new_gen={} old_gen={} split_made={} split_refused={} ms_classes={} \
          refused_classes={} held={} pending_split={} pending_upgrade={} mixed_frames={} kept={} found={} \
-         split_pso={} split_pso_refused={}",
+         split_pso={} split_pso_refused={} refused_at={}",
         SEEN[0].load(Relaxed) + SEEN[1].load(Relaxed),
         SEEN[0].load(Relaxed),
         SEEN[1].load(Relaxed),
@@ -670,6 +697,12 @@ pub(crate) fn frame() {
         FOUND.load(Relaxed),
         MADE[0].load(Relaxed),
         MADE[1].load(Relaxed),
+        REFUSAL_STEPS
+            .iter()
+            .zip(&REFUSED_AT)
+            .map(|(step, n)| format!("{}:{}", step.replace(' ', "_"), n.load(Relaxed)))
+            .collect::<Vec<_>>()
+            .join(","),
     );
 }
 
