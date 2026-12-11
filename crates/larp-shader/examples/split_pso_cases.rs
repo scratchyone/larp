@@ -1,7 +1,7 @@
 //! split_pso_cases <created-shaders.bin> <out-dir> <ms hash>:<ps hash>,...
 //! The PSO cases of the mesh program split (`emit::split_mesh_program`): per
 //! pair, under windy's host settings (NVIDIA, wave32, view heap 999999,
-//! title end 606783, f16 RTZ, native 16-bit), `<out>/<ms>_<ps>/`:
+//! title end 606782 (the host's title_end(1,000,000)), f16 RTZ, native 16-bit), `<out>/<ms>_<ps>/`:
 //! - `ms.dxil`: the mesh program as the host binds it with this pixel stage
 //!   (its translation, or `translate_mesh_for` when over 32 KiB of output);
 //! - `ps.dxil`, `ps_quad.dxil`: the pixel stage, and its quad mask variant;
@@ -68,7 +68,8 @@ fn main() {
     emit::set_host_native16(true);
     emit::set_host_nvidia(true);
     emit::set_view_heap_limit(999_999);
-    emit::set_view_title_limit(606_783);
+    emit::set_view_title_limit(606_782);
+    larp_shader::emit::set_split_debug(std::env::var_os("LARP_SPLIT_DEBUG").is_some());
     let by_hash: HashMap<String, usize> = cs.iter().enumerate().map(|(i, c)| (hash(c), i)).collect();
     let out = std::path::Path::new(&a[2]);
     for pair in a[3].split(',') {

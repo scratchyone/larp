@@ -1451,8 +1451,7 @@ impl Module {
     /// whatever else they do. Branches are left out (two programs that differ
     /// only in them share a key: a key may group more programs than compute
     /// alike, never fewer). Reads of resources count by their operation and
-    /// type alone, not by where they read (`LARP_SPLIT_CLASS_BY_BINDING`, a
-    /// diagnostic: by where they read too). None: no such output is stored.
+    /// type alone, not by where they read. None: no such output is stored.
     pub(crate) fn position_class(&self, outputs: &[u32]) -> Option<[u8; 32]> {
         let roles = self.roles();
         let reached = self.reached();
@@ -1506,9 +1505,7 @@ impl Module {
                     // A read of a resource (a handle, a constant buffer, a view):
                     // by its operation and type alone, not where it reads (two
                     // programs that bind their inputs at other places share a key).
-                    if let Op::Call(f, _) = &inst.op
-                        && std::env::var_os("LARP_SPLIT_CLASS_BY_BINDING").is_none()
-                    {
+                    if let Op::Call(f, _) = &inst.op {
                         let name = m.funcs[*f as usize].name.as_str();
                         let s = name.strip_prefix("dx.op.").unwrap_or(name);
                         let class = s.split('.').next().unwrap_or_default();
@@ -1585,7 +1582,7 @@ impl Module {
         })
     }
 
-    /// `v` written out to depth `d` (for `LARP_SPLIT_DEBUG`).
+    /// `v` written out to depth `d` (for [`super::super::super::mesh_split::set_split_debug`]).
     fn expr(&self, v: V, d: u32) -> String {
         match v {
             V::Const(_) => self.int_value(v).map_or("k".into(), |k| k.to_string()),
@@ -1886,9 +1883,9 @@ impl Module {
     }
 }
 
-/// `LARP_SPLIT_DEBUG`: why a split stops, on stderr.
+/// Why a split stops, on stderr, while [`super::super::super::mesh_split::set_split_debug`] is on.
 fn debug_split(what: impl FnOnce() -> String) {
-    if std::env::var_os("LARP_SPLIT_DEBUG").is_some() {
+    if super::super::super::mesh_split::split_debug() {
         eprintln!("split: {}", what());
     }
 }
@@ -1939,7 +1936,7 @@ impl Module {
             limit: SPLIT_DEPTH,
         };
         let out: Vec<bool> = values.iter().map(|&v| uni.value(v, 0)).collect();
-        if std::env::var_os("LARP_SPLIT_DEBUG").is_some() {
+        if super::super::super::mesh_split::split_debug() {
             // Each value not shown alike: the first value on its way whose
             // operands all are (what the proof stops at).
             for (&v, _) in values.iter().zip(&out).filter(|x| !*x.1) {
