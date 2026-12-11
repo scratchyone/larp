@@ -1,26 +1,23 @@
 //! [`LOOP_SINK`](crate::emit::loop_sink): register pressure of compute programs whose
-//! loops read values loaded before the loop.
+//! loops read values made before the loop.
 //!
-//! A value a read-only load gives before a loop and the loop uses on its trips stays in a
-//! register for the whole loop. On NVIDIA that is where hot compute programs lose
-//! occupancy (HOME-3182: 1868 keeps about 123 registers live into its main loop; 31 of
-//! its DXIL live-ins are components of loads from read-only views made before it).
+//! A value made before a loop and read on its trips stays in a register for the whole
+//! loop. On NVIDIA that is where hot compute programs lose occupancy (HOME-3182: 1868
+//! keeps about 123 registers live into its main loop; many are title-memory page entries
+//! and the handles made from them).
 //!
-//! `sink_loads_into_loops` makes such a load again in each block of the loop that uses
-//! one of its components, before the first use there, and those uses read the copy:
-//! - the load reads a read-only view (`rawBufferLoad`/`bufferLoad`/`textureLoad` of an
-//!   `annotateHandle` whose properties are not a UAV's, or `cbufferLoadLegacy`), so the
-//!   copy reads what the original read: the same op on the same operands;
-//! - every use outside the component's block is in a loop the block is not in,
-//!   at most [`MAX_DEPTH`] loops deeper (a copy in an inner loop runs on its trips), at
-//!   most [`MAX_BLOCKS`] blocks, and no use is a phi or a branch condition;
-//! - every operand of the load is a constant or a value that loop reads anyway, so the
-//!   copy makes nothing live through the loop that was not already.
-//!
-//! The component then dies where it was made instead of living through the loop. Values
-//! are bit-identical by construction (a read of a view nothing in the dispatch may
-//! write); `LARP_OPT_LOOP_SINK_CHECK` also runs the CPU interpreter on the program
-//! before and after and keeps the original on any difference.
+//! For each loop (largest first) `sink_loads_into_loops` takes the values made outside it
+//! that are pure arithmetic, reads of views the program cannot change (`rawBufferLoad`/
+//! `bufferLoad`/`textureLoad` of an `annotateHandle` that is not a UAV's, or
+//! `cbufferLoadLegacy`), their components, or handles, and whose every use is in the loop
+//! (at most [`MAX_DEPTH`] loops deeper, never a phi or a branch condition) or by another
+//! such value. Their leaves are constants or values the loop reads anyway. Each block of
+//! the loop that reads one gets its own copy of what it needs (at most [`MAX_TREE`]
+//! values), before the first read there; the originals die. Nothing new is live through
+//! the loop, and every copy is the same op on the same operands (a read of a view nothing
+//! in the dispatch may write), so values are bit-identical. `LARP_OPT_LOOP_SINK_CHECK`
+//! also runs the CPU interpreter on the program before and after and keeps the original
+//! on any difference.
 
 use super::super::{Inst, Module, Op, Term, V, for_each_operand};
 use super::map_operands;
@@ -29,6 +26,8 @@ use super::map_operands;
 const MAX_BLOCKS: usize = 4;
 /// Most loops deeper than its block a component is loaded again in.
 const MAX_DEPTH: usize = 2;
+/// Most values made again in one block of the loop.
+const MAX_TREE: usize = 24;
 
 impl Module {
     /// Whether `id` is a load of a view the program cannot change.
@@ -46,27 +45,61 @@ impl Module {
         }
     }
 
-    /// See the module notes. Returns how many components were made again.
-    pub(super) fn sink_loads_into_loops(&mut self) -> usize {
-        let n = self.blocks.len();
-        if n <= 1 {
-            return 0;
+    /// Whether `id` may be made again anywhere its operands are: pure arithmetic, a read
+    /// of a view the program cannot change, a component of one, or a handle.
+    fn sink_remat(&self, id: u32) -> bool {
+        match &self.insts[id as usize].op {
+            Op::Bin(..) | Op::Cast(..) | Op::Cmp(..) | Op::Select(..) | Op::Extract(..) => true,
+            Op::Call(f, _) => {
+                let name = self.funcs[*f as usize].name.as_str();
+                self.sinkable_read(id)
+                    || matches!(name, "dx.op.createHandleFromHeap" | "dx.op.createHandleFromBinding" | "dx.op.annotateHandle")
+            }
+            _ => false,
         }
+    }
+
+    /// See the module notes. Returns how many values were made again (per block).
+    pub(super) fn sink_loads_into_loops(&mut self) -> usize {
+        let mut made = 0;
+        let mut tried: Vec<usize> = Vec::new();
+        // One loop at a time, the largest first; the analysis is made afresh after each.
+        loop {
+            let (_, _, hdr_loops, _, _) = self.natural_loops();
+            let Some(h) = (0..hdr_loops.len())
+                .filter(|h| !hdr_loops[*h].is_empty() && !tried.contains(h))
+                .max_by_key(|&h| hdr_loops[h].len())
+            else {
+                break;
+            };
+            tried.push(h);
+            made += self.sink_into_loop(h);
+        }
+        made
+    }
+
+    fn sink_into_loop(&mut self, h: usize) -> usize {
+        let n = self.blocks.len();
         let (_, _, hdr_loops, order, _) = self.natural_loops();
+        let members = &hdr_loops[h];
+        let in_loop = |b: usize| members.binary_search(&b).is_ok();
         let mut enclosing: Vec<Vec<usize>> = vec![Vec::new(); n];
-        for (hdr, members) in hdr_loops.iter().enumerate() {
-            for &m in members {
+        for (hdr, ms) in hdr_loops.iter().enumerate() {
+            for &m in ms {
                 enclosing[m].push(hdr);
             }
         }
         let n_insts = self.insts.len();
         let mut placed = vec![usize::MAX; n_insts];
+        let mut rank = vec![usize::MAX; n_insts];
+        let mut r = 0;
         for &b in &order {
             for &id in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
                 placed[id as usize] = b;
+                rank[id as usize] = r;
+                r += 1;
             }
         }
-        // Use sites: (block, user, or None for a phi incoming or a branch condition).
         let mut uses: Vec<Vec<(usize, Option<u32>)>> = vec![Vec::new(); n_insts];
         for &b in &order {
             for &p in &self.blocks[b].phis {
@@ -89,134 +122,117 @@ impl Module {
                 uses[c as usize].push((b, None));
             }
         }
-        // The outermost loop `ub` is in and `d` is not (the copy runs on every trip of
-        // the innermost one, so at most [`MAX_DEPTH`] loops deeper).
-        let deeper = |d: usize, ub: usize| -> Option<usize> {
-            let extra: Vec<usize> = enclosing[ub].iter().copied().filter(|h| !enclosing[d].contains(h)).collect();
-            if extra.is_empty() || extra.len() > MAX_DEPTH {
-                return None;
-            }
-            extra.into_iter().max_by_key(|&h| hdr_loops[h].len())
-        };
-        // (load, block) -> components to make again there.
-        let mut plans: Vec<(u32, usize, Vec<(u32, u32)>, Vec<u32>)> = Vec::new();
-        for &d in &order {
-            for &e in &self.blocks[d].body {
-                let Op::Extract(V::Inst(x), k) = self.insts[e as usize].op else { continue };
-                if placed[x as usize] != d || !self.sinkable_read(x) {
+        // A use inside the loop a copy may serve: not a phi or a branch condition, at most
+        // [`MAX_DEPTH`] loops deeper than the header.
+        let depth_ok = |b: usize| enclosing[b].iter().filter(|x| !enclosing[h].contains(x)).count() < MAX_DEPTH;
+        let outside = |id: u32| placed[id as usize] != usize::MAX && !in_loop(placed[id as usize]);
+        // The set made again: values outside the loop whose every use is in the loop or by
+        // another member (greatest fixpoint), with at least one use in the loop.
+        let mut set: Vec<bool> = (0..n_insts as u32).map(|id| outside(id) && self.sink_remat(id) && !uses[id as usize].is_empty()).collect();
+        loop {
+            let mut changed = false;
+            for id in 0..n_insts {
+                if !set[id] {
                     continue;
                 }
-                let mut blocks: Vec<(usize, usize)> = Vec::new();
-                let mut ok = true;
-                for &(ub, user) in &uses[e as usize] {
-                    if user.is_none() {
-                        ok = false;
-                        break;
-                    }
-                    if ub == d {
-                        continue;
-                    }
-                    let Some(h) = deeper(d, ub) else {
-                        ok = false;
-                        break;
-                    };
-                    if !blocks.iter().any(|&(b, _)| b == ub) {
-                        blocks.push((ub, h));
-                    }
-                }
-                if !ok || blocks.is_empty() || blocks.len() > MAX_BLOCKS {
-                    continue;
-                }
-                // The load's operands are read in each loop anyway, or are one cheap op over
-                // such values (an address: a base plus an offset) that only this load reads,
-                // made again with it.
-                let Op::Call(_, args) = &self.insts[x as usize].op else { continue };
-                let live_through = |o: u32, h: usize, but: u32| -> bool {
-                    uses[o as usize].iter().any(|&(b, w)| hdr_loops[h].binary_search(&b).is_ok() && w != Some(but))
+                let ok = uses[id].iter().all(|&(b, w)| match w {
+                    None => false,
+                    Some(u) => set[u as usize] || (in_loop(b) && depth_ok(b)),
+                });
+                // leaves: constants or values read in the loop by something that stays
+                let leaves_ok = {
+                    let mut ok = true;
+                    for_each_operand(&self.insts[id].op, |v| {
+                        if let V::Inst(l) = v
+                            && !set[l as usize]
+                        {
+                            ok &= !outside(l) || uses[l as usize].iter().any(|&(b, w)| in_loop(b) && w.is_none_or(|w| !set[w as usize]));
+                        }
+                    });
+                    ok
                 };
-                let mut chain: Vec<u32> = Vec::new();
-                let mut fits = true;
-                for a in args {
-                    let V::Inst(o) = *a else { continue };
-                    if blocks.iter().all(|&(_, h)| live_through(o, h, x)) {
-                        continue;
-                    }
-                    let cheap = matches!(self.insts[o as usize].op, Op::Bin(..) | Op::Cast(..))
-                        && uses[o as usize].iter().all(|&(_, w)| w == Some(x))
-                        && placed[o as usize] != usize::MAX;
-                    let mut leaves_ok = cheap;
-                    if cheap {
-                        for_each_operand(&self.insts[o as usize].op, |l| {
-                            if let V::Inst(l) = l {
-                                leaves_ok &= blocks.iter().all(|&(_, h)| live_through(l, h, o));
-                            }
-                        });
-                    }
-                    if !leaves_ok {
-                        fits = false;
-                        break;
-                    }
-                    chain.push(o);
+                if !ok || !leaves_ok {
+                    set[id] = false;
+                    changed = true;
                 }
-                if !fits {
+            }
+            if !changed {
+                break;
+            }
+        }
+        // Only values the loop reads (directly or through members) are worth a copy.
+        let roots: Vec<u32> = (0..n_insts as u32).filter(|&id| set[id as usize] && uses[id as usize].iter().any(|&(b, _)| in_loop(b))).collect();
+        if roots.is_empty() {
+            return 0;
+        }
+        // Per block of the loop: the members its instructions read, with what they read.
+        let mut per_block: Vec<(usize, Vec<u32>)> = Vec::new();
+        for &v in &roots {
+            for &(b, _) in &uses[v as usize] {
+                if !in_loop(b) {
                     continue;
                 }
-                for &(ub, _) in &blocks {
-                    match plans.iter_mut().find(|p| p.0 == x && p.1 == ub) {
-                        Some(p) => p.2.push((e, k)),
-                        None => plans.push((x, ub, vec![(e, k)], chain.clone())),
+                match per_block.iter_mut().find(|p| p.0 == b) {
+                    Some(p) => {
+                        if !p.1.contains(&v) {
+                            p.1.push(v)
+                        }
                     }
+                    None => per_block.push((b, vec![v])),
                 }
             }
         }
         let mut made = 0;
-        for (x, ub, comps, chain) in plans {
+        for (ub, wanted) in per_block {
+            // the members needed here, in program order
+            let mut need: Vec<u32> = Vec::new();
+            let mut stack = wanted.clone();
+            while let Some(v) = stack.pop() {
+                if need.contains(&v) {
+                    continue;
+                }
+                need.push(v);
+                for_each_operand(&self.insts[v as usize].op, |o| {
+                    if let V::Inst(o) = o
+                        && set[o as usize]
+                    {
+                        stack.push(o);
+                    }
+                });
+            }
+            if need.len() > MAX_TREE {
+                continue;
+            }
+            need.sort_by_key(|&v| rank[v as usize]);
             let body = &self.blocks[ub].body;
             let Some(at) = body.iter().position(|&id| {
                 let mut reads = false;
-                for_each_operand(&self.insts[id as usize].op, |v| {
-                    reads |= comps.iter().any(|&(e, _)| v == V::Inst(e));
-                });
+                for_each_operand(&self.insts[id as usize].op, |v| reads |= matches!(v, V::Inst(u) if wanted.contains(&u)));
                 reads
             }) else {
                 continue;
             };
-            let mut new_ids = Vec::new();
-            let mut remap: Vec<(u32, u32)> = Vec::new();
-            for &o in &chain {
+            let mut remap: Vec<(u32, u32)> = Vec::with_capacity(need.len());
+            for (j, &v) in need.iter().enumerate() {
                 let id = self.insts.len() as u32;
-                self.insts.push(Inst { ty: self.insts[o as usize].ty, op: self.insts[o as usize].op.clone() });
-                new_ids.push(id);
-                remap.push((o, id));
-            }
-            let load = self.insts.len() as u32;
-            let mut op = self.insts[x as usize].op.clone();
-            map_operands(&mut op, |v| match v {
-                V::Inst(u) => remap.iter().find(|r| r.0 == u).map_or(v, |r| V::Inst(r.1)),
-                _ => v,
-            });
-            self.insts.push(Inst { ty: self.insts[x as usize].ty, op });
-            let mut swap: Vec<(u32, u32)> = Vec::with_capacity(comps.len());
-            new_ids.push(load);
-            for &(e, k) in &comps {
-                let id = self.insts.len() as u32;
-                self.insts.push(Inst { ty: self.insts[e as usize].ty, op: Op::Extract(V::Inst(load), k) });
-                new_ids.push(id);
-                swap.push((e, id));
-            }
-            let len = new_ids.len();
-            for (j, id) in new_ids.into_iter().enumerate() {
+                let mut op = self.insts[v as usize].op.clone();
+                map_operands(&mut op, |x| match x {
+                    V::Inst(u) => remap.iter().find(|r| r.0 == u).map_or(x, |r| V::Inst(r.1)),
+                    _ => x,
+                });
+                self.insts.push(Inst { ty: self.insts[v as usize].ty, op });
                 self.blocks[ub].body.insert(at + j, id);
+                remap.push((v, id));
             }
-            let f = |v: V| match v {
-                V::Inst(u) => swap.iter().find(|s| s.0 == u).map_or(v, |s| V::Inst(s.1)),
-                _ => v,
+            let f = |x: V| match x {
+                V::Inst(u) => remap.iter().find(|r| r.0 == u).map_or(x, |r| V::Inst(r.1)),
+                _ => x,
             };
-            for k in at + len..self.blocks[ub].body.len() {
+            for k in at + need.len()..self.blocks[ub].body.len() {
                 let id = self.blocks[ub].body[k];
                 map_operands(&mut self.insts[id as usize].op, f);
             }
-            made += comps.len();
+            made += need.len();
         }
         made
     }
@@ -321,7 +337,9 @@ mod tests {
         let ls = m.call(entry, raw, vec![k139, srv, addr, undef, mask, k4]);
         let ls0 = m.extract(entry, ls, 0);
         let ls1 = m.extract(entry, ls, 1);
-        let lu = m.call(entry, raw, vec![k139, uav, addr, undef, mask, k4]);
+        let k32 = m.i32(32);
+        let addr_u = m.bin(entry, Bin::Add, base, k32);
+        let lu = m.call(entry, raw, vec![k139, uav, addr_u, undef, mask, k4]);
         let lu0 = m.extract(entry, lu, 0);
         m.terminate(entry, Term::Br(head));
         let i = m.phi(head, i32t);
@@ -349,7 +367,7 @@ mod tests {
     fn srv_components_are_loaded_again_in_the_loop_and_the_runs_agree() {
         let (mut m, ls, lu, body) = looped();
         let before: Vec<_> = (0..32).map(|s| super::super::super::interp::run(&m, s, 10_000)).collect();
-        assert_eq!(m.sink_loads_into_loops(), 2, "both SRV components, not the UAV's");
+        assert_eq!(m.sink_loads_into_loops(), 4, "the SRV load, its address and both components; not the UAV's");
         m.drop_dead_insts();
         let after: Vec<_> = (0..32).map(|s| super::super::super::interp::run(&m, s, 10_000)).collect();
         for (a, b) in before.iter().zip(&after) {
