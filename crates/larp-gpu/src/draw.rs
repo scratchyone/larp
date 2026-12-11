@@ -3756,7 +3756,7 @@ impl State {
                 }
                 match stage.shader.table_reach() {
                     Ok(reach) => Some(reach),
-                    Err(_) => return crate::framec::unknown_at(line!()),
+                    Err(why) => return crate::framec::unknown_for(line!(), why.name()),
                 }
             } else {
                 None

@@ -143,19 +143,25 @@ pub(crate) fn stale() {
 thread_local! {
     /// The draw.rs line that last made a dispatch's access unknown
     /// ([`unknown_at`]; 0: a record read otherwise by the bind, `stale`).
-    static UNKNOWN_AT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static UNKNOWN_AT: std::cell::Cell<(u32, &'static str)> = const { std::cell::Cell::new((0, "")) };
 }
 
 /// An unknown access, noting the line of `crate::draw::State::dispatch_access`
 /// that found it so ([`unknown_lines`]).
 pub(crate) fn unknown_at(line: u32) -> Access {
-    UNKNOWN_AT.set(line);
+    UNKNOWN_AT.set((line, ""));
+    Access::unknown()
+}
+
+/// [`unknown_at`], with why (a table reach refusal's name).
+pub(crate) fn unknown_for(line: u32, why: &'static str) -> Access {
+    UNKNOWN_AT.set((line, why));
     Access::unknown()
 }
 
 /// Held dispatches with an unknown access, by the line that made it so,
 /// since the last report.
-static UNKNOWN_LINES: Mutex<Vec<(u32, u64)>> = Mutex::new(Vec::new());
+static UNKNOWN_LINES: Mutex<Vec<((u32, &'static str), u64)>> = Mutex::new(Vec::new());
 
 fn note_unknown() {
     let line = UNKNOWN_AT.get();
@@ -696,10 +702,14 @@ pub(crate) fn ends_report(ended: &[(usize, u64)], shadow: &Counts, secs: f64) ->
 /// call and takes unknown accesses as empty (an upper bound on what
 /// resolving them would give), and the held dispatches with an unknown
 /// access by the line of `dispatch_access` that found it (0: stale).
-pub(crate) fn known_report(k: &Counts, lines: &[(u32, u64)], secs: f64) -> String {
+pub(crate) fn known_report(k: &Counts, lines: &[((u32, &'static str), u64)], secs: f64) -> String {
     let per = |n: u64| n as f64 / secs.max(1e-9);
     let width = if k.levels == 0 { 0.0 } else { k.dispatches as f64 / k.levels as f64 };
-    let at: Vec<String> = lines.iter().take(10).map(|&(l, n)| format!("draw.rs:{l} {:.0}", per(n))).collect();
+    let at: Vec<String> = lines
+        .iter()
+        .take(12)
+        .map(|&((l, why), n)| if why.is_empty() { format!("draw.rs:{l} {:.0}", per(n)) } else { format!("draw.rs:{l} ({why}) {:.0}", per(n)) })
+        .collect();
     format!(
         "framec sched bound, per second over {secs:.1} s: admitting every title barrier call and taking unknown accesses as \
          empty (counted only, not exact): {:.0} windows of {:.0} dispatches, {:.0} levels, mean width {width:.2}, barrier \

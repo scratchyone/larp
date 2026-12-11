@@ -66,11 +66,15 @@ fn native(words: &[u32], layout: Option<Vec<RootParam>>) -> NativeProgram {
 }
 
 fn reach(words: &[u32], layout: Option<Vec<RootParam>>) -> Result<Reach, Refusal> {
+    reach_with(words, layout, true)
+}
+
+fn reach_with(words: &[u32], layout: Option<Vec<RootParam>>, picked: bool) -> Result<Reach, Refusal> {
     let native = native(words, layout);
     let p = larp_shader::spill::build(&native).expect("build");
     let st = larp_shader::structure::structure(&p);
     let res = larp_shader::resource::track(&p, &native.layout, native.stage, st.as_ref().ok()).map_err(|_| Refusal::Code)?;
-    of(&native, &p, &res)
+    of_with(&native, &p, &res, picked)
 }
 
 fn text(words: &[u32]) -> Vec<String> {
@@ -130,8 +134,28 @@ fn a_load_reads_every_entry_its_dwords_lie_in() {
 
 #[test]
 fn a_computed_entry_refuses() {
-    // The entry a root constant names: any entry of the table.
+    // The entry a root constant names: any entry of the table, unless picked
+    // views are taken (below).
     let w = words(&[&BASES, &[s_lshl(12, 2, 5)], &s_load_by(8, 4, 12), &buffer_load(8)]);
+    assert_eq!(reach_with(&w, None, false), Err(Refusal::Computed));
+}
+
+#[test]
+fn a_view_a_root_constant_picks_is_the_binds() {
+    // The descriptor at (root constant << 5) of table 3, used as a buffer:
+    // a view the bind picks from the same constant, so the program's other
+    // entries are known and that one is the bind's.
+    let w = words(&[&BASES, &[s_lshl(12, 2, 5)], &s_load_by(8, 4, 12), &buffer_load(8), &s_load(4, 16, 6, 0x20), &buffer_store(16)]);
+    assert_eq!(reach(&w, None).expect("known").tables, vec![(5, vec![1])]);
+}
+
+#[test]
+fn a_computed_entry_no_root_constant_picks_refuses() {
+    // Shifted from table 5's address, not a root constant: no picked view.
+    let w = words(&[&BASES, &[s_lshl(12, 1, 5)], &s_load_by(8, 4, 12), &buffer_load(8)]);
+    assert_eq!(reach(&w, None), Err(Refusal::Computed));
+    // Picked by a root constant but read as numbers, not a view: refused.
+    let w = words(&[&BASES, &[s_lshl(12, 2, 5)], &s_load_by(8, 4, 12)]);
     assert_eq!(reach(&w, None), Err(Refusal::Computed));
 }
 
@@ -237,4 +261,48 @@ fn a_refused_program_keeps_every_barrier() {
     g.dispatch(1, &a, None);
     assert_eq!(g.defer(1, &[1], COMPUTE), None);
     assert_eq!(g.dispatch(1, &Access::unknown(), None), Some(vec![1]));
+}
+
+/// Offline census of a shader corpus (`created-shaders.bin`, not in the
+/// repository): for each compute program, why its table entries are not
+/// known, with and without views a root constant picks
+/// ([`super::of_with`]'s `picked`). `LARP_REACH_CORPUS=<corpus>`,
+/// `LARP_REACH_OUT=<tsv>` (hash, refusal without, refusal with); ignored
+/// without them.
+#[test]
+#[ignore = "needs a shader corpus"]
+fn corpus_refusals() {
+    let Ok(path) = std::env::var("LARP_REACH_CORPUS") else { return };
+    let out = std::env::var("LARP_REACH_OUT").expect("LARP_REACH_OUT");
+    let data = std::fs::read(path).expect("read corpus");
+    assert!(data.starts_with(b"VICPSHD1"), "not a created-shaders.bin");
+    let name = |r: &Result<Reach, Refusal>| match r {
+        Ok(_) => "known",
+        Err(e) => e.name(),
+    };
+    let mut rows = String::new();
+    let mut counts: std::collections::BTreeMap<(&str, &str), u32> = Default::default();
+    let mut at = 8;
+    while at + 4 <= data.len() {
+        let n = u32::from_le_bytes(data[at..at + 4].try_into().unwrap()) as usize;
+        at += 4;
+        let Some(c) = data.get(at..at + n) else { break };
+        at += n;
+        let compute = larp_shader::Container::parse(c)
+            .ok()
+            .and_then(|k| k.part(larp_shader::FourCC::DXIL).map(|p| larp_shader::native_programs(p.data)))
+            .and_then(Result::ok)
+            .is_some_and(|ps| ps.iter().any(|p| p.stage == HwStage::Cs));
+        if !compute {
+            continue;
+        }
+        let before = super::container_reach_with(c, false);
+        let after = super::container_reach_with(c, true);
+        *counts.entry((name(&before), name(&after))).or_default() += 1;
+        rows.push_str(&format!("{}\t{}\t{}\n", &blake3::hash(c).to_hex()[..16], name(&before), name(&after)));
+    }
+    std::fs::write(out, rows).expect("write");
+    for ((b, a), n) in &counts {
+        println!("REACH {n}\t{b}\t->\t{a}");
+    }
 }

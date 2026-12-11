@@ -115,8 +115,54 @@ fn entries(p: &Program, rp: &RootParam, site: (usize, usize), a: &Address, water
 
 /// The table entries `p`, the code of `native` with `res` its tracking, can
 /// read ([`Reach`]), or why they are not known.
+///
+/// A load from a table at a byte the code computes from a root constant,
+/// whose every descriptor is a view picked by that constant
+/// (`Resources::root_indexed_views`), is not a refusal: the bind takes that
+/// entry from the same constant (`crate::pipeline::host::TablePlan::indexed`)
+/// and its memory is the dispatch's (`crate::draw`'s `dispatch_access`).
 pub(crate) fn of(native: &NativeProgram, p: &Program, res: &Resources) -> Result<Reach, Refusal> {
+    of_with(native, p, res, true)
+}
+
+/// [`of`], with picked views refused as computed entries unless `picked`.
+pub(crate) fn of_with(native: &NativeProgram, p: &Program, res: &Resources, picked: bool) -> Result<Reach, Refusal> {
     let layout = &native.layout;
+    // The key of a descriptor loaded directly from a table at a computed
+    // byte: (table slot, byte of its first dword before the computed term).
+    let key = |d: &larp_shader::resource::Descriptor| match d.source {
+        Source::Loaded { load, first } => {
+            let (_, a) = res.scalar.iter().find(|s| s.0 == load)?;
+            let rp = layout.get(a.param)?;
+            (rp.root == RootType::Table && a.dynamic.is_some())
+                .then(|| (rp.slot, a.offset.wrapping_add(u32::from(first) * 4)))
+        }
+        _ => None,
+    };
+    // The load at `site`: every descriptor any of whose leaves it gives is
+    // one loaded from it alone, and each such descriptor is a view a root
+    // constant picks: as many picked views (`root_indexed_views`, one per
+    // descriptor that is one) as descriptors with its key.
+    let picked_load = |site: (usize, usize)| {
+        let mut any = false;
+        for d in &res.descriptors {
+            let from_site = d.source.leaves().iter().any(|l| matches!(l, Source::Loaded { load, .. } | Source::Fetched { load, .. } if *load == site));
+            if !from_site {
+                continue;
+            }
+            any = true;
+            let Some(k) = key(d) else { return false };
+            if d.role != Role::Resource {
+                return false;
+            }
+            let descriptors = res.descriptors.iter().filter(|e| key(e) == Some(k)).count();
+            let picked = res.root_indexed_views.iter().filter(|r| (r.table_slot, r.byte_offset) == k).count();
+            if descriptors != picked {
+                return false;
+            }
+        }
+        any
+    };
     let root = |param: usize| layout.get(param).map(|rp| rp.root);
     if res.bvh.iter().any(|(_, n)| matches!(n, larp_shader::resource::BvhNodes::Memory { .. })) {
         return Err(Refusal::Nodes);
@@ -132,6 +178,9 @@ pub(crate) fn of(native: &NativeProgram, p: &Program, res: &Resources) -> Result
             larp_shader::resource::MEMORY => return Err(Refusal::Memory),
             param => match root(param) {
                 Some(RootType::Table) => {
+                    if picked && a.dynamic.is_some() && picked_load(*site) {
+                        continue;
+                    }
                     let (slot, first, last) = entries(p, &layout[param], *site, a, res.waterfall.loads.contains(site))?;
                     let t = match reach.tables.binary_search_by_key(&slot, |t| t.0) {
                         Ok(at) => &mut reach.tables[at].1,
@@ -194,6 +243,11 @@ pub(crate) fn of(native: &NativeProgram, p: &Program, res: &Resources) -> Result
 /// [`of`] for the program of a shader container, as the translation builds
 /// and tracks it (`larp_shader::emit`'s `translate_structured`).
 pub(crate) fn container_reach(container: &[u8]) -> Result<Reach, Refusal> {
+    container_reach_with(container, true)
+}
+
+/// [`container_reach`], with [`of_with`]'s `picked`.
+pub(crate) fn container_reach_with(container: &[u8], picked: bool) -> Result<Reach, Refusal> {
     use larp_shader::{Container, FourCC};
     let c = Container::parse(container).map_err(|_| Refusal::Code)?;
     let part = c.part(FourCC::DXIL).ok_or(Refusal::Code)?;
@@ -205,7 +259,7 @@ pub(crate) fn container_reach(container: &[u8]) -> Result<Reach, Refusal> {
     let p = larp_shader::spill::build(&native).map_err(|_| Refusal::Code)?;
     let st = larp_shader::structure::structure(&p);
     let res = larp_shader::resource::track(&p, &native.layout, native.stage, st.as_ref().ok()).map_err(|_| Refusal::Code)?;
-    of(&native, &p, &res)
+    of_with(&native, &p, &res, picked)
 }
 
 /// The memory of the views at the entries `reach` names, into `a`: for
