@@ -2021,6 +2021,32 @@ unsafe extern "C" fn on_player_ped_id(regs: *mut Regs) {
 /// `base` is the mapped title image of `size` bytes, and no title thread
 /// runs yet.
 pub unsafe fn install(blake3_hex: &str, base: usize, size: usize) {
+    // SAFETY: forwarded from the caller.
+    let camera = unsafe { install_route(blake3_hex, base, size) };
+    let seed = crate::modules::benchseed::seed();
+    if camera != "none" || seed.is_some() {
+        tracing::info!(
+            "{}",
+            summary(camera, seed, crate::modules::benchseed::bound())
+        );
+    }
+}
+
+/// The one line a run's checks read: the camera the route flies (`path`,
+/// `follow`, `free`, `orbit`, `car`, `scout`; `off` when a route was asked
+/// for and is not running; `none` when none was, or only the menu's
+/// benchmark waits), the seed, and how many of the title's imports the
+/// seed's module took.
+fn summary(camera: &str, seed: Option<u64>, hooks: usize) -> String {
+    let seed = seed.map_or_else(|| "off".to_owned(), |s| s.to_string());
+    format!("bench: camera={camera} seed={seed} hooks={hooks}")
+}
+
+/// [`install`]'s work; the camera label for its summary line.
+///
+/// # Safety
+/// As [`install`].
+unsafe fn install_route(blake3_hex: &str, base: usize, size: usize) -> &'static str {
     let file = std::env::var("LARP_BENCH_SCENE_FILE")
         .ok()
         .map(|p| p.trim().to_owned())
@@ -2036,10 +2062,10 @@ pub unsafe fn install(blake3_hex: &str, base: usize, size: usize) {
                 playlist = rest;
                 (route, start)
             }
-            Ok(None) => return,
+            Ok(None) => return "none",
             Err(why) => {
                 tracing::warn!("benchmark: off: {why}");
-                return;
+                return "off";
             }
         }
     } else {
@@ -2050,21 +2076,22 @@ pub unsafe fn install(blake3_hex: &str, base: usize, size: usize) {
                     playlist = rest;
                     (route, start)
                 }
-                Ok(None) => return,
+                Ok(None) => return "none",
                 Err(why) => {
                     tracing::warn!("benchmark: off: {why}");
-                    return;
+                    return "none";
                 }
             },
             Err(why) => {
                 tracing::warn!("bench route: off: {why}");
-                return;
+                return "off";
             }
         }
     };
     let (route, start) = route;
     // Asked for by name, a route says why it is off; the menu's benchmark,
     // there unless asked not to be, says so at info.
+    let off_label = if start == benchmark::Start::Menu { "none" } else { "off" };
     let off = |why: &str| {
         if start == benchmark::Start::Menu {
             tracing::info!("benchmark: not in the menu: {why}");
@@ -2074,7 +2101,7 @@ pub unsafe fn install(blake3_hex: &str, base: usize, size: usize) {
     };
     if !blake3_hex.eq_ignore_ascii_case(RETAIL_BUILD) {
         off("the route knows game build 1.0.2.1 only");
-        return;
+        return off_label;
     }
     let scouting = matches!(route, Route::Scout);
     let mut extra = extra_natives(&route);
@@ -2091,13 +2118,13 @@ pub unsafe fn install(blake3_hex: &str, base: usize, size: usize) {
     for n in ALL.iter().chain(&extra) {
         if n.rva + 0x100 > size {
             off(&format!("{} is outside the image", n.name));
-            return;
+            return off_label;
         }
         // SAFETY: inside the mapped image (checked above); handler_id checks
         // the cold block it follows is inside the image too.
         if unsafe { handler_id(base, size, base + n.rva) } != Some(n.id) {
             off(&format!("{} is not where 1.0.2.1 has it", n.name));
-            return;
+            return off_label;
         }
     }
     // `scout` logs the model of the player's vehicle too where its natives
@@ -2132,6 +2159,11 @@ pub unsafe fn install(blake3_hex: &str, base: usize, size: usize) {
             std::iter::once(name.as_str()).chain(playlist.iter().map(|s| s.name.as_str())).collect::<Vec<_>>().join(", ")
         );
     }
+    let camera = match &route {
+        _ if start == benchmark::Start::Menu => "none",
+        Route::Fly(s) => s.cinema.camera.mode(),
+        Route::Scout => "scout",
+    };
     benchmark::queue(playlist);
     set_route(route);
     BASE.store(base, Relaxed);
@@ -2164,13 +2196,28 @@ pub unsafe fn install(blake3_hex: &str, base: usize, size: usize) {
         Err(e) => {
             DONE.store(true, Relaxed);
             tracing::warn!("bench route: off: PLAYER_PED_ID not hooked: {e}");
+            return "off";
         }
     }
+    camera
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_summary_line_is_what_the_gate_reads() {
+        assert_eq!(
+            summary("path", Some(1), 11),
+            "bench: camera=path seed=1 hooks=11"
+        );
+        assert_eq!(
+            summary("off", None, 0),
+            "bench: camera=off seed=off hooks=0"
+        );
+        assert_eq!(builtin("downtown").unwrap().cinema.camera.mode(), "path");
+    }
 
     #[test]
     fn the_scene_library_parses_and_pins_the_built_ins_it_copies() {
