@@ -3689,7 +3689,7 @@ fn worker_count() -> (usize, usize, usize) {
         Some(n) => (n, n, in_play_workers_for(n)),
         None => (default, hold_workers_for(logical, ram_gib), in_play_workers_for(default)),
     };
-    tracing::info!(workers, while_held, in_play, logical, ram_gib = ?ram_gib, "host pipeline workers: started");
+    tracing::info!(workers, while_held, in_play, logical, ram_gib = ?ram_gib, twin = true, "host pipeline workers: started");
     (workers, while_held, in_play)
 }
 
