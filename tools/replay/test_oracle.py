@@ -272,5 +272,51 @@ class Pictures(unittest.TestCase):
         self.assertEqual(r["verdict"], "FAIL")
 
 
+
+@unittest.skipUnless(HAVE_FLIP, "numpy + Pillow")
+class Trivial(unittest.TestCase):
+    """HOME-3048's rule: black (or nearly black) on black is TRIVIAL, never EXACT."""
+
+    def setUp(self):
+        self.t = tempfile.TemporaryDirectory()
+        self.root = Path(self.t.name)
+
+    def tearDown(self):
+        self.t.cleanup()
+
+    def test_the_same_cases_as_larp_gpu_png_trivial(self):
+        img = lambda px: np.array([px], np.uint8)  # noqa: E731
+        self.assertIsNotNone(oracle.trivial_rgb(img([[0, 0, 0]] * 100)))
+        mostly = [[0, 0, 0]] * 100
+        mostly[0] = [255, 255, 255]
+        self.assertIsNotNone(oracle.trivial_rgb(img(mostly)))
+        self.assertIsNotNone(oracle.trivial_rgb(img([[1, 1, 1]] * 100)))
+        self.assertIsNone(oracle.trivial_rgb(img([[i, (i * 2) % 256, 200] for i in range(100)])))
+
+    def pngs(self, px_a, px_b):
+        from PIL import Image as PImage
+
+        fr = {1: {BUF: "a", PIC: "p"}}
+        a, b = make_run(self.root, "a", fr), make_run(self.root, "b", fr)
+        PImage.fromarray(px_a).save(a / "present" / "000001.png")
+        PImage.fromarray(px_b).save(b / "present" / "000001.png")
+        return a, b
+
+    def test_black_on_black_is_trivial_not_exact(self):
+        black = np.zeros((32, 48, 3), np.uint8)
+        a, b = self.pngs(black, black)
+        r = oracle.verdict(Args(base=str(a), cand=str(b), tier="exact", out=str(self.root / "v")))
+        self.assertEqual(r["frames"][1]["verdict"], "TRIVIAL")
+        self.assertEqual(r["verdict"], "TRIVIAL")
+
+    def test_a_real_picture_on_both_sides_is_exact(self):
+        rng = np.random.default_rng(3)
+        px = rng.integers(10, 250, (32, 48, 3), dtype=np.uint8)
+        a, b = self.pngs(px, px)
+        r = oracle.verdict(Args(base=str(a), cand=str(b), tier="exact", out=str(self.root / "v")))
+        self.assertEqual(r["frames"][1]["verdict"], "EXACT")
+        self.assertEqual(r["frames"][1]["picture_check"], {"base": "ok", "cand": "ok"})
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

@@ -41,6 +41,11 @@ HOME-3054's rulings not yet implemented (they need facts the tape does not give 
 writer's read set; a propagated buffer used as indirect args/counts, index/vertex buffer or predication/query
 source FAILs; temporal history found by read-before-write across frames, with the plateau test on those.
 
+**Trivial pictures** (HOME-3048, 2026-12-11): a frame whose picture on either side is ≥ 99% black or has a
+mean Rec.709 luminance under 2.0/255 (the same constants as `larp_gpu::replay::png::{ZERO_SHARE, DARK_MEAN}`)
+is TRIVIAL under every tier, never EXACT/PASS/CHANGED. Without numpy/Pillow the check can't run and an
+otherwise passing frame is INCONCLUSIVE.
+
 Thresholds are perc-verify's (`THRESHOLDS` in `tools/perc-verify/perc_verify.py`; owner HOME-3054).
 `frames.csv` per capture is the dataset for tuning them.
 
