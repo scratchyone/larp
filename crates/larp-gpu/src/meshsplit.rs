@@ -1789,6 +1789,35 @@ mod tests {
     }
 
     #[test]
+    fn mesh_split_a_direct_dispatch_holds_its_class_on_the_mesh_path() {
+        let mut c = Classes::default();
+        c.frame(&[]);
+        assert!(c.split(7) && c.split(8));
+        // A direct dispatch of class 7 mid-frame: the frame keeps its
+        // decision (counted as a mix), the next keeps 7 on the mesh path.
+        c.direct_drawn(7);
+        assert!(c.split(7));
+        c.frame(&[]);
+        assert_eq!(c.mixed, 1);
+        assert!(!c.split(7) && c.split(8));
+        assert_eq!(c.direct_classes(), vec![7]);
+        // Held while direct dispatches of it go on, counted once kept.
+        for _ in 0..OLD_GEN_FRAMES {
+            c.direct_drawn(7);
+            c.frame(&[]);
+            assert!(!c.split(7));
+        }
+        assert_eq!(c.mixed, 1);
+        // Freed OLD_GEN_FRAMES frames after the last one.
+        for _ in 0..OLD_GEN_FRAMES {
+            c.frame(&[]);
+            assert!(!c.split(7));
+        }
+        c.frame(&[]);
+        assert!(c.split(7) && c.direct_classes().is_empty());
+    }
+
+    #[test]
     fn mesh_split_records_round_trip_and_refuse_damage() {
         let split = SplitRecord::Split(SplitCode { vs: vec![1, 2, 3], cs: vec![4; 9], lanes: 128, max_prims: 124 });
         let refused = SplitRecord::Refused("a wave op".into());
