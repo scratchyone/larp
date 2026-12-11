@@ -2706,6 +2706,8 @@ fn progress() {
         let mut batch_passed_from = super::blobs::PASSED_OVER.load(Ordering::Relaxed);
         let mut last_rolling_log_made: u64 = 0;
         let mut empty_since: Option<Instant> = None;
+        // When the hold began making rolling upgrades, and how many were made by then.
+        let mut hold_upgrades_from: Option<(Instant, u64)> = None;
         let mut shown: Option<(u64, u64, bool)> = None;
         let mut last_commit_sample = Instant::now();
         let mut commit_warning_active = false;
@@ -2754,9 +2756,27 @@ fn progress() {
                     "rolling shaders: menu-hold progress"
                 );
             }
-            if waiting == 0 {
+            let upgrades_left = if hold { hold_upgrades_left() } else { 0 };
+            if hold && waiting == 0 && upgrades_left > 0 && hold_upgrades_from.is_none() {
+                hold_upgrades_from = Some((Instant::now(), super::rolling::METRICS.total_upgraded.load(Ordering::Relaxed)));
+                tracing::info!(
+                    upgrades_left,
+                    "pipelines (LARP_PRELOAD_ROLLING): every queued one is made; the hold now makes the rolling upgrades"
+                );
+            }
+            if waiting == 0 && upgrades_left == 0 {
                 let since = *empty_since.get_or_insert_with(Instant::now);
                 if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
+                    if let Some((from, upgraded_before)) = hold_upgrades_from {
+                        tracing::info!(
+                            upgraded = super::rolling::METRICS
+                                .total_upgraded
+                                .load(Ordering::Relaxed)
+                                .saturating_sub(upgraded_before),
+                            secs = from.elapsed().as_secs(),
+                            "pipelines (LARP_PRELOAD_ROLLING): the hold made every rolling upgrade"
+                        );
+                    }
                     note_hold_ended();
                     publish_phase_flag(&QUEUE, &AVAILABLE, &HOLD, false);
                     let (shader_cache_hits, shader_cache_misses) = crate::shader_cache::counts();
@@ -2813,6 +2833,14 @@ fn progress() {
             } else {
                 empty_since = None;
             }
+            // While the hold makes rolling upgrades, the panel counts them.
+            let (made, of) = match hold_upgrades_from {
+                Some((_, before)) if hold => {
+                    let upgraded = super::rolling::METRICS.total_upgraded.load(Ordering::Relaxed).saturating_sub(before);
+                    (upgraded, upgraded + upgrades_left as u64)
+                }
+                _ => (made, of),
+            };
             if (hold || of >= SHOWN_FROM) && shown != Some((made, of, loading_cache)) {
                 shown = Some((made, of, loading_cache));
                 crate::overlay::show_at_top(progress_panel(made, of, loading_cache));
@@ -3260,6 +3288,46 @@ impl Queue {
         self.pop_bg_warm(warm_cap)
     }
 
+    /// [`Queue::pop`]'s normal work, then any rolling upgrade, uncapped:
+    /// while the title is held at its menu with [`hold_makes_upgrades`], so
+    /// the hold (and a preload run) ends with every pipeline on the current
+    /// translator's DXIL instead of leaving the upgrades to two workers in
+    /// play. The same lanes in the same order as in play.
+    fn pop_in_hold(&mut self, worker: usize, slots: Option<usize>) -> Option<Work> {
+        if let Some((p, compute_slot)) = self.pop(worker, slots) {
+            return Some(Work::Pipeline { p, compute_slot });
+        }
+        let (p, is_drawn) = take_hottest(&mut self.bg_rolling_drawn)
+            .or_else(|| take_active_compute(&mut self.bg_rolling_active_compute))
+            .map(|p| (p, true))
+            .or_else(|| {
+                std::iter::from_fn(|| self.bg_rolling_mesh_compute.pop_front())
+                    .find(|p| {
+                        p.rolling_stale.load(Ordering::Acquire)
+                            && p.rolling_state.load(Ordering::Relaxed) == ROLLING_MESH_COMPUTE
+                    })
+                    .map(|p| (p, false))
+            })
+            .or_else(|| {
+                std::iter::from_fn(|| self.bg_rolling_long_tail.pop_front())
+                    .find(|p| {
+                        p.rolling_stale.load(Ordering::Acquire)
+                            && p.rolling_state.load(Ordering::Relaxed) == ROLLING_LONG_TAIL
+                    })
+                    .map(|p| (p, false))
+            })?;
+        p.rolling_state.store(ROLLING_UPGRADING, Ordering::Relaxed);
+        self.bg_rolling_making += 1;
+        Some(Work::BgRollingUpgrade { p, is_drawn })
+    }
+
+    /// Rolling upgrades queued or under way: none left means the hold may
+    /// end ([`hold_makes_upgrades`]). Entries upgraded or abandoned since
+    /// they were queued count until a pop drops them.
+    fn rolling_left(&self) -> usize {
+        self.bg_rolling_len() + self.bg_rolling_making
+    }
+
     fn bg_rolling_done(&mut self) -> (usize, usize) {
         self.bg_rolling_making = self.bg_rolling_making.saturating_sub(1);
         (self.bg_rolling_len(), self.bg_rolling_making)
@@ -3332,11 +3400,44 @@ fn enqueue_bg_rolling_upgrade(p: &Arc<Pending>, tier: u8) {
                 .drawn_queued
                 .fetch_add(1, Ordering::Relaxed);
         }
-        if PHASES_DONE.load(Ordering::Acquire) {
+        if PHASES_DONE.load(Ordering::Acquire) || (holding_input() && hold_makes_upgrades()) {
             let _ = BG_ROLLING_STARTED.set(Instant::now());
             AVAILABLE.notify_one();
         }
     }
+}
+
+/// `LARP_PRELOAD_ROLLING=1`: the menu hold, and so a preload run
+/// (`LARP_PRELOAD`), also makes every rolling upgrade
+/// (`LARP_ROLLING_SHADERS`) on all the hold's workers at the hold's
+/// priority, and ends only when none is left. Off (the default), the hold
+/// ends once every pipeline is made, old-gen fallbacks included, and the
+/// upgrades are made in play by at most two paced workers at the lowest
+/// priority, or never in a preload run, which leaves at the hold's end.
+fn hold_makes_upgrades() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_hold_makes_upgrades(larp_core::switch::on("LARP_PRELOAD_ROLLING"), super::rolling::enabled());
+        if on {
+            tracing::info!(
+                "pipelines (LARP_PRELOAD_ROLLING): the hold also makes every rolling upgrade on all its workers and ends when none is left"
+            );
+        }
+        on
+    })
+}
+
+fn parse_hold_makes_upgrades(asked: bool, rolling: bool) -> bool {
+    asked && rolling
+}
+
+/// Rolling upgrades left that keep the hold ([`hold_makes_upgrades`]): 0
+/// when it is off.
+fn hold_upgrades_left() -> usize {
+    if !hold_makes_upgrades() {
+        return 0;
+    }
+    QUEUE.lock().unwrap_or_else(|e| e.into_inner()).rolling_left()
 }
 
 fn enqueue_bg_warm_unique_ms(p: &Arc<Pending>) {
@@ -3432,6 +3533,8 @@ fn next_work(
             } else if warm_open_before_play(LISTED_QUEUED.load(Ordering::Relaxed), holding_input())
             {
                 queue.pop_before_play(worker, slots, bg_warm_cap.before_play)
+            } else if holding_input() && hold_makes_upgrades() {
+                queue.pop_in_hold(worker, slots)
             } else {
                 queue.pop_with_bg(worker, slots, false, bg_rolling_cap, bg_warm_cap.in_play)
             }
@@ -3748,7 +3851,17 @@ fn workers() -> bool {
                                 // strictly below both title threads (Normal) and DirectStorage
                                 // streaming workers (BelowNormal), yet above `THREAD_PRIORITY_IDLE`
                                 // so it never starves; never touches WAITING or the progress overlay.
-                                set_prio(&mut prio, WorkerPrio::Lowest);
+                                // Made by the hold ([`hold_makes_upgrades`]): at the
+                                // hold's priority and unpaced, as its other pipelines.
+                                let in_hold = holding_input() && hold_makes_upgrades();
+                                set_prio(
+                                    &mut prio,
+                                    match (in_hold, raised_now(in_hold, raise_in_hold())) {
+                                        (true, true) => WorkerPrio::Normal,
+                                        (true, false) => WorkerPrio::BelowNormal,
+                                        (false, _) => WorkerPrio::Lowest,
+                                    },
+                                );
                                 let (upgraded, swapped) = p.upgrade_rolling_once();
                                 if upgraded && p.computes() {
                                     let cs_hot = p.cs_hot();
@@ -3777,7 +3890,7 @@ fn workers() -> bool {
                                         }
                                     }
                                 }
-                                let pace_ms = rolling_pace_ms_for(bg_rolling_pace_ms, is_drawn);
+                                let pace_ms = if in_hold { 0 } else { rolling_pace_ms_for(bg_rolling_pace_ms, is_drawn) };
                                 if upgraded && pace_ms > 0 {
                                     std::thread::sleep(Duration::from_millis(pace_ms));
                                 }
@@ -4500,6 +4613,60 @@ mod tests {
         queue.push(&c4, QUEUED);
         assert_eq!(hash(queue.pop(0, None)), got("c4", false));
         assert_eq!(queue.compute_making, 0);
+    }
+
+    #[test]
+    fn the_hold_makes_its_queue_first_then_every_rolling_upgrade_uncapped() {
+        let mut queue = Queue::new();
+        let listed = pending("vertex", "listed");
+        let tail = pending("vertex", "tail");
+        let mesh = pending("mesh", "mesh");
+        let drawn = pending("vertex", "drawn");
+        let compute = pending("compute", "compute");
+        let warm = pending("mesh", "warm");
+        let upgraded = pending("vertex", "upgraded");
+        for p in [&tail, &mesh, &drawn, &compute, &upgraded] {
+            p.rolling_stale.store(true, Ordering::Release);
+        }
+        assert_eq!(queue.push_bg_rolling(&upgraded, ROLLING_LONG_TAIL), Some(true));
+        assert_eq!(queue.push_bg_rolling(&tail, ROLLING_LONG_TAIL), Some(true));
+        assert_eq!(queue.push_bg_rolling(&mesh, ROLLING_MESH_COMPUTE), Some(true));
+        assert_eq!(queue.push_bg_rolling(&compute, ROLLING_ACTIVE_COMPUTE), Some(true));
+        assert_eq!(queue.push_bg_rolling(&drawn, ROLLING_DRAWN), Some(true));
+        queue.push_bg_warm_unique_ms(warm);
+        assert_eq!(queue.push(&listed, QUEUED), Some(true));
+        // Made in play meanwhile: dropped, not made again.
+        upgraded.rolling_stale.store(false, Ordering::Release);
+        assert_eq!(queue.rolling_left(), 5);
+
+        match queue.pop_in_hold(0, None) {
+            Some(Work::Pipeline { p, .. }) => assert_eq!(p.shaders[0].hash, "listed"),
+            _ => panic!("the hold's own queue comes before any upgrade"),
+        }
+        let mut took = Vec::new();
+        while let Some(work) = queue.pop_in_hold(0, None) {
+            match work {
+                Work::BgRollingUpgrade { p, is_drawn } => took.push((p.shaders[0].hash.clone(), is_drawn)),
+                _ => panic!("only rolling upgrades are left, never a warm-and-drop"),
+            }
+        }
+        let took: Vec<(&str, bool)> = took.iter().map(|(h, d)| (h.as_str(), *d)).collect();
+        assert_eq!(took, [("drawn", true), ("compute", true), ("mesh", false), ("tail", false)]);
+        // No cap: all four are under way at once, and the hold waits for them.
+        assert_eq!(queue.bg_rolling_making, 4);
+        assert_eq!(queue.rolling_left(), 4);
+        for _ in 0..4 {
+            let _ = queue.bg_rolling_done();
+        }
+        assert_eq!(queue.rolling_left(), 0);
+    }
+
+    #[test]
+    fn the_hold_makes_upgrades_only_when_asked_and_rolling_is_on() {
+        assert!(parse_hold_makes_upgrades(true, true));
+        assert!(!parse_hold_makes_upgrades(true, false));
+        assert!(!parse_hold_makes_upgrades(false, true));
+        assert!(!parse_hold_makes_upgrades(false, false));
     }
 
     #[test]
