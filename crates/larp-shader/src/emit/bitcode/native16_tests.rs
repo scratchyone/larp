@@ -538,7 +538,7 @@ fn synthetic_native16_and_bfe_container_sets_sfi0_and_validates() {
         0,
         "SFI0 Native16BitOps (0x4_0000) must be set"
     );
-    if let Ok(path) = std::env::var("LARP_DXV_SMOKE_OUT") {
+    if let Ok(path) = larp_core::switch::var("LARP_DXV_SMOKE_OUT") {
         std::fs::write(&path, &dxil).expect("write smoke dxil");
     }
 }
