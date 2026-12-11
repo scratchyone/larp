@@ -29,7 +29,13 @@
 //! first request from each place is logged (`bench seed: <function> from
 //! title+<offset>`).
 //!
-//! Left alone: `QueryPerformanceCounter` (285 calls in 186 functions, the
+//! The world's clock under hot A/B laps ([`clock`]): only while
+//! `crate::benchroute` flies laps for a hot A/B session (`LARP_HOTAB_DIR`
+//! with a frame lock), and never otherwise, the places in the title that
+//! read `QueryPerformanceCounter` exactly once a game frame read a clock
+//! that steps by the same amount every frame, from where each lap starts.
+//!
+//! Otherwise left alone: `QueryPerformanceCounter` (285 calls in 186 functions, the
 //! frame timer, larp's pacing and its game-time watch among them). None of
 //! the functions that hold a random generator's constants (the 1664525 and
 //! 48271 linear congruential generators, the Mersenne twister's) reads it,
@@ -184,17 +190,82 @@ pub fn restart_for_lap() -> String {
     let here = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
     let rand = if seeded == 0 {
         "rand: the title has not called srand".to_owned()
-    } else if seeded != here {
-        format!("rand not restarted: the title seeded it on thread {seeded}, the route runs on {here}")
-    } else if let Some(host) = host_srand() {
-        let given = SRAND_GIVEN.load(Relaxed);
-        host(given);
-        format!("rand restarted (srand({given}) on thread {here})")
+    } else if seeded == here {
+        match host_srand() {
+            Some(host) => {
+                let given = SRAND_GIVEN.load(Relaxed);
+                host(given);
+                format!("rand restarted (srand({given}) on thread {here})")
+            }
+            None => "rand not restarted: no host srand".to_owned(),
+        }
     } else {
-        "rand not restarted: no host srand".to_owned()
+        // `rand`'s state is the seeding thread's: restarted there, at its
+        // next QueryPerformanceCounter.
+        let missed = RESEED.swap(true, Relaxed);
+        format!(
+            "rand to be restarted on thread {seeded} (the title's srand thread) at its next clock read{}",
+            if missed { "; the last lap's restart never ran there" } else { "" }
+        )
     };
-    format!("{streams} seeded streams restarted; {rand}")
+    clock::lap_start();
+    format!("{streams} seeded streams restarted; {rand}; {}; {}", mt_restart(), clock::state())
 }
+
+/// The title's global `std::mt19937` (its `std::random_device` seeds it):
+/// MSVC's engine is a `_Circ_buf` of a 32-bit index then `2 * 624` words.
+const MT_RVA: usize = 0x99f_d808;
+const MT_BYTES: usize = 4 + 2 * 624 * 4;
+/// The engine as it was when the first hot lap started.
+static MT_KEPT: Mutex<Option<Vec<u8>>> = Mutex::new(None);
+
+/// A hot lap starts: the title's `std::mt19937` kept at the first, put back
+/// as it was then at every one after, so its draws repeat lap for lap. Only
+/// where the first word is an index the engine can hold and the memory is
+/// writable; what was done, for the log.
+fn mt_restart() -> String {
+    use windows_sys::Win32::System::Memory::{
+        MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READWRITE, PAGE_READWRITE, VirtualQuery,
+    };
+    let Some(base) = runtime::main_image() else {
+        return "mt19937: no title image".into();
+    };
+    let at = base + MT_RVA;
+    if MT_RVA + MT_BYTES > runtime::image_size(base) {
+        return "mt19937: outside the image".into();
+    }
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: a query of our own process's memory.
+    let got = unsafe { VirtualQuery(at as *const c_void, &mut info, std::mem::size_of_val(&info)) };
+    let end = info.BaseAddress as usize + info.RegionSize;
+    if got == 0 || end < at + MT_BYTES || !matches!(info.Protect, PAGE_READWRITE | PAGE_EXECUTE_READWRITE) {
+        return format!("mt19937: title+{MT_RVA:#x} is not writable data (protect {:#x})", info.Protect);
+    }
+    // SAFETY: committed, writable memory of the title's image (checked above).
+    let index = unsafe { (at as *const u32).read_unaligned() };
+    if index as usize > 2 * 624 {
+        return format!("mt19937: title+{MT_RVA:#x} starts with {index}, not an index; left alone");
+    }
+    let mut kept = MT_KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    match kept.as_ref() {
+        None => {
+            let mut bytes = vec![0u8; MT_BYTES];
+            // SAFETY: as above; the engine's bytes.
+            unsafe { std::ptr::copy_nonoverlapping(at as *const u8, bytes.as_mut_ptr(), MT_BYTES) };
+            *kept = Some(bytes);
+            format!("mt19937 kept (index {index})")
+        }
+        Some(bytes) => {
+            // SAFETY: as above.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, MT_BYTES) };
+            let was = u32::from_le_bytes(bytes[..4].try_into().unwrap_or_default());
+            format!("mt19937 put back (index {index} -> {was})")
+        }
+    }
+}
+
+/// `rand` is to be seeded again on [`SRAND_THREAD`] ([`restart_for_lap`]).
+static RESEED: AtomicBool = AtomicBool::new(false);
 
 type Srand = extern "C" fn(u32);
 
@@ -466,6 +537,7 @@ pub(crate) fn module() -> Option<HleModule> {
             "kernel32.dll",
             "kernelbase.dll",
             "api-ms-win-core-sysinfo-*",
+            "api-ms-win-core-profile-*",
             "api-ms-win-crt-time-*",
             "api-ms-win-crt-utility-*",
             "ucrtbase.dll",
@@ -486,8 +558,242 @@ pub(crate) fn module() -> Option<HleModule> {
             hle_export!(GetLocalTime),
             hle_export!(_time64),
             hle_export!(GetTickCount64),
+            HleExport {
+                name: "QueryPerformanceCounter",
+                address: clock::larp_bench_qpc as *const () as usize,
+            },
         ],
     })
+}
+
+/// The world's clock under hot A/B laps (the module's doc).
+///
+/// The title steps its world by the time between its frame timer's reads,
+/// which the wall clock sets, so two laps flown alike drift apart. While
+/// `crate::benchroute` flies hot laps, every title call of
+/// `QueryPerformanceCounter` is counted by the place it comes from for
+/// [`DETECT_FRAMES`] game frames ([`frame`] gives the game frame); the
+/// places that read it exactly once in every one of those frames (the
+/// frame timer among them) are pinned. A pinned place's `n`th read since a
+/// lap started returns the lap's anchor (the clock when the lap was asked
+/// for) plus `n` steps, a step being the mean game frame over those frames.
+/// Every other read is the clock's own, so waits, budgets and spins run as
+/// before; a pinned read and a real one can be apart by what a lap's frame
+/// times add up to past their mean.
+pub mod clock {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, Ordering::Relaxed};
+
+    use windows_sys::Win32::System::Performance::QueryPerformanceCounter;
+
+    /// Game frames counted before the places are chosen.
+    pub const DETECT_FRAMES: i64 = 150;
+    /// Places pinned at most.
+    const MAX_PINNED: usize = 16;
+
+    /// 0: the clock's own; 1: counting places; 2: pinned.
+    static MODE: AtomicU8 = AtomicU8::new(0);
+    static GAME_FRAME: AtomicI64 = AtomicI64::new(-1);
+    static ANCHOR: AtomicI64 = AtomicI64::new(0);
+    static STEP: AtomicI64 = AtomicI64::new(0);
+    static PINNED: [AtomicI64; MAX_PINNED] = [const { AtomicI64::new(-1) }; MAX_PINNED];
+    static READS: [AtomicI64; MAX_PINNED] = [const { AtomicI64::new(0) }; MAX_PINNED];
+    static ASKED: AtomicBool = AtomicBool::new(false);
+
+    /// Per place: reads, frames it read in, the last such frame.
+    #[derive(Default)]
+    struct Counts {
+        places: HashMap<u64, (u64, u64, i64)>,
+        first: Option<(i64, i64)>,
+        last: (i64, i64),
+    }
+    static COUNTS: Mutex<Option<Counts>> = Mutex::new(None);
+
+    fn real() -> i64 {
+        let mut now = 0i64;
+        // SAFETY: writes one i64.
+        unsafe { QueryPerformanceCounter(&mut now) };
+        now
+    }
+
+    /// The hook for the title's `QueryPerformanceCounter`: reads the
+    /// caller's return address and goes on to [`read`].
+    unsafe extern "system" {
+        pub fn larp_bench_qpc(out: *mut i64) -> i32;
+    }
+    std::arch::global_asm!(
+        ".globl larp_bench_qpc",
+        "larp_bench_qpc:",
+        "mov rdx, qword ptr [rsp]",
+        "jmp {read}",
+        read = sym read,
+    );
+
+    extern "system" fn read(out: *mut i64, ret: usize) -> i32 {
+        if out.is_null() {
+            return 0;
+        }
+        let mut now = real();
+        if super::RESEED.load(Relaxed) {
+            super::reseed_here();
+        }
+        match MODE.load(Relaxed) {
+            1 => count(place(ret)),
+            2 => {
+                let at = place(ret) as i64;
+                if let Some(i) = PINNED.iter().position(|p| p.load(Relaxed) == at) {
+                    let n = READS[i].fetch_add(1, Relaxed);
+                    now = ANCHOR.load(Relaxed) + n * STEP.load(Relaxed);
+                }
+            }
+            _ => {}
+        }
+        // SAFETY: the caller's out parameter (checked not null).
+        unsafe { out.write_unaligned(now) };
+        1
+    }
+
+    /// The caller's offset in the title's image (0: not in it).
+    fn place(ret: usize) -> u64 {
+        static IMAGE: std::sync::OnceLock<Option<(usize, usize)>> = std::sync::OnceLock::new();
+        let Some((base, size)) =
+            *IMAGE.get_or_init(|| crate::runtime::main_image().map(|b| (b, crate::runtime::image_size(b))))
+        else {
+            return 0;
+        };
+        if (base..base + size).contains(&ret) { (ret - base) as u64 } else { 0 }
+    }
+
+    fn count(at: u64) {
+        if at == 0 {
+            return;
+        }
+        let frame = GAME_FRAME.load(Relaxed);
+        let mut c = COUNTS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(c) = c.as_mut() else {
+            return;
+        };
+        let e = c.places.entry(at).or_insert((0, 0, -1));
+        e.0 += 1;
+        if e.2 != frame {
+            e.1 += 1;
+            e.2 = frame;
+        }
+    }
+
+    /// Hot laps start (the first lap asked for): places are counted from
+    /// the next game frame. Off with `LARP_BENCH_PIN_CLOCK=0`.
+    pub fn start() {
+        if super::seed().is_none() || ASKED.swap(true, Relaxed) {
+            return;
+        }
+        if std::env::var("LARP_BENCH_PIN_CLOCK").is_ok_and(|v| matches!(v.trim(), "0" | "off")) {
+            tracing::info!("bench seed: the world's clock is left alone (LARP_BENCH_PIN_CLOCK=0)");
+            return;
+        }
+        *COUNTS.lock().unwrap_or_else(|e| e.into_inner()) = Some(Counts::default());
+        MODE.store(1, Relaxed);
+        tracing::info!("bench seed: counting the title's clock reads by place for {DETECT_FRAMES} game frames");
+    }
+
+    /// Each game frame of the route (its tick): the frame the reads are
+    /// counted under; after [`DETECT_FRAMES`] the places are chosen.
+    pub fn frame(game_frame: i64) {
+        GAME_FRAME.store(game_frame, Relaxed);
+        if MODE.load(Relaxed) != 1 {
+            return;
+        }
+        let mut held = COUNTS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(c) = held.as_mut() else {
+            return;
+        };
+        let now = real();
+        let first = *c.first.get_or_insert((game_frame, now));
+        c.last = (game_frame, now);
+        // The first frame's reads were partly before counting began.
+        let frames = game_frame - first.0;
+        if frames < DETECT_FRAMES {
+            return;
+        }
+        let counted = (frames - 1) as u64;
+        let mut once: Vec<u64> = c
+            .places
+            .iter()
+            .filter(|(_, &(reads, seen, _))| seen >= counted && reads == seen)
+            .map(|(&at, _)| at)
+            .collect();
+        once.sort_unstable();
+        let mut by_rate: Vec<(f64, u64)> =
+            c.places.iter().map(|(&at, &(reads, _, _))| (reads as f64 / frames as f64, at)).collect();
+        by_rate.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let busiest: Vec<String> =
+            by_rate.iter().take(12).map(|(r, at)| format!("title+{at:#x} {r:.2}/frame")).collect();
+        let step = (now - first.1) / frames.max(1);
+        *held = None;
+        drop(held);
+        if once.is_empty() || once.len() > MAX_PINNED || step <= 0 {
+            MODE.store(0, Relaxed);
+            tracing::warn!(
+                places = once.len(),
+                "bench seed: the world's clock is left alone: no usable place reads it once a frame; busiest: {}",
+                busiest.join(", ")
+            );
+            return;
+        }
+        for (slot, at) in PINNED.iter().zip(&once) {
+            slot.store(*at as i64, Relaxed);
+        }
+        STEP.store(step, Relaxed);
+        let anchor = real();
+        ANCHOR.store(anchor, Relaxed);
+        for r in &READS {
+            r.store(0, Relaxed);
+        }
+        MODE.store(2, Relaxed);
+        let list: Vec<String> = once.iter().map(|at| format!("title+{at:#x}")).collect();
+        tracing::info!(
+            step_ticks = step,
+            "bench seed: the world's clock pinned at {} places read once a frame ({}), a step of {step} ticks a frame; busiest places: {}",
+            once.len(),
+            list.join(", "),
+            busiest.join(", ")
+        );
+    }
+
+    /// A hot lap starts: pinned reads count again from now.
+    pub fn lap_start() {
+        if MODE.load(Relaxed) != 2 {
+            return;
+        }
+        ANCHOR.store(real(), Relaxed);
+        for r in &READS {
+            r.store(0, Relaxed);
+        }
+    }
+
+    /// For the lap's log line.
+    pub fn state() -> String {
+        match MODE.load(Relaxed) {
+            2 => format!("world clock pinned ({} ticks a frame)", STEP.load(Relaxed)),
+            1 => "world clock: counting places".to_owned(),
+            _ => "world clock: its own".to_owned(),
+        }
+    }
+}
+
+/// Seeds `rand` again if this is the title's srand thread and a lap asked.
+fn reseed_here() {
+    // SAFETY: no arguments.
+    let here = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+    if here != SRAND_THREAD.load(Relaxed) || !RESEED.swap(false, Relaxed) {
+        return;
+    }
+    if let Some(host) = host_srand() {
+        let given = SRAND_GIVEN.load(Relaxed);
+        host(given);
+        tracing::info!("bench seed: rand restarted for the lap (srand({given}) on thread {here})");
+    }
 }
 
 #[cfg(test)]

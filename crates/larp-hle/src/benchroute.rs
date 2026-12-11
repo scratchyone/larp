@@ -2014,7 +2014,9 @@ impl Flight {
             larp_core::hotab::route_ready(true);
             self.hot = Some(HotLap { lap: None, phase: LapPhase::Hold });
         }
+        crate::modules::benchseed::clock::frame(frame);
         if let Some(lap) = larp_core::hotab::take_lap() {
+            crate::modules::benchseed::clock::start();
             tracing::info!(
                 game_frame = frame,
                 "bench route: {}: hot lap {}: {:.1} s to {:.1} s of the route, after {} frames held at its start",
