@@ -886,24 +886,6 @@ fn drawn_commit_headroom_low(headroom_bytes: u64) -> bool {
     headroom_bytes < DRAWN_LOW_COMMIT_HEADROOM_BYTES
 }
 
-/// Count only candidates subject to the commit guard. An ordinary draw on every
-/// stride boundary of the overall graphics counter used to suppress every sample.
-fn retain_built_graphics(
-    guarded: bool,
-    builds: &AtomicU64,
-    low: &AtomicBool,
-    refresh: impl FnOnce(),
-) -> bool {
-    if !guarded || low.load(Ordering::Relaxed) {
-        return false;
-    }
-    let previous = builds.fetch_add(1, Ordering::Relaxed);
-    if previous % DRAWN_COMMIT_CHECK_STRIDE == DRAWN_COMMIT_CHECK_STRIDE - 1 {
-        refresh();
-    }
-    !low.load(Ordering::Relaxed)
-}
-
 /// Whether the progress thread samples the system commit: for the
 /// warnings of full graphics retention, for drawn-pipeline retention's
 /// guard, and while the guard is paused whatever the settings (a quad mask
