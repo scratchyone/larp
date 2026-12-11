@@ -122,7 +122,11 @@ impl EmitHook {
             )
         };
         if f.wave64 && larp_shader::emit::host_uses_wave32() && f.insts().iter().any(cross_lane) {
-            *self.out.borrow_mut() = Some(Err(EmitError::Unsupported("a cross-lane op in a wave64 program on 32-lane host waves (T5)".into())));
+            let mut ops: Vec<String> = f.insts().iter().filter(cross_lane).map(|i| crate::splice::op_name(&i.op)).collect();
+            ops.sort();
+            ops.dedup();
+            *self.out.borrow_mut() =
+                Some(Err(EmitError::Unsupported(format!("a cross-lane op in a wave64 program on 32-lane host waves (T5): {}", ops.join(",")))));
             return;
         }
         let origins = br.reference_origins();
