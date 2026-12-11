@@ -237,6 +237,7 @@ fn same(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
 }
 
 fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)> {
+    let _reset = crate::resetprof::time(crate::resetprof::Class::Layout);
     let range = crate::regions::pool_range_of(address)?;
     if !crate::cardmem::share_pool() {
         return None;

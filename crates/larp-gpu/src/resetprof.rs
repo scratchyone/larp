@@ -41,9 +41,15 @@ pub enum Class {
     Wait,
     /// The upscaler's or frame generation's feature made.
     Upscaler,
+    /// The title's physical pages allocated, freed or mapped (larp's
+    /// placeholder and section views). Counted inside other timers too.
+    Map,
+    /// The alias pool's host layout and its heap made (`crate::poolheap`).
+    /// Counted inside other timers too.
+    Layout,
 }
 
-const CLASSES: usize = 9;
+const CLASSES: usize = 11;
 
 impl Class {
     const ALL: [Class; CLASSES] = [
@@ -56,7 +62,16 @@ impl Class {
         Class::Bvh,
         Class::Wait,
         Class::Upscaler,
+        Class::Map,
+        Class::Layout,
     ];
+
+    /// Whether it is counted inside another class's timer (and does not
+    /// hide the timers inside it): work under other entries that the
+    /// profile is after.
+    fn inner(self) -> bool {
+        matches!(self, Class::Map | Class::Layout)
+    }
 
     fn name(self) -> &'static str {
         match self {
@@ -69,6 +84,8 @@ impl Class {
             Class::Bvh => "bvh",
             Class::Wait => "wait",
             Class::Upscaler => "upscaler",
+            Class::Map => "map",
+            Class::Layout => "layout",
         }
     }
 }
@@ -184,6 +201,7 @@ struct Record {
     callbacks: Vec<Callback>,
     pre_ns: u64,
     post_ns: u64,
+    place_ns: u64,
     after_from: Option<Instant>,
 }
 
@@ -194,6 +212,9 @@ pub struct Report {
     pub total_ns: u64,
     pub pre_ns: u64,
     pub post_ns: u64,
+    /// Of `post_ns`: the title's placement of its pools' items
+    /// (`frame_reset_post_place_q`), the rest is their objects made.
+    pub place_ns: u64,
     pub callbacks: Vec<Callback>,
     pub on: Sums,
     pub off: Sums,
@@ -207,13 +228,14 @@ impl Report {
         top.sort_by(|a, b| b.ns.cmp(&a.ns));
         let top: Vec<String> = top.iter().take(5).map(|c| format!("#{}@{:#x}={:.2}", c.index, c.rva, ms(c.ns))).collect();
         format!(
-            "reset profile: reset {} total={:.2}ms callbacks={} in {:.2}ms pre={:.2}ms post={:.2}ms other={:.2}ms | reset thread: {} | other threads: {} | top: {}",
+            "reset profile: reset {} total={:.2}ms callbacks={} in {:.2}ms pre={:.2}ms post={:.2}ms (place {:.2}ms) other={:.2}ms | reset thread: {} | other threads: {} | top: {}",
             self.reset,
             ms(self.total_ns),
             self.callbacks.len(),
             ms(cb_ns),
             ms(self.pre_ns),
             ms(self.post_ns),
+            ms(self.place_ns),
             ms(self.total_ns.saturating_sub(cb_ns + self.pre_ns + self.post_ns)),
             self.on.fields(),
             self.off.fields(),
@@ -253,7 +275,9 @@ pub struct Timed<'a>(Option<(&'a Profile, Class, Instant)>);
 impl Drop for Timed<'_> {
     fn drop(&mut self) {
         if let Some((profile, class, start)) = self.0.take() {
-            DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+            if !class.inner() {
+                DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+            }
             profile.add(class, start.elapsed().as_nanos() as u64);
         }
     }
@@ -268,7 +292,7 @@ impl Profile {
             after: AtomicSums::new(),
             after_until: AtomicU64::new(0),
             resets: AtomicU64::new(0),
-            record: Mutex::new(Record { started: None, callbacks: Vec::new(), pre_ns: 0, post_ns: 0, after_from: None }),
+            record: Mutex::new(Record { started: None, callbacks: Vec::new(), pre_ns: 0, post_ns: 0, place_ns: 0, after_from: None }),
         }
     }
 
@@ -281,6 +305,9 @@ impl Profile {
     pub fn time(&self, class: Class) -> Timed<'_> {
         if self.state.load(Relaxed) == IDLE {
             return Timed(None);
+        }
+        if class.inner() {
+            return Timed(Some((self, class, Instant::now())));
         }
         let outer = DEPTH.with(|d| {
             let depth = d.get();
@@ -318,6 +345,7 @@ impl Profile {
         r.callbacks.clear();
         r.pre_ns = 0;
         r.post_ns = 0;
+        r.place_ns = 0;
         self.state.store(RESETTING, Relaxed);
         after
     }
@@ -341,6 +369,11 @@ impl Profile {
         } else {
             r.post_ns += ns;
         }
+    }
+
+    /// The post-step's placement of its pools' items took `ns`.
+    pub fn place(&self, ns: u64) {
+        self.record().place_ns += ns;
     }
 
     /// Whether a reset is being profiled now.
@@ -372,7 +405,7 @@ impl Profile {
         self.after_until.store(frame + AFTER_FRAMES, Relaxed);
         self.state.store(AFTER, Relaxed);
         let reset = self.resets.fetch_add(1, Relaxed) + 1;
-        Some(Report { reset, total_ns, pre_ns: r.pre_ns, post_ns: r.post_ns, callbacks, on, off })
+        Some(Report { reset, total_ns, pre_ns: r.pre_ns, post_ns: r.post_ns, place_ns: r.place_ns, callbacks, on, off })
     }
 
     /// A frame begins: the line of the frames after the last reset once
@@ -541,6 +574,36 @@ mod tests {
         let line = p.begin().expect("the aftermath cut short by the next reset");
         assert!(line.contains("reset 1 after") && line.contains("none"), "{line}");
         assert!(p.resetting());
+    }
+
+    #[test]
+    fn inner_classes_count_inside_other_timers_and_hide_nothing() {
+        let p = Profile::new();
+        p.begin();
+        let before = p.mark();
+        {
+            let _post = p.time(Class::Resource);
+            {
+                let _map = p.time(Class::Map);
+                let _hidden = p.time(Class::View);
+            }
+            let _layout = p.time(Class::Layout);
+        }
+        {
+            let _after_inner = p.time(Class::Heap);
+        }
+        p.callback(0, 0x10, 10, &before);
+        p.step(false, 2_000);
+        p.place(500);
+        let r = p.end(1).unwrap();
+        let n = r.on.n;
+        assert_eq!(n[Class::Resource as usize], 1);
+        assert_eq!(n[Class::Map as usize], 1, "an inner class counts inside another timer");
+        assert_eq!(n[Class::Layout as usize], 1);
+        assert_eq!(n[Class::View as usize], 0, "an inner timer does not make room for nested ones");
+        assert_eq!(n[Class::Heap as usize], 1, "the depth is back to zero after inner timers");
+        assert_eq!((r.post_ns, r.place_ns), (2_000, 500));
+        assert!(r.line().contains("(place 0.00ms)"), "{}", r.line());
     }
 
     #[test]

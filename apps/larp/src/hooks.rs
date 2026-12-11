@@ -1513,6 +1513,7 @@ static RESET_TABLE: std::sync::OnceLock<ResetTable> = std::sync::OnceLock::new()
 static RESET_RUN: AtomicUsize = AtomicUsize::new(0);
 static RESET_PRE: AtomicUsize = AtomicUsize::new(0);
 static RESET_POST: AtomicUsize = AtomicUsize::new(0);
+static RESET_PLACE: AtomicUsize = AtomicUsize::new(0);
 /// The callbacks' invokers as they were while ours stand in for them.
 const RESET_SLOTS: usize = 128;
 static RESET_INVOKERS: [AtomicUsize; RESET_SLOTS] = [const { AtomicUsize::new(0) }; RESET_SLOTS];
@@ -1534,6 +1535,7 @@ pub fn reset_profile(blake3_hex: &str, base: usize) {
         ("frame_reset_run_q", r.run, reset_run as *const () as usize, &RESET_RUN),
         ("frame_reset_pre_q", r.pre, reset_pre as *const () as usize, &RESET_PRE),
         ("frame_reset_post_q", r.post, reset_post as *const () as usize, &RESET_POST),
+        ("frame_reset_post_place_q", r.place, reset_place as *const () as usize, &RESET_PLACE),
     ];
     for (name, f, replacement, original) in places {
         // SAFETY: the table is for this exact image (its hash), mapped at
@@ -1619,6 +1621,19 @@ extern "system" fn reset_post() {
     let start = std::time::Instant::now();
     original();
     reset_step(false, start);
+}
+
+/// In place of the post-step's placement of one pool's items: timed.
+extern "system" fn reset_place(pool: u32, items: usize, count: usize) -> usize {
+    // SAFETY: the function as it was (three arguments, an address returned).
+    let original: extern "system" fn(u32, usize, usize) -> usize =
+        unsafe { std::mem::transmute(RESET_PLACE.load(Ordering::Acquire)) };
+    let start = std::time::Instant::now();
+    let placed = original(pool, items, count);
+    if larp_hle::resetprof::PROFILE.resetting() {
+        larp_hle::resetprof::PROFILE.place(start.elapsed().as_nanos() as u64);
+    }
+    placed
 }
 
 fn reset_step(pre: bool, start: std::time::Instant) {

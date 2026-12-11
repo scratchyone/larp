@@ -458,6 +458,9 @@ pub struct FrameReset {
     /// `frame_reset_post_q()`: the pools rebuilt after the callbacks (only
     /// with the pool flag); also called outside the reset.
     pub post: Function,
+    /// `frame_reset_post_place_q(pool, items, count) -> address`: the
+    /// post-step's placement of one pool's items (its only caller).
+    pub place: Function,
     /// Offset in the image of the callbacks' count (`i32`).
     pub count: usize,
     /// Offset in the image of the first callback's delegate (32 bytes
@@ -2101,6 +2104,12 @@ const HOOKS: &[Hooks] = &[Hooks {
         post: Function {
             rva: 0x247_3850,
             entry: &[0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x38],
+            rip_relative: &[],
+        },
+        // push rbp; push r15; push r14; push r13; push r12; push rsi; push rdi; push rbx.
+        place: Function {
+            rva: 0x247_3E20,
+            entry: &[0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53],
             rip_relative: &[],
         },
         count: 0x75D_DC1C,

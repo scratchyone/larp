@@ -1019,6 +1019,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     count: *mut usize,
     pages: *mut usize,
 ) -> BOOL {
+    let _reset = larp_gpu::resetprof::time(larp_gpu::resetprof::Class::Map);
     if count.is_null() || pages.is_null() {
         return 0;
     }
@@ -1093,6 +1094,7 @@ const FRAMES: usize = PAGE >> 12;
 
 /// Pages still mapped stay readable through their views until unmapped.
 pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> BOOL {
+    let _reset = larp_gpu::resetprof::time(larp_gpu::resetprof::Class::Map);
     if pages.is_null() {
         return 0;
     }
@@ -1113,6 +1115,7 @@ pub extern "system" fn XMemMapPhysicalPages(
     n: usize,
     pages: *const usize,
 ) -> *mut c_void {
+    let _reset = larp_gpu::resetprof::time(larp_gpu::resetprof::Class::Map);
     let base = address as usize;
     let Some(end) = physical_mapping_end(base, n) else {
         return std::ptr::null_mut();
@@ -1285,6 +1288,7 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
     n: usize,
     pages: *const usize,
 ) -> BOOL {
+    let _reset = larp_gpu::resetprof::time(larp_gpu::resetprof::Class::Map);
     if addresses.is_null() {
         return 0;
     }
