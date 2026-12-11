@@ -388,6 +388,10 @@ pub(crate) fn frame_presented() {
             && opens
         {
             config.opened.store(frame, Ordering::Relaxed);
+            // Every frame of the window sends what the title wrote and the
+            // oracle reads the card: the title's watchdog is fed until it
+            // ends.
+            crate::pipeline::fed_hold(true);
             open_window(config, frame);
             bench::window_opens(
                 frame,
@@ -402,6 +406,21 @@ pub(crate) fn frame_presented() {
     }
     let Some(config) = config else { return };
     let opened = config.opened.load(Ordering::Relaxed);
+    if opened != 0 {
+        static LAST: std::sync::Mutex<Option<(std::time::Instant, u64)>> =
+            std::sync::Mutex::new(None);
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let now = (std::time::Instant::now(), rec::written());
+        if let Some((at, bytes)) = *last {
+            tracing::info!(
+                frame,
+                ms = now.0.duration_since(at).as_millis() as u64,
+                mb = (now.1 - bytes) >> 20,
+                "replay capture: a window frame"
+            );
+        }
+        *last = Some(now);
+    }
     let window_ends = config
         .after
         .is_some_and(|after| opened != 0 && frame >= opened + after);
@@ -411,6 +430,7 @@ pub(crate) fn frame_presented() {
         r.v(index);
         r.finish();
         mem::window_closes();
+        crate::pipeline::fed_hold(false);
         config.opened.store(0, Ordering::Relaxed);
         tracing::info!(index, frame, "replay capture: the window ends");
     }

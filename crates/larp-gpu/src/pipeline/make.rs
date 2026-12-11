@@ -2752,6 +2752,16 @@ static HELD_BY_LAYER: AtomicUsize = AtomicUsize::new(0);
 /// capture's window and golden oracle read the whole card), with the
 /// title's watchdog fed meanwhile ([`feeder`]): a hold past its limit
 /// is taken for a hung title, which then crashes itself.
+pub(crate) fn fed_hold(on: bool) {
+    feeder();
+    if on {
+        HELD_BY_LAYER.fetch_add(1, Ordering::Relaxed);
+    } else {
+        HELD_BY_LAYER.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// [`fed_hold`] around `f`.
 pub(crate) fn fed_while<R>(f: impl FnOnce() -> R) -> R {
     feeder();
     HELD_BY_LAYER.fetch_add(1, Ordering::Relaxed);

@@ -1573,6 +1573,12 @@ pub(crate) fn fed_while<R>(f: impl FnOnce() -> R) -> R {
     make::fed_while(f)
 }
 
+/// From `fed_hold(true)` to `fed_hold(false)` the title's watchdog is fed
+/// (a replay capture's open window, whose frames take long).
+pub(crate) fn fed_hold(on: bool) {
+    make::fed_hold(on);
+}
+
 /// Whether the title is kept at its menu while its pipelines are made
 /// (`make::holding_input`).
 pub fn holding_input() -> bool {
