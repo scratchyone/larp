@@ -24,6 +24,8 @@ pub(crate) enum Side {
     PiecesEnded = 14,
     PiecesFilled = 15,
     PiecesReleased = 16,
+    TableFilled = 17,
+    TablesPersistent = 18,
     // The title's graphics heap fed to the card (`crate::heapfeed`, the
     // front end's heap events) and the runtime's views of title memory.
     HeapHooked = 40,
@@ -552,6 +554,25 @@ pub(crate) fn play(rd: &mut Rd<'_>, buffers: &mut Buffers) -> Result<(), String>
             let _: u64 = rd.v();
             crate::pieces::filled(system as usize, len as usize);
         }
+        s if s == Side::TableFilled as u16 => {
+            let (table, layout): (u64, u64) = (rd.v(), rd.v());
+            put_bytes(layout, rd);
+            let _: u64 = rd.v();
+            crate::tablefill::filled(table, layout);
+        }
+        s if s == Side::TablesPersistent as u16 => {
+            let count: u64 = rd.v();
+            let n: u32 = rd.v();
+            let tables: Vec<(u64, u64, u32)> = (0..n / 3).map(|_| (rd.v::<u64>(), rd.v::<u64>(), rd.v::<u64>() as u32)).collect();
+            let nl: u32 = rd.v();
+            let mut layouts = Vec::with_capacity(nl as usize);
+            for _ in 0..nl {
+                let l: u64 = rd.v();
+                put_bytes(l, rd);
+                layouts.push(l);
+            }
+            crate::tablefill::replay_persistent(count as usize, &tables, layouts);
+        }
         s if s == Side::PiecesReleased as u16 => {
             let (system, len): (u64, u64) = (rd.v(), rd.v());
             crate::pieces::released(system as usize, len as usize);
@@ -643,4 +664,22 @@ fn play_heap(s: u16, rd: &mut Rd<'_>) -> Result<(), String> {
         _ => return Err(format!("unknown heap side call {s}")),
     }
     Ok(())
+}
+
+/// The persistent descriptor tables as the layer read them from the title's
+/// objects: `count`, then (start, end, index) per table, the layouts by
+/// index, and each layout's bytes.
+pub(crate) fn persistent_tables(count: usize, tables: &[u64], layouts: &[u64]) {
+    if let Some(mut r) = rec(Side::TablesPersistent) {
+        r.v(count as u64).v(tables.len() as u32);
+        for &w in tables {
+            r.v(w);
+        }
+        r.v(layouts.len() as u32);
+        for &l in layouts {
+            r.v(l);
+            r.bytes(l as *const u8, crate::tablefill::layout_len(l));
+        }
+        r.finish();
+    }
 }

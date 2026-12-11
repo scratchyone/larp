@@ -74,6 +74,9 @@ thread_local! {
 /// set would be read in the wrong words by the title's own fill: counted,
 /// and the first said.
 pub fn filled(table: u64, layout: u64) {
+    if crate::replay::capturing() {
+        crate::replay::side::words_bytes(crate::replay::side::Side::TableFilled, &[table, layout], layout as usize, layout_len(layout), 0);
+    }
     add(N::Fills, 1);
     if layout != 0 {
         // SAFETY: the layout the title's fill has just read, title data.
@@ -91,6 +94,17 @@ pub fn filled(table: u64, layout: u64) {
         }
     }
     NOTE.set((table, layout));
+}
+
+/// The bytes a layout's reader reads ([`entries`]): its header and the
+/// words of its runs (both the transient and the persistent counts).
+pub(crate) fn layout_len(layout: u64) -> usize {
+    if layout == 0 {
+        return 0;
+    }
+    // SAFETY: a layout the title names, title data.
+    let b = |at: u64| usize::from(unsafe { ((layout + at) as *const u8).read() });
+    24 + 4 * (b(10) + b(11) + b(12) + b(13) + b(15))
 }
 
 /// The layout of the calling thread's last fill, if it filled the table at
@@ -244,6 +258,10 @@ fn persistent() -> Option<&'static Persistent> {
     tables.sort_by_key(|t| t.start);
     let (low, high) = (tables.first().map_or(0, |t| t.start), tables.iter().map(|t| t.end).max().unwrap_or(0));
     let writes = (0..count).map(|_| AtomicU64::new(0)).collect();
+    if crate::replay::capturing() {
+        let words: Vec<u64> = tables.iter().flat_map(|t| [t.start, t.end, u64::from(t.index)]).collect();
+        crate::replay::side::persistent_tables(count, &words, &layouts);
+    }
     let p = PERSISTENT.get_or_init(|| Persistent { tables, layouts, writes, low, high });
     tracing::debug!(
         tables = p.tables.len(),
@@ -252,6 +270,16 @@ fn persistent() -> Option<&'static Persistent> {
         p.high
     );
     Some(p)
+}
+
+/// The player: the persistent tables as the run read them (its title
+/// objects are not here to read).
+pub(crate) fn replay_persistent(count: usize, tables: &[(u64, u64, u32)], layouts: Vec<u64>) {
+    let mut tables: Vec<Table> = tables.iter().map(|&(start, end, index)| Table { start, end, index }).collect();
+    tables.sort_by_key(|t| t.start);
+    let (low, high) = (tables.first().map_or(0, |t| t.start), tables.iter().map(|t| t.end).max().unwrap_or(0));
+    let writes = (0..count).map(|_| AtomicU64::new(0)).collect();
+    let _ = PERSISTENT.set(Persistent { tables, layouts: layouts.into_boxed_slice(), writes, low, high });
 }
 
 /// The count of writes into persistent table `i` so far.

@@ -218,6 +218,7 @@ pub fn play(dir: &std::path::Path, options: &Options) -> anyhow::Result<Report> 
     let mut pending: HashMap<u32, VecDeque<(usize, usize)>> = HashMap::new();
     let mut memory_bytes = 0u64;
     let mut side_buffers = super::side::Buffers::default();
+    let mut threads = RunThreads::default();
     let mut fences: Vec<(u64, u64)> = Vec::new();
     let (mut calls, mut count) = (0u64, 0u64);
     let mut kind_counts: BTreeMap<(u8, u16), (u64, u64)> = BTreeMap::new();
@@ -292,15 +293,22 @@ pub fn play(dir: &std::path::Path, options: &Options) -> anyhow::Result<Report> 
                     }
                     s if s == Ev::Side as u16 => {
                         let blocks = pending.remove(&r.thread).unwrap_or_default();
-                        BLOCKS.with(|b| *b.borrow_mut() = blocks);
-                        if let Err(why) = super::side::play(&mut rd, &mut side_buffers) {
+                        let (payload, buffers) = (Raw::of(r.payload), Raw(&raw mut side_buffers as usize));
+                        let (result, left) = threads.run(r.thread, move || {
+                            BLOCKS.with(|b| *b.borrow_mut() = blocks);
+                            // SAFETY: the player waits for this job; the
+                            // payload and the buffers outlive it.
+                            let mut rd = Rd::new(unsafe { payload.slice() });
+                            let result = super::side::play(&mut rd, unsafe { &mut *(buffers.0 as *mut super::side::Buffers) });
+                            (result, BLOCKS.with(|b| std::mem::take(&mut *b.borrow_mut())).len())
+                        });
+                        if let Err(why) = result {
                             report(|rep| {
                                 let e = rep.failed.entry((r.table, r.slot)).or_insert((0, why));
                                 e.0 += 1;
                             });
                         }
-                        let left = BLOCKS.with(|b| std::mem::take(&mut *b.borrow_mut()));
-                        report(|rep| rep.blocks_left += left.len() as u64);
+                        report(|rep| rep.blocks_left += left as u64);
                     }
                     s if s == Ev::Fence as u16 && options.trim => {
                         let (run, value): (u64, u64) = (rd.v(), rd.v());
@@ -353,17 +361,25 @@ pub fn play(dir: &std::path::Path, options: &Options) -> anyhow::Result<Report> 
             calls += 1;
             *PLAYING.lock().unwrap_or_else(|e| e.into_inner()) = (r.seq, r.table, r.slot);
             let blocks = pending.remove(&r.thread).unwrap_or_default();
-            BLOCKS.with(|b| *b.borrow_mut() = blocks);
-            let mut rd = Rd::new(r.payload);
-            if let Err(why) = super::methods::play(r.table, r.slot, &mut rd) {
+            let (payload, table, slot) = (Raw::of(r.payload), r.table, r.slot);
+            // On the thread that stands for the run's: the layer keeps
+            // state per thread (a fill's note for its bind, a thread's
+            // target views, its zones).
+            let (result, left) = threads.run(r.thread, move || {
+                BLOCKS.with(|b| *b.borrow_mut() = blocks);
+                // SAFETY: the player waits for this job; the payload outlives it.
+                let mut rd = Rd::new(unsafe { payload.slice() });
+                let result = super::methods::play(table, slot, &mut rd);
+                (result, BLOCKS.with(|b| std::mem::take(&mut *b.borrow_mut())).len())
+            });
+            if let Err(why) = result {
                 report(|rep| {
                     let e = rep.failed.entry((r.table, r.slot)).or_insert((0, why));
                     e.0 += 1;
                 });
             }
-            let left = BLOCKS.with(|b| std::mem::take(&mut *b.borrow_mut()));
-            if !left.is_empty() {
-                report(|rep| rep.blocks_left += left.len() as u64);
+            if left != 0 {
+                report(|rep| rep.blocks_left += left as u64);
             }
             if options.last_frame != 0 && FRAMES.load(Ordering::Relaxed) >= options.last_frame {
                 break 'play;
@@ -744,5 +760,65 @@ fn translate_records(at: u64, len: u64) {
             }
             slot += stride;
         }
+    }
+}
+
+/// A pointer handed to a job the player waits for.
+#[derive(Clone, Copy)]
+struct Raw(usize);
+
+#[derive(Clone, Copy)]
+struct RawSlice(usize, usize);
+
+impl Raw {
+    fn of(s: &[u8]) -> RawSlice {
+        RawSlice(s.as_ptr() as usize, s.len())
+    }
+}
+
+impl RawSlice {
+    /// # Safety
+    /// The slice it was made of is still alive.
+    unsafe fn slice<'a>(self) -> &'a [u8] {
+        // SAFETY: the caller's.
+        unsafe { std::slice::from_raw_parts(self.0 as *const u8, self.1) }
+    }
+}
+
+/// One thread of the player's for each thread of the run: a call plays on
+/// its run thread's, one at a time, in the stream's order (the player waits
+/// for each).
+#[derive(Default)]
+struct RunThreads {
+    map: HashMap<u32, (std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>, std::sync::mpsc::Receiver<()>)>,
+}
+
+impl RunThreads {
+    fn run<R: Send + 'static>(&mut self, thread: u32, job: impl FnOnce() -> R + Send + 'static) -> R {
+        let (tx, done) = self.map.entry(thread).or_insert_with(|| {
+            let (tx, rx) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();
+            let (dtx, drx) = std::sync::mpsc::channel();
+            std::thread::Builder::new()
+                .name(format!("replay-run-{thread}"))
+                .spawn(move || {
+                    while let Ok(job) = rx.recv() {
+                        job();
+                        if dtx.send(()).is_err() {
+                            break;
+                        }
+                    }
+                })
+                .expect("replay: a run thread could not be made");
+            (tx, drx)
+        });
+        let out = std::sync::Arc::new(Mutex::new(None));
+        let put = out.clone();
+        tx.send(Box::new(move || {
+            let r = job();
+            *put.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
+        }))
+        .expect("replay: a run thread is gone");
+        done.recv().expect("replay: a run thread ended in a call");
+        out.lock().unwrap_or_else(|e| e.into_inner()).take().expect("replay: a call gave nothing back")
     }
 }
