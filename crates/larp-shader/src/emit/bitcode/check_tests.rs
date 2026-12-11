@@ -714,3 +714,44 @@ fn only_the_position_output_is_invariant_in_a_vertex_program() {
     assert_eq!(base, invariant_slice_for(&build(true, false), &ids), "a colour may change");
     assert_ne!(base, invariant_slice_for(&build(false, true), &ids), "the position may not");
 }
+
+/// §4.1 slice of a position chosen by a branch: block layout and phi
+/// incoming order are not part of it; the values and the condition are.
+#[test]
+fn invariant_slice_ignores_block_layout_but_not_values_or_conditions() {
+    use super::check_bridge::invariant_slice_for;
+    // which: 0 reference, 1 blocks and incomings permuted, 2 other value, 3 other condition
+    let build = |which: u32| {
+        let mut k = kit();
+        let e = k.m.new_block();
+        let (t, f) = if which == 1 {
+            let f = k.m.new_block();
+            (k.m.new_block(), f)
+        } else {
+            let t = k.m.new_block();
+            (t, k.m.new_block())
+        };
+        let j = k.m.new_block();
+        let (x, y) = (k.load(e, 0), k.load(e, 1));
+        let zero = k.m.f32(0);
+        let c = if which == 3 { k.m.cmp(e, pred::OLT, y, zero) } else { k.m.cmp(e, pred::OGT, y, zero) };
+        k.m.terminate(e, Term::CondBr(c, t, f));
+        let two = k.m.f32(2f32.to_bits());
+        let a = fmul(&mut k, t, x, two);
+        k.m.terminate(t, Term::Br(j));
+        let one = k.m.f32(if which == 2 { 3f32 } else { 1f32 }.to_bits());
+        let b = k.m.bin(f, Bin::Add, x, one);
+        k.m.terminate(f, Term::Br(j));
+        let p = k.m.phi(j, k.f32t);
+        let inc = if which == 1 { vec![(b, f), (a, t)] } else { vec![(a, t), (b, f)] };
+        k.m.set_phi(p, inc);
+        k.store(j, 0, p);
+        k.m.terminate(j, Term::Ret);
+        k.m
+    };
+    let ids = [0u64];
+    let s = |w| invariant_slice_for(&build(w), &ids);
+    assert_eq!(s(0), s(1), "same values, other layout");
+    assert_ne!(s(0), s(2), "another incoming value");
+    assert_ne!(s(0), s(3), "another selecting condition");
+}
