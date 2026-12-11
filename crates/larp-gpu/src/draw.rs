@@ -6939,8 +6939,13 @@ impl State {
             return Some(Prepare::MaskedOut);
         }
         let p = self.quad_pipeline(&p).unwrap_or(p);
-        // Made, and its class drawn split this frame (`crate::meshsplit::Classes`).
-        let split = crate::meshsplit::route(&p)?;
+        // Direct dispatches stay mesh dispatches: only the title's indirect
+        // executions are split (`execute_indirect`).
+        if !crate::meshsplit::DIRECT_SPLIT {
+            crate::meshsplit::direct(&p);
+            return None;
+        }
+        let split = crate::meshsplit::indirect(&p)?;
         let (count, bytes) = match split.plan([x, 1, 1]) {
             Ok(plan) => plan,
             Err(why) => {
@@ -9659,11 +9664,11 @@ impl State {
             ));
             return Prepare::Dropped;
         }
-        if kind == MESH && crate::perf_flags::mesh_as_vs() {
-            // The groups are on the card: the index place's size is not known
-            // here. Drawn as its mesh program, which keeps its class there.
-            crate::meshsplit::indirect(&p);
-        }
+        let ei_split = if kind == MESH && crate::perf_flags::mesh_as_vs() {
+            crate::meshsplit::indirect(&p)
+        } else {
+            None
+        };
         let len = u64::from(stride) * u64::from(max.max(1));
         let Some(args) = self.memo.find(arguments, len, Asker::Indirect) else {
             why("arguments outside title buffers");
@@ -9825,6 +9830,17 @@ impl State {
         let recorded = self.record_before(list, kind == DISPATCH, || {
             format!("indirect kind {kind} max {max} stride {stride} at {arguments:#x}{}", if parts.is_some() { " in parts" } else { "" })
         });
+        if kind == MESH && crate::perf_flags::mesh_as_vs() {
+            crate::meshsplit::ei_dump(
+                list,
+                &p,
+                (stride, max),
+                (&bounded, at),
+                counter.as_ref().map(|(s, c)| (&s.buffer, s.offset(*c))),
+            );
+            crate::meshsplit::ei_seen(max, counter.is_some(), false);
+            let _ = ei_split;
+        }
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {

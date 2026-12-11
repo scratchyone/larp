@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, and this switch
 /// itself.
-const RUNTIME_ONLY: [&str; 23] = [
+const RUNTIME_ONLY: [&str; 25] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -77,6 +77,10 @@ const RUNTIME_ONLY: [&str; 23] = [
     // pipelines are made and named as without it, their split pipelines
     // by their own content, made with them (in a preload too).
     "LARP_MESH_AS_VS",
+    // The title's indirect mesh executions' records, copied for a dump.
+    "LARP_MESH_EI_DUMP",
+    // Mesh pipelines and their splits without their pixel stage (a diagnostic).
+    "LARP_MESH_NULL_PS",
     "LARP_GPU_PROFILE_BY_PASS",
 ];
 /// Nor do those with these prefixes (the bench routes move the player and

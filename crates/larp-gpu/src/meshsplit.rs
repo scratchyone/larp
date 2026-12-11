@@ -302,7 +302,7 @@ fn split_digest() -> &'static [u8; 32] {
         for name in larp_shader::SWITCHES {
             h.update(name.as_bytes());
             h.update(b"=");
-            if let Some(v) = std::env::var_os(name) {
+            if let Some(v) = larp_core::switch::var_os(name) {
                 h.update(v.as_encoded_bytes());
             }
             h.update(&[0]);
@@ -539,6 +539,9 @@ pub(crate) struct Classes {
     /// The last frame an old translator's pipeline of a class not yet known
     /// was drawn.
     unknown_old: Option<u64>,
+    /// The last frame a direct dispatch of each class was drawn (direct
+    /// dispatches are always drawn as their mesh program).
+    direct: std::collections::HashMap<u64, u64>,
     /// This frame's decision: classes kept on the mesh path, and whether all are.
     kept: std::collections::HashSet<u64>,
     hold: bool,
@@ -567,6 +570,21 @@ impl Classes {
         }
     }
 
+    /// A direct dispatch of `class` was drawn (as its mesh program).
+    pub(crate) fn direct_drawn(&mut self, class: u64) {
+        if self.direct.insert(class, self.frame).is_none() {
+            DIRECT_NEW.store(true, Relaxed);
+        }
+        if self.split(class) {
+            self.mixed_now = true;
+        }
+    }
+
+    /// Classes kept on the mesh path by a direct dispatch now.
+    pub(crate) fn direct_classes(&self) -> Vec<u64> {
+        self.direct.keys().copied().collect()
+    }
+
     /// A pipeline of `class` without its split yet was drawn (as a mesh program).
     pub(crate) fn unsplit_drawn(&mut self, class: u64) {
         if self.split(class) {
@@ -588,7 +606,8 @@ impl Classes {
         self.frame += 1;
         let recent = |at: u64| self.frame.saturating_sub(at) <= OLD_GEN_FRAMES;
         self.old_drawn.retain(|_, at| self.frame.saturating_sub(*at) <= OLD_GEN_FRAMES);
-        self.kept = self.old_drawn.keys().copied().chain(refused.iter().copied()).collect();
+        self.direct.retain(|_, at| self.frame.saturating_sub(*at) <= OLD_GEN_FRAMES);
+        self.kept = self.old_drawn.keys().chain(self.direct.keys()).copied().chain(refused.iter().copied()).collect();
         self.hold = self.unknown_old.is_some_and(recent);
     }
 
@@ -615,11 +634,13 @@ static OLD_GEN: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<u
 /// splits made and refused (pipelines).
 pub(crate) static SEEN: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-/// How a mesh dispatch through `p` is drawn: its split, when the split is
-/// made and its class is drawn split this frame; else None (the mesh
-/// pipeline). Queues the split's making at the pipeline's first draw, and
-/// keeps the record [`Classes`] decides from.
-pub(crate) fn route(p: &std::sync::Arc<crate::pipeline::host::HostPipeline>) -> Option<&SplitHost> {
+/// A mesh pipeline `p` drawn: queues its split's making at its first draw,
+/// keeps an old translator's pipeline's draw for [`Classes`], and gives the
+/// split once made and the program's class once known.
+fn see<'a>(
+    p: &'a std::sync::Arc<crate::pipeline::host::HostPipeline>,
+    classes: &mut Classes,
+) -> (Option<&'a SplitHost>, Option<u64>) {
     match p.mesh_split.as_deref() {
         Some(lazy) => {
             if lazy.queue_once() {
@@ -632,17 +653,8 @@ pub(crate) fn route(p: &std::sync::Arc<crate::pipeline::host::HostPipeline>) -> 
                     }
                 }));
             }
-            let mut classes = CLASSES.lock().unwrap_or_else(|e| e.into_inner());
-            match lazy.ready() {
-                Some(split) if classes.split(split.class) => Some(split),
-                Some(_) => None,
-                None => {
-                    if let Some(class) = lazy.known_class() {
-                        classes.unsplit_drawn(class);
-                    }
-                    None
-                }
-            }
+            let split = lazy.ready();
+            (split, split.map(|s| s.class).or_else(|| lazy.known_class()))
         }
         None => {
             let id = std::sync::Arc::as_ptr(p) as usize;
@@ -666,31 +678,222 @@ pub(crate) fn route(p: &std::sync::Arc<crate::pipeline::host::HostPipeline>) -> 
                 }
             };
             drop(old);
-            CLASSES.lock().unwrap_or_else(|e| e.into_inner()).old_gen_drawn(class);
+            classes.old_gen_drawn(class);
+            (None, class)
+        }
+    }
+}
+
+/// Whether direct mesh dispatches are split (segments of index programs
+/// and draws, `crate::draw`): never; only the title's indirect executions are.
+pub(crate) const DIRECT_SPLIT: bool = false;
+
+/// A direct mesh dispatch through `p`: always drawn as its mesh program
+/// (only the title's indirect executions are split), and its class kept on
+/// the mesh path while such dispatches of it are drawn ([`Classes`]).
+pub(crate) fn direct(p: &std::sync::Arc<crate::pipeline::host::HostPipeline>) {
+    let mut classes = CLASSES.lock().unwrap_or_else(|e| e.into_inner());
+    if let (_, Some(class)) = see(p, &mut classes) {
+        classes.direct_drawn(class);
+    }
+}
+
+/// How an indirect mesh execution through `p` is drawn: its split, when the
+/// split is made and its class is drawn split this frame; else None (the
+/// mesh pipeline).
+pub(crate) fn indirect(p: &std::sync::Arc<crate::pipeline::host::HostPipeline>) -> Option<&SplitHost> {
+    let mut classes = CLASSES.lock().unwrap_or_else(|e| e.into_inner());
+    match see(p, &mut classes) {
+        (Some(split), _) if classes.split(split.class) => Some(split),
+        (Some(_), _) => None,
+        (None, class) => {
+            if p.mesh_split.is_some() {
+                EI[6].fetch_add(1, Relaxed);
+                if let Some(class) = class {
+                    classes.unsplit_drawn(class);
+                }
+            }
             None
         }
     }
 }
 
-/// An indirect mesh dispatch through `p` (drawn as its mesh program: its
-/// groups are on the card): its program's class stays on the mesh path
-/// (`mesh_only`, from the builder's threads where the class is not known yet).
-pub(crate) fn indirect(p: &std::sync::Arc<crate::pipeline::host::HostPipeline>) {
-    static SEEN_INDIRECT: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<usize>>> =
-        std::sync::LazyLock::new(Default::default);
-    let _ = route(p);
-    let id = std::sync::Arc::as_ptr(p) as usize;
-    if !SEEN_INDIRECT.lock().unwrap_or_else(|e| e.into_inner()).insert(id) {
+/// `LARP_MESH_EI_DUMP=<folder>` (a diagnostic): the records of the first
+/// [`EI_DUMP_CALLS`] title indirect mesh executions, one of each (program,
+/// stride, records asked for), copied on the card where the execution reads
+/// them, and written to `<folder>/ei-dump.csv` once the card is surely past
+/// them, with what the split of each makes of them.
+struct EiDump {
+    dir: std::path::PathBuf,
+    buffer: ID3D12Resource,
+    mapped: *const u8,
+    used: u64,
+    seen: std::collections::HashSet<(String, u32, u32)>,
+    /// Calls copied and not yet written: (frame, line head, bytes at, args length, count at).
+    pending: Vec<(u64, String, u64, u64, Option<u64>)>,
+    calls: usize,
+}
+
+// SAFETY: the readback buffer is free-threaded and its mapping is only read
+// under the lock.
+unsafe impl Send for EiDump {}
+
+/// Calls the dump keeps.
+pub(crate) const EI_DUMP_CALLS: usize = 64;
+const EI_DUMP_BYTES: u64 = 8 << 20;
+/// Frames after its copy a call's bytes are read.
+const EI_DUMP_LAG: u64 = 300;
+
+static EI_DUMP: std::sync::LazyLock<Option<std::sync::Mutex<EiDump>>> = std::sync::LazyLock::new(|| {
+    let dir = std::path::PathBuf::from(larp_core::switch::var_os("LARP_MESH_EI_DUMP")?);
+    let device = &crate::host::host()?.device;
+    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: EI_DUMP_BYTES,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        ..Default::default()
+    };
+    let mut buffer: Option<ID3D12Resource> = None;
+    let mut mapped = std::ptr::null_mut();
+    // SAFETY: a plain readback buffer, mapped once for the run.
+    unsafe {
+        if let Err(e) = device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut buffer) {
+            tracing::warn!(error = %e, "mesh split: no indirect dump buffer");
+            return None;
+        }
+        let buffer = buffer?;
+        buffer.Map(0, None, Some(&mut mapped)).ok()?;
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(
+            dir.join("ei-dump.csv"),
+            "n,frame,ms,class,stride,max,count_buffer,count,max_prims,records\n",
+        );
+        tracing::info!(dir = %dir.display(), "mesh split: dumping the first {EI_DUMP_CALLS} title indirect mesh executions");
+        Some(std::sync::Mutex::new(EiDump {
+            dir,
+            buffer,
+            mapped: mapped.cast_const().cast(),
+            used: 0,
+            seen: Default::default(),
+            pending: Vec::new(),
+            calls: 0,
+        }))
+    }
+});
+
+/// [`EiDump`]: copies a title indirect mesh execution's records (`args`,
+/// `stride` × `max` bytes) and count (`count`) where the execution reads
+/// them, before it, on `list`.
+pub(crate) fn ei_dump(
+    list: &crate::host::HostList,
+    p: &crate::pipeline::host::HostPipeline,
+    (stride, max): (u32, u32),
+    args: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+) {
+    let Some(dump) = EI_DUMP.as_ref() else { return };
+    let frame = CLASSES.lock().unwrap_or_else(|e| e.into_inner()).frame;
+    let mut d = dump.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(stage) = p.stages.first() else { return };
+    let hash = stage.shader.hash.to_string();
+    if d.calls >= EI_DUMP_CALLS || !d.seen.insert((hash.clone(), stride, max)) {
         return;
     }
-    fell_back(Fallback::Indirect);
-    let held = Held(p.clone());
-    queue(Box::new(move || {
-        let held = held;
-        if let Some(stage) = held.0.stages.first() {
-            mesh_only(stage.shader.mesh_class(), &stage.shader.hash, "it is drawn indirectly");
+    let len = u64::from(stride) * u64::from(max.max(1));
+    let at = d.used;
+    let count_at = count.map(|_| (at + len).next_multiple_of(4));
+    let end = count_at.map_or(at + len, |c| c + 4).next_multiple_of(16);
+    if end > EI_DUMP_BYTES {
+        return;
+    }
+    d.used = end;
+    d.calls += 1;
+    let split = p.mesh_split.as_deref().and_then(|l| l.ready());
+    let class = split.map(|s| s.class).or_else(|| p.mesh_split.as_deref().and_then(|l| l.known_class()));
+    let head = format!(
+        "{},{frame},{hash},{},{stride},{max},{}",
+        d.calls,
+        class.map_or_else(String::new, |c| format!("{c:016x}")),
+        u8::from(count.is_some()),
+    );
+    let max_prims = split.map_or(0, |s| s.max_prims);
+    d.pending.push((frame, format!("{head}|{max_prims}"), at, len, count_at));
+    crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
+    // SAFETY: an open list; both buffers outlive it (the dump's for the run,
+    // the title's host copy is kept by the list).
+    unsafe {
+        list.list.CopyBufferRegion(&d.buffer, at, args.0, args.1, len);
+        if let (Some((buffer, offset)), Some(count_at)) = (count, count_at) {
+            list.list.CopyBufferRegion(&d.buffer, count_at, buffer, offset, 4);
         }
-    }));
+    }
+    crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
+    list.note_gpu_work();
+}
+
+/// Writes the dumped calls the card is surely past (at each present).
+fn ei_dump_write(frame: u64) {
+    let Some(dump) = EI_DUMP.as_ref() else { return };
+    let mut d = dump.lock().unwrap_or_else(|e| e.into_inner());
+    let (ready, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut d.pending).into_iter().partition(|c| c.0 + EI_DUMP_LAG <= frame);
+    d.pending = waiting;
+    if ready.is_empty() {
+        return;
+    }
+    let mut out = String::new();
+    for (_, head, at, len, count_at) in ready {
+        let (head, max_prims) = head.split_once('|').unwrap_or((&head, "0"));
+        // SAFETY: inside the mapped readback buffer, written by the card
+        // [`EI_DUMP_LAG`] frames ago.
+        let bytes = unsafe { std::slice::from_raw_parts(d.mapped.add(at as usize), len as usize) };
+        let count = count_at.map(|c| {
+            // SAFETY: as above.
+            let w = unsafe { std::slice::from_raw_parts(d.mapped.add(c as usize), 4) };
+            u32::from_le_bytes([w[0], w[1], w[2], w[3]])
+        });
+        let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        out.push_str(&format!("{head},{},{max_prims},{hex}\n", count.map_or_else(String::new, |c| c.to_string())));
+    }
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(d.dir.join("ei-dump.csv")) {
+        let _ = f.write_all(out.as_bytes());
+    }
+}
+
+/// A direct dispatch drew a class not seen so drawn before (for the log).
+static DIRECT_NEW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The title's indirect mesh executions: calls, records asked for (sum,
+/// least, most), calls with a count buffer, calls drawn split, calls whose
+/// pipeline's split was not made yet.
+pub(crate) static EI: [AtomicU64; 7] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(u64::MAX),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
+
+/// An indirect mesh execution of `max` records (`counted`: with a count
+/// buffer), drawn split or not.
+pub(crate) fn ei_seen(max: u32, counted: bool, split: bool) {
+    EI[0].fetch_add(1, Relaxed);
+    EI[1].fetch_add(u64::from(max), Relaxed);
+    EI[2].fetch_min(u64::from(max), Relaxed);
+    EI[3].fetch_max(u64::from(max), Relaxed);
+    if counted {
+        EI[4].fetch_add(1, Relaxed);
+    }
+    if split {
+        EI[5].fetch_add(1, Relaxed);
+    }
 }
 
 /// At each present (`crate::host`): the next frame's decision of the
@@ -703,19 +906,25 @@ pub(crate) fn frame() {
     let refused: Vec<u64> = MESH_ONLY.read().unwrap_or_else(|e| e.into_inner()).clone();
     let mut classes = CLASSES.lock().unwrap_or_else(|e| e.into_inner());
     classes.frame(&refused);
+    let now = classes.frame;
+    drop(classes);
+    ei_dump_write(now);
     static SAID: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
     if said.is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(10)) {
         return;
     }
     *said = Some(std::time::Instant::now());
+    let classes = CLASSES.lock().unwrap_or_else(|e| e.into_inner());
     let old_now = classes.old_gen_classes();
     let (held, mixed) = (classes.held(), classes.mixed);
+    let direct = classes.direct_classes();
     drop(classes);
     tracing::info!(
         "mesh_split: drawn_mesh={} new_gen={} old_gen={} split_made={} split_refused={} ms_classes={} \
          refused_classes={} held={} pending_split={} pending_upgrade={} mixed_frames={} kept={} found={} \
-         split_pso={} split_pso_refused={} refused_at={}",
+         split_pso={} split_pso_refused={} refused_at={} ei_calls={} ei_split={} ei_unmade={} ei_counted={} \
+         ei_records={}/{}/{} ei_held_by_direct={}",
         SEEN[0].load(Relaxed) + SEEN[1].load(Relaxed),
         SEEN[0].load(Relaxed),
         SEEN[1].load(Relaxed),
@@ -737,7 +946,23 @@ pub(crate) fn frame() {
             .map(|(step, n)| format!("{}:{}", step.replace(' ', "_"), n.load(Relaxed)))
             .collect::<Vec<_>>()
             .join(","),
+        EI[0].load(Relaxed),
+        EI[5].load(Relaxed),
+        EI[6].load(Relaxed),
+        EI[4].load(Relaxed),
+        if EI[0].load(Relaxed) == 0 { 0 } else { EI[2].load(Relaxed) },
+        EI[1].load(Relaxed).checked_div(EI[0].load(Relaxed)).unwrap_or(0),
+        EI[3].load(Relaxed),
+        direct.len(),
     );
+    if DIRECT_NEW.swap(false, Relaxed) {
+        let members = MEMBERS.lock().unwrap_or_else(|e| e.into_inner());
+        let named: Vec<String> = direct
+            .iter()
+            .map(|c| format!("{c:016x}:{}", members.get(c).map(|m| m.join("+")).unwrap_or_default()))
+            .collect();
+        tracing::info!("mesh as vs: classes held on the mesh path by direct dispatches: {}", named.join(","));
+    }
 }
 
 /// Split dispatches a segment holds at most before it is recorded.
