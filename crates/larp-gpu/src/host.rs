@@ -1753,11 +1753,6 @@ pub(crate) fn shown_after_let_go(texture: &ID3D12Resource, slot: u32, by: &str) 
     }
 }
 
-/// The last submission the card has finished (`FINISHED`).
-pub(crate) fn finished() -> u64 {
-    FINISHED.load(Ordering::SeqCst)
-}
-
 /// Drops `object` once every submission running now has finished: at once
 /// if none is.
 pub(crate) fn retire<T: 'static>(object: T) {
