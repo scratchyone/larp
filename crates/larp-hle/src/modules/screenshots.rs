@@ -233,7 +233,7 @@ fn supersample(folder: &Path) -> Option<(i32, &'static str)> {
     let text = std::fs::read_to_string(folder.join("supersample.txt")).ok();
     let mode = match text {
         Some(text) => supersample_mode(Some(&text)),
-        None => supersample_mode(std::env::var("LARP_PHOTO_SUPERSAMPLE").ok().as_deref()),
+        None => supersample_mode(larp_core::switch::var("LARP_PHOTO_SUPERSAMPLE").ok().as_deref()),
     };
     if let Some((mode, ratio)) = mode {
         tracing::info!(mode, ratio, "photo: this shot is supersampled");
@@ -342,7 +342,7 @@ extern "system" fn take_screenshot(_: *const Object, _user: *const c_void, resul
                 larp_gpu::screenshot::cancel(ticket);
             }
             let saved = shot.and_then(|shot| save_shot(&folder, &id, &shot).map(|path| (path, shot)).map_err(|e| e.to_string()));
-            match saved {
+            let saved = match saved {
                 Ok((path, shot)) => {
                     tracing::info!(
                         path = %path.display(),
@@ -354,13 +354,24 @@ extern "system" fn take_screenshot(_: *const Object, _user: *const c_void, resul
                         hdr_files = shot.jxr.is_some() as u8 + shot.hdr_png.is_some() as u8,
                         "screenshot: saved"
                     );
-                    larp_gpu::screenshot::toast(&saved_note(&id, &shot));
+                    if larp_gpu::screenshot::extras() {
+                        larp_gpu::screenshot::toast(&saved_note(&id, &shot));
+                    }
+                    true
                 }
-                Err(error) => tracing::warn!(%error, "screenshot: not taken"),
-            }
+                Err(error) => {
+                    tracing::warn!(%error, "screenshot: not taken");
+                    false
+                }
+            };
             saving().retain(|saving| *saving != id);
+            saved
         }
     };
+    if !presenting && !larp_gpu::screenshot::extras() {
+        // As before the extras: the take answers once the file is saved.
+        return if later() { S_OK } else { E_FAIL };
+    }
     match std::thread::Builder::new().name("screenshot save".into()).spawn(later) {
         Ok(_) => S_OK,
         Err(error) => {

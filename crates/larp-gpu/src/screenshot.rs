@@ -19,6 +19,15 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
+/// `LARP_SCREENSHOT_EXTRAS` (on by default): HDR frames also kept as shown
+/// ([`Shot::hdr_png`], [`Shot::jxr`]), the note at the top when a shot is
+/// saved, and the take answering before the files are written. Off, a shot
+/// is one SDR PNG, saved before the take answers, with no note.
+pub fn extras() -> bool {
+    static EXTRAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *EXTRAS.get_or_init(|| larp_core::switch::flag("LARP_SCREENSHOT_EXTRAS", true))
+}
+
 /// A screenshot taken: the PNG file's bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Shot {
@@ -258,14 +267,15 @@ impl Claim {
         let encode = move || {
             let started = Instant::now();
             let hdr = color_space != SPACE_SDR;
+            let hdr_files = hdr && extras();
             let result = std::thread::scope(|scope| {
-                let pq = hdr.then(|| {
+                let pq = hdr_files.then(|| {
                     scope.spawn(|| {
                         to_pq16(format, color_space, width, height, pitch, &rows)
                             .map(|(rgb, levels)| encode_png_pq(width, height, &rgb, levels))
                     })
                 });
-                let jxr = hdr.then(|| {
+                let jxr = hdr_files.then(|| {
                     scope.spawn(|| {
                         let half = to_scrgb_half(format, color_space, width, height, pitch, &rows)?;
                         encode_jxr(width, height, &half)
