@@ -962,7 +962,7 @@ impl Module {
         if self.is_mesh_or_pixel && passes & MS_PS_REMAT != 0 && self.remat_cheap_values() {
             self.drop_dead_insts();
         }
-        if self.is_compute && crate::emit::loop_sink() {
+        if self.is_compute && !self.is_mesh_or_pixel && crate::emit::loop_sink() {
             self.loop_sink();
         }
     }

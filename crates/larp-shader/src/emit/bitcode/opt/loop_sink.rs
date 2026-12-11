@@ -22,8 +22,6 @@
 use super::super::{Inst, Module, Op, Term, V, for_each_operand};
 use super::map_operands;
 
-/// Most blocks one component is loaded again in.
-const MAX_BLOCKS: usize = 4;
 /// Most loops deeper than its block a component is loaded again in.
 const MAX_DEPTH: usize = 2;
 /// Most values made again in one block of the loop.
