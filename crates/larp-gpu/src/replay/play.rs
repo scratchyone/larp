@@ -288,7 +288,7 @@ pub fn play(dir: &std::path::Path, options: &Options) -> anyhow::Result<Report> 
     FRAMES.store(0, Ordering::Relaxed);
     let mut skip = match (&map, options.trim) {
         (_, false) => Skip::default(),
-        (Some(m), true) => trim_plan(&rec::records(m.bytes())?, options.window)?,
+        (Some(m), true) => trim_plan(rec::iter_from(m.bytes(), 8), options.window)?,
         (None, true) => trim_plan_packed(&path, options.window)?,
     };
     let mut unpacker = if packed {
@@ -334,26 +334,18 @@ pub fn play(dir: &std::path::Path, options: &Options) -> anyhow::Result<Report> 
             },
             (None, None) => break,
         };
-        let mut records = Vec::new();
-        rec::records_from(
-            data,
-            if packed || keep.passing() { 0 } else { 8 },
-            &mut records,
-        )?;
-        for r in &records {
+        // Records are read as they play (not listed first), and the pages
+        // played leave the working set, or a stream as large as the PC's
+        // memory squeezes out what the card's uploads need (cap14rep6).
+        let mut dropped_to = data.as_ptr() as usize;
+        for r in rec::iter_from(data, if packed || keep.passing() { 0 } else { 8 }) {
+            let r = r?;
+            let r = &r;
             let e = kind_counts
                 .entry((r.table, if r.table == rec::T_EVENT { r.slot } else { 0 }))
                 .or_default();
             e.0 += 1;
             e.1 += r.payload.len() as u64 + 4 + rec::HEADER as u64;
-        }
-        // The whole stream was read once above (and by the trim plan): its
-        // pages leave the working set, and those played leave it as play
-        // goes on, or a stream as large as the PC's memory squeezes out
-        // what the card's uploads need (cap14rep6: 595 MB left).
-        let mut dropped_to = data.as_ptr() as usize;
-        drop_pages(dropped_to, dropped_to + data.len());
-        for r in &records {
             count += 1;
             RECORDS.store(r.seq, Ordering::Relaxed);
             let at = r.payload.as_ptr() as usize;
@@ -370,6 +362,10 @@ pub fn play(dir: &std::path::Path, options: &Options) -> anyhow::Result<Report> 
                         let run: u64 = rd.v();
                         let version: u32 = rd.v();
                         let newer: u8 = rd.v();
+                        tracing::info!(
+                            s = started.elapsed().as_secs_f32(),
+                            "replay: stage: the device is made"
+                        );
                         let ours = make_device(version, newer != 0)?;
                         super::play_objects().set(run, ours);
                     }
@@ -482,7 +478,7 @@ pub fn play(dir: &std::path::Path, options: &Options) -> anyhow::Result<Report> 
                         super::bench::at_frame(frame);
                         let pack = super::card::Pack::open(&dir.join(super::pack_name(index)))?;
                         let tally = super::card::seed_counted(&pack)?;
-                        tracing::info!(frame, tally = %tally.line(), "replay: the window opens (trimmed play)");
+                        tracing::info!(frame, tally = %tally.line(), s = started.elapsed().as_secs_f32(), "replay: the window opens (trimmed play)");
                         if super::verify::on() {
                             super::verify::after_seed(&pack);
                         }
@@ -767,7 +763,7 @@ fn trim_plan_packed(path: &std::path::Path, index: u32) -> anyhow::Result<Skip> 
             payload,
         })
         .collect();
-    trim_plan(&records, index)
+    trim_plan(records.into_iter().map(Ok), index)
 }
 
 /// The records [`trim_plan`] looks at.
@@ -846,68 +842,75 @@ impl Skip {
 }
 
 /// The window's start, and the lists it submits from their last reset
-/// before it.
-fn trim_plan(records: &[rec::Record<'_>], index: u32) -> anyhow::Result<Skip> {
-    let window_index = |r: &rec::Record<'_>| {
-        (r.table == rec::T_EVENT && r.slot == Ev::Window as u16).then(|| {
-            if r.payload.len() >= 12 {
+/// before it: one pass over the records, ending at the window's end.
+fn trim_plan<'a>(
+    records: impl IntoIterator<Item = anyhow::Result<rec::Record<'a>>>,
+    index: u32,
+) -> anyhow::Result<Skip> {
+    let started = std::time::Instant::now();
+    let mut last_reset: HashMap<u64, u64> = HashMap::new();
+    let mut window = None;
+    let mut submitted = std::collections::HashSet::new();
+    for r in records {
+        let r = r?;
+        if r.table == rec::T_EVENT && window.is_none() && r.slot == Ev::Window as u16 {
+            let at = if r.payload.len() >= 12 {
                 u32::from_le_bytes(r.payload[8..12].try_into().unwrap_or_default())
             } else {
                 0
+            };
+            if at == index {
+                window = Some(r.seq);
             }
-        })
-    };
-    let window = records
-        .iter()
-        .find(|r| window_index(r) == Some(index))
-        .map(|r| r.seq)
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "replay: this capture has no window {index} (LARP_REPLAY_WINDOW); play it whole"
-            )
-        })?;
-    let end = records
-        .iter()
-        .find(|r| {
-            r.seq > window
-                && r.table == rec::T_EVENT
-                && r.slot == Ev::WindowEnd as u16
-                && r.payload.get(..4).is_some_and(|p| p == index.to_le_bytes())
-        })
-        .map_or(u64::MAX, |r| r.seq);
-    let execute = |r: &rec::Record<'_>| {
-        matches!(
-            (r.table, r.slot),
-            (rec::T_QUEUE, 10 | 33) | (rec::T_NEWER_QUEUE, 10 | 35)
-        )
-    };
-    let mut submitted = std::collections::HashSet::new();
-    for r in records
-        .iter()
-        .filter(|r| r.seq >= window && r.seq < end && execute(r))
-    {
-        let mut rd = Rd::new(r.payload);
-        let _queue = rd.p();
-        let _count: u32 = rd.v();
-        let (p, n) = rd.bytes();
-        for k in 0..n / 8 {
-            // SAFETY: inside the copy.
-            submitted.insert(unsafe { p.add(k * 8).cast::<u64>().read_unaligned() });
+            continue;
+        }
+        match window {
+            None => {
+                if matches!(
+                    (r.table, r.slot),
+                    (rec::T_LIST, 10 | 137) | (rec::T_NEWER_LIST, 10 | 139)
+                ) {
+                    let this = u64::from_le_bytes(r.payload[..8].try_into().unwrap_or_default());
+                    last_reset.insert(this, r.seq);
+                }
+            }
+            Some(_) => {
+                if r.table == rec::T_EVENT
+                    && r.slot == Ev::WindowEnd as u16
+                    && r.payload.get(..4).is_some_and(|p| p == index.to_le_bytes())
+                {
+                    break;
+                }
+                if matches!(
+                    (r.table, r.slot),
+                    (rec::T_QUEUE, 10 | 33) | (rec::T_NEWER_QUEUE, 10 | 35)
+                ) {
+                    let mut rd = Rd::new(r.payload);
+                    let _queue = rd.p();
+                    let _count: u32 = rd.v();
+                    let (p, n) = rd.bytes();
+                    for k in 0..n / 8 {
+                        // SAFETY: inside the copy.
+                        submitted.insert(unsafe { p.add(k * 8).cast::<u64>().read_unaligned() });
+                    }
+                }
+            }
         }
     }
-    let reset = |r: &rec::Record<'_>| {
-        matches!(
-            (r.table, r.slot),
-            (rec::T_LIST, 10 | 137) | (rec::T_NEWER_LIST, 10 | 139)
+    let window = window.ok_or_else(|| {
+        anyhow::anyhow!(
+            "replay: this capture has no window {index} (LARP_REPLAY_WINDOW); play it whole"
         )
-    };
-    let mut lists = HashMap::new();
-    for r in records.iter().filter(|r| r.seq < window && reset(r)) {
-        let this = u64::from_le_bytes(r.payload[..8].try_into().unwrap_or_default());
-        if submitted.contains(&this) {
-            lists.insert(this, r.seq);
-        }
-    }
+    })?;
+    let lists = last_reset
+        .into_iter()
+        .filter(|(this, _)| submitted.contains(this))
+        .collect();
+    tracing::info!(
+        window,
+        ms = started.elapsed().as_millis() as u64,
+        "replay: stage: the trim plan is made"
+    );
     Ok(Skip {
         window,
         lists,
@@ -1541,5 +1544,58 @@ mod skip_tests {
         assert!(!queue(&mut skip, rec::T_QUEUE, 10), "a submission does not");
         // In the window everything plays.
         assert!(plays(&mut skip, list(100, 10, 0xa)));
+    }
+
+    fn stream(records: &[(u64, u8, u16, Vec<u8>)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (seq, table, slot, payload) in records {
+            out.extend_from_slice(&((rec::HEADER + payload.len()) as u32).to_le_bytes());
+            out.extend_from_slice(&seq.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.push(*table);
+            out.extend_from_slice(&slot.to_le_bytes());
+            out.extend_from_slice(payload);
+        }
+        out
+    }
+
+    #[test]
+    fn the_trim_plan_keeps_the_last_reset_before_the_window_of_each_list_it_submits() {
+        let window = |frame: u64| {
+            let mut p = frame.to_le_bytes().to_vec();
+            p.extend_from_slice(&0u32.to_le_bytes());
+            p
+        };
+        let submit = |lists: &[u64]| {
+            let mut p = 7u64.to_le_bytes().to_vec();
+            p.extend_from_slice(&(lists.len() as u32).to_le_bytes());
+            p.push(1);
+            p.extend_from_slice(&((lists.len() * 8) as u32).to_le_bytes());
+            for l in lists {
+                p.extend_from_slice(&l.to_le_bytes());
+            }
+            p
+        };
+        let records = stream(&[
+            (1, rec::T_LIST, 10, 0xau64.to_le_bytes().to_vec()),
+            (2, rec::T_LIST, 10, 0xbu64.to_le_bytes().to_vec()),
+            (3, rec::T_LIST, 10, 0xau64.to_le_bytes().to_vec()),
+            (4, rec::T_EVENT, Ev::Window as u16, window(100)),
+            (5, rec::T_QUEUE, 10, submit(&[0xa])),
+            (
+                6,
+                rec::T_EVENT,
+                Ev::WindowEnd as u16,
+                0u32.to_le_bytes().to_vec(),
+            ),
+            (7, rec::T_QUEUE, 10, submit(&[0xb])),
+        ]);
+        let plan = trim_plan(rec::iter_from(&records, 0), 0).unwrap();
+        assert_eq!(plan.window, 4);
+        assert_eq!(
+            plan.lists,
+            HashMap::from([(0xa, 3)]),
+            "b is submitted only after the window ends"
+        );
     }
 }

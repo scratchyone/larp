@@ -313,6 +313,47 @@ pub fn records(stream: &[u8]) -> anyhow::Result<Vec<Record<'_>>> {
 
 /// The records of `stream` from byte `at` on (whole records to its end),
 /// added to `out`.
+/// The records of `stream` from byte `at` on, one at a time (a stream as
+/// large as the PC's memory is not held as a list of records).
+pub fn iter_from(stream: &[u8], at: usize) -> Records<'_> {
+    Records { stream, at }
+}
+
+/// [`iter_from`]'s iterator.
+pub struct Records<'a> {
+    stream: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Iterator for Records<'a> {
+    type Item = anyhow::Result<Record<'a>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let (stream, at) = (self.stream, self.at);
+        if at + 4 > stream.len() {
+            return None;
+        }
+        let len = u32::from_le_bytes(stream[at..at + 4].try_into().ok()?) as usize;
+        let Some(body) = stream
+            .get(at + 4..at + 4 + len)
+            .filter(|b| b.len() >= HEADER)
+        else {
+            self.at = stream.len();
+            return Some(Err(anyhow::anyhow!(
+                "a record runs past the end, or is shorter than its header, at {at}"
+            )));
+        };
+        self.at = at + 4 + len;
+        Some(Ok(Record {
+            seq: u64::from_le_bytes(body[..8].try_into().ok()?),
+            thread: u32::from_le_bytes(body[8..12].try_into().ok()?),
+            table: body[12],
+            slot: u16::from_le_bytes(body[13..15].try_into().ok()?),
+            payload: &body[HEADER..],
+        }))
+    }
+}
+
 pub fn records_from<'a>(
     stream: &'a [u8],
     mut at: usize,
