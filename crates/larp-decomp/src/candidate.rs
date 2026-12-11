@@ -324,11 +324,18 @@ fn finish(container: &[u8], mut hook: EmitHook, out: Rc<RefCell<Option<HookOut>>
             {
                 return Err(CandidateError::Features(c & !r));
             }
-            if guarded && let Some(m) = &module {
-                let mine = m.invariant_slice();
-                if !mine.is_empty() && reference.map(|r| r.kept.invariant_slice()).as_ref() != Some(&mine) {
+            // Exactly T4's check (`check::validate`): the output ids from the reference's
+            // container (its module has no signature metadata yet when kept).
+            if guarded
+                && let Some(m) = &module
+                && let Some(r) = reference
+            {
+                let ids = crate::check::invariant_output_ids(&r.shader);
+                let mine = m.invariant_slice_for(&ids);
+                let theirs = r.kept.invariant_slice_for(&ids);
+                if mine != theirs {
                     if std::env::var_os("EMIT_SLICE_DUMP").is_some() {
-                        eprintln!("SLICE cand\n{mine}\nSLICE ref\n{}", reference.map(|r| r.kept.invariant_slice()).unwrap_or_default());
+                        eprintln!("SLICE cand\n{mine}\nSLICE ref\n{theirs}");
                     }
                     return Err(CandidateError::Invariant(match invariant_outputs(container) {
                         Some(_) => "invariant slice not instruction-identical",
