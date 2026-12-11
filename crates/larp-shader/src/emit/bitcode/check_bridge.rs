@@ -611,56 +611,76 @@ pub(crate) fn invariant_slice_for(m: &Module, given: &[u64]) -> String {
         }
         (u128::from(a) << 64) | u128::from(b)
     }
-    let mut form: HashMap<u32, u128> = HashMap::new();
-    let mut onstack = std::collections::HashSet::new();
-    // iterative post-order; an operand still on the stack (a loop's phi) is "cycle"
-    let leaf = |v: V, form: &HashMap<u32, u128>, onstack: &std::collections::HashSet<u32>| -> Option<String> {
-        Some(match v {
-            V::Inst(k) => match form.get(&k) {
-                Some(f) => format!("{f:032x}"),
-                None if onstack.contains(&k) => "cycle".into(),
-                None => return None,
-            },
-            V::Const(c) => format!("k{:?}", m.consts[c as usize]),
-            V::Func(f) => format!("fn {}", m.funcs[f as usize].name),
-            V::Global(g) => format!("g {}", m.globals[g as usize].name),
-        })
-    };
-    let mut root_forms: Vec<String> = Vec::new();
-    for &r in &roots {
-        let mut stack: Vec<(V, bool)> = vec![(r, false)];
-        while let Some((v, ready)) = stack.pop() {
-            let V::Inst(i) = v else { continue };
-            if form.contains_key(&i) {
-                continue;
+    // Canonical forms of the slice as a rooted graph, cycles included (loop
+    // phis): a depth-first unfolding in which an operand already on the
+    // current path is written `back(d)`, d the distance up the path to it (a
+    // de Bruijn index, so independent of instruction numbering and block
+    // layout). Operands are visited in their fixed order; a phi's incomings
+    // are sorted by their forms. A form whose back references all stay inside
+    // its own subtree does not depend on the path it was reached by and is
+    // memoised; the others are recomputed per path. Past a work budget the
+    // form is a token unique to this call, so the two slices differ (fail
+    // closed).
+    struct Canon<'m, H: Fn(u32) -> String, O: Fn(u32) -> Vec<V>> {
+        m: &'m Module,
+        head: H,
+        operands: O,
+        memo: HashMap<u32, u128>,
+        path: Vec<u32>,
+        budget: usize,
+        over: bool,
+    }
+    impl<H: Fn(u32) -> String, O: Fn(u32) -> Vec<V>> Canon<'_, H, O> {
+        /// The form of `v` and the lowest path index its back references reach.
+        fn form(&mut self, v: V) -> (String, usize) {
+            let m = self.m;
+            let i = match v {
+                V::Inst(k) => k,
+                V::Const(c) => return (format!("k{:?}", m.consts[c as usize]), usize::MAX),
+                V::Func(f) => return (format!("fn {}", m.funcs[f as usize].name), usize::MAX),
+                V::Global(g) => return (format!("g {}", m.globals[g as usize].name), usize::MAX),
+            };
+            if let Some(at) = self.path.iter().rposition(|&p| p == i) {
+                return (format!("back({})", self.path.len() - at), at);
             }
-            if !ready {
-                if !onstack.insert(i) {
-                    continue;
-                }
-                stack.push((v, true));
-                for o in operands(i) {
-                    if let V::Inst(k) = o
-                        && !form.contains_key(&k)
-                        && !onstack.contains(&k)
-                    {
-                        stack.push((o, false));
-                    }
-                }
-                continue;
+            if let Some(f) = self.memo.get(&i) {
+                return (format!("{f:032x}"), usize::MAX);
             }
-            let mut parts: Vec<String> = Vec::new();
-            for o in operands(i) {
-                parts.push(leaf(o, &form, &onstack).unwrap_or_else(|| "cycle".into()));
+            if self.budget == 0 || self.path.len() > 4096 {
+                self.over = true;
+                return ("over".into(), usize::MAX);
             }
+            self.budget -= 1;
+            let me = self.path.len();
+            self.path.push(i);
+            let mut low = usize::MAX;
+            let mut parts = Vec::new();
+            for o in (self.operands)(i) {
+                let (f, l) = self.form(o);
+                low = low.min(l);
+                parts.push(f);
+            }
+            self.path.pop();
             if matches!(m.insts[i as usize].op, Op::Phi(_)) {
                 parts.sort();
             }
-            let text = format!("{}({})", head(i), parts.join(","));
-            onstack.remove(&i);
-            form.insert(i, h128(&text));
+            let h = h128(&format!("{}({})", (self.head)(i), parts.join(",")));
+            if low >= me {
+                self.memo.insert(i, h);
+                low = usize::MAX;
+            }
+            (format!("{h:032x}"), low)
         }
-        root_forms.push(leaf(r, &form, &onstack).unwrap_or_else(|| "cycle".into()));
+    }
+    let mut canon = Canon { m, head, operands, memo: HashMap::new(), path: Vec::new(), budget: 1 << 20, over: false };
+    let mut root_forms: Vec<String> = Vec::new();
+    for &r in &roots {
+        let (f, _) = canon.form(r);
+        root_forms.push(f);
+    }
+    if canon.over {
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        root_forms.push(format!("over budget {}", N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
     }
     root_forms.sort();
     let mut out = String::new();

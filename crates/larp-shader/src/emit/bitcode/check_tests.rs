@@ -755,3 +755,48 @@ fn invariant_slice_ignores_block_layout_but_not_values_or_conditions() {
     assert_ne!(s(0), s(2), "another incoming value");
     assert_ne!(s(0), s(3), "another selecting condition");
 }
+
+/// A position computed by a loop: the canonical slice sees through block
+/// layout and numbering, and tells different recurrences apart.
+#[test]
+fn invariant_slice_of_a_loop_is_canonical() {
+    use super::check_bridge::invariant_slice_for;
+    // which: 0 reference, 1 other layout, 2 other recurrence, 3 extra phi
+    let build = |which: u32| {
+        let mut k = kit();
+        let e = k.m.new_block();
+        let (l, out) = if which == 1 {
+            let out = k.m.new_block();
+            (k.m.new_block(), out)
+        } else {
+            let l = k.m.new_block();
+            (l, k.m.new_block())
+        };
+        let x = k.load(e, 0);
+        let y = k.load(e, 1);
+        k.m.terminate(e, Term::Br(l));
+        let p = k.m.phi(l, k.f32t);
+        let step = k.m.f32(if which == 2 { 3f32 } else { 2f32 }.to_bits());
+        let n = fmul(&mut k, l, p, step);
+        let n = if which == 3 {
+            let q = k.m.phi(l, k.f32t);
+            let s = k.m.bin(l, Bin::Add, n, q);
+            k.m.set_phi(q, vec![(y, e), (s, l)]);
+            s
+        } else {
+            n
+        };
+        k.m.set_phi(p, vec![(x, e), (n, l)]);
+        let c = k.m.cmp(l, pred::OLT, n, y);
+        k.m.terminate(l, Term::CondBr(c, l, out));
+        k.store(out, 0, n);
+        k.m.terminate(out, Term::Ret);
+        k.m
+    };
+    let ids = [0u64];
+    let s = |w| invariant_slice_for(&build(w), &ids);
+    assert_eq!(s(0), s(1), "same loop, other layout");
+    assert_ne!(s(0), s(2), "another recurrence");
+    assert_ne!(s(0), s(3), "another loop-carried value");
+    assert!(!s(0).contains("cycle"));
+}
