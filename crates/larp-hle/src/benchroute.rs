@@ -1,27 +1,35 @@
 //! Fixed benchmark routes, build 1.0.2.1 only: `LARP_BENCH_ROUTE=<route>`.
 //! Off, and nothing hooked, without the variable (or a scene file).
 //!
-//! `downtown` flies the player in a small car with its collision off around
-//! a 2400 m square over the city (corner -2600, -1000), at 30 m/s, 40 m above
-//! the ground (followed and smoothed), the camera sweeping 60 degrees each
-//! way every 6 seconds. One lap is about 5 min 20 s and the flight goes on
+//! `downtown` flies the route's own camera around a 2400 m square over the
+//! city (corner -2600, -1000), at 30 m/s, 40 m above the ground (followed
+//! and smoothed), sweeping 60 degrees each way every 6 seconds. One lap is about 5 min 20 s and the flight goes on
 //! lapping. Before it starts the clock is set to 12:00 and paused, the
 //! weather to clear and held, the wanted level capped at zero (a chase would
 //! make every run different) and the player made invincible. Every run, on
 //! every machine, sees the same places from the same height at the same
 //! time of day; only traffic and pedestrians differ.
 //!
-//! The showcase routes (`reflections`, `shadows`, `lod_foliage`,
-//! `volumetrics`; `benchroute/showcases.ini`) fly the same way through a
-//! [`scene::Scene`]: their own time, weather, place, a slow path of
-//! waypoints or an orbit, and a camera aimed at a point or a heading, for
-//! picture A/B of one group of settings each. `LARP_BENCH_SCENE_FILE=<path>`
+//! The showcase routes (`reflections`, `reflections_water`, `shadows`,
+//! `lod_foliage`, `volumetrics`; `benchroute/showcases.ini`) move the same
+//! way through a [`scene::Scene`], slowly and at eye level: their own time,
+//! weather, place, a path of waypoints or an orbit, and a camera aimed at a
+//! point or a heading, for picture A/B of one group of settings each. `LARP_BENCH_SCENE_FILE=<path>`
 //! reads scenes from a file in the same format (one replaces a built-in of
 //! its name), so a scene is added or moved without a build. `scout` changes
 //! nothing and logs the player's place, to write scenes from.
 //! `LARP_BENCH_FRAME_LOCK=<fps>` runs a flight on the game's frame count
 //! instead of the wall clock, so frame n after the start is the same view on
 //! every run (frame-matched captures for a wipe or a video).
+//!
+//! The built-in routes fly a path camera (`camera = path`): a script
+//! camera that travels the path itself, so no car is made and nothing is
+//! in the picture or has physics. The player goes along behind it hidden,
+//! frozen and without collision, and the title's streaming focus is put on
+//! the camera, so the world loads and fills with traffic and pedestrians
+//! around it as around the player. Low (eye-level) paths look for the
+//! ground just above the camera, so awnings, canopies and roofs above it
+//! do not lift it.
 //!
 //! A scene may also be cinematic ([`cinema`]): a script camera of its own
 //! apart from the car (fixed, orbiting or mounted on the subject, with its
@@ -51,7 +59,8 @@
 //! call goes through a guard with an exception handler of its own: a fault
 //! in the title's code stops the route with a log line.
 //!
-//! The car is made with the title's asynchronous create native, held
+//! A car (for a scene with the game's follow camera or a car subject) is
+//! made with the title's asynchronous create native, held
 //! strongly until the create task is done, then taken out of it.
 //!
 //! Credits. Ported from VIctory-xmem's `bench_route.rs` (GPL-3.0; the
@@ -69,7 +78,7 @@ use std::time::{Duration, Instant};
 mod cinema;
 mod scene;
 
-use cinema::{Cinema, Placed, Subject};
+use cinema::{Camera, Cinema, Placed, Subject, View};
 use larp_loader::callhook::{self, Regs};
 use scene::{Heights, Look, Scene, Waypoint};
 use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, EXCEPTION_RECORD, RtlUnwindEx};
@@ -182,6 +191,26 @@ const DESTROY_CAM: Native = Native {
     id: 0x2802_AEBA_B198_1F49,
     rva: 0x3CD_00E0,
 };
+/// What a path camera needs beyond the camera natives, checked only for a
+/// scene that has one: the player hidden while it goes along, and the
+/// title's streaming focus on the camera (given back at the end).
+const SET_ENTITY_VISIBLE: Native = Native {
+    name: "SET_ENTITY_VISIBLE",
+    id: 0x37B2_7ED0_E86B_4B03,
+    rva: 0x3C1_4F80,
+};
+const SET_FOCUS_POS_AND_VEL: Native = Native {
+    name: "SET_FOCUS_POS_AND_VEL",
+    id: 0x99BA_BF1D_DA09_1077,
+    rva: 0x446_A220,
+};
+const CLEAR_FOCUS: Native = Native {
+    name: "CLEAR_FOCUS",
+    id: 0x1B6C_1041_7933_5083,
+    rva: 0x445_C750,
+};
+const PATH_NATIVES: &[Native] = &[SET_ENTITY_VISIBLE, SET_FOCUS_POS_AND_VEL, CLEAR_FOCUS];
+
 const CAMERA_NATIVES: &[Native] = &[
     CREATE_CAMERA,
     DOES_CAM_EXIST,
@@ -218,6 +247,9 @@ fn extra_natives(route: &Route) -> Vec<Native> {
             let mut extra = Vec::new();
             if scene.cinema.camera.detached() {
                 extra.extend_from_slice(CAMERA_NATIVES);
+            }
+            if matches!(scene.cinema.camera, Camera::Path { .. }) {
+                extra.extend_from_slice(PATH_NATIVES);
             }
             if scene.cinema.subject == Subject::CurrentVehicle {
                 extra.extend_from_slice(VEHICLE_NATIVES);
@@ -277,6 +309,15 @@ const SETTLE: Duration = Duration::from_secs(15);
 /// another).
 const GROUND_WAIT: Duration = Duration::from_secs(180);
 
+/// A path whose waypoints fly at most this high above the ground (m) is
+/// low: its ground is looked for from just above the camera
+/// ([`GROUND_PROBE_ABOVE`]), not from the sky, so what stands over it
+/// (awnings, canopies, bridges) is not taken for the ground.
+const LOW_FLIGHT: f32 = 8.0;
+const GROUND_PROBE_ABOVE: f32 = 2.0;
+/// How far behind a path camera (m) the hidden player goes along.
+const PLAYER_BEHIND: f32 = 4.0;
+
 /// The square's corner (x, y), the ground height the flight is measured
 /// from where the ground has not streamed in yet, the side in metres, the
 /// speed in m/s and the height above the ground.
@@ -324,7 +365,13 @@ fn downtown() -> Scene {
         pitch: Some(scene::DEFAULT_PITCH),
         sweep: (60f32.to_radians(), 6.0),
         hold: None,
-        cinema: Box::default(),
+        cinema: Box::new(Cinema {
+            camera: Camera::Path {
+                smooth: scene::DEFAULT_SMOOTH,
+            },
+            subject: Subject::Player,
+            ..Cinema::default()
+        }),
     }
 }
 
@@ -490,6 +537,10 @@ static FAULT_AT: AtomicUsize = AtomicUsize::new(0);
 static CAMERA: AtomicI64 = AtomicI64::new(-1);
 /// The player's own vehicle taken by the route, given back when it stops.
 static KEPT: Mutex<Option<Entity>> = Mutex::new(None);
+/// The player was hidden for a path camera (shown again at the end).
+static HIDDEN: AtomicBool = AtomicBool::new(false);
+/// The streaming focus was put on a path camera (cleared at the end).
+static FOCUSED: AtomicBool = AtomicBool::new(false);
 /// `scout` also logs the model key of the player's vehicle (its natives checked).
 static SCOUT_MODELS: AtomicBool = AtomicBool::new(false);
 
@@ -744,9 +795,14 @@ fn player() -> Step<Entity> {
 
 /// The ground's height under (x, y), once it has streamed in.
 fn ground_z(x: f32, y: f32) -> Step<Option<f32>> {
+    ground_below(x, y, 1000.0)
+}
+
+/// The highest ground under (x, y) below `from`.
+fn ground_below(x: f32, y: f32, from: f32) -> Step<Option<f32>> {
     let mut z = 0f32;
     let mut normal = [0f32; 4];
-    let v = vector(x, y, 1000.0);
+    let v = vector(x, y, from);
     // The native writes through plain pointers (float*, vector*).
     let r = call(
         GET_GROUND_Z,
@@ -1119,6 +1175,8 @@ struct Flight {
     clock: Option<(u8, u8, u8)>,
     /// A held clock sweep has reached its end (logged once).
     swept: bool,
+    /// A path camera's last eye, for the streaming focus's velocity.
+    eye: Option<(f32, f32, f32)>,
 }
 
 /// A scene's script camera while the flight runs.
@@ -1495,6 +1553,14 @@ fn start_flight(scene: &'static Scene, mover: Entity, frame: i64) -> Step<Flight
         ],
     )?;
     freeze(mover, true)?;
+    if matches!(scene.cinema.camera, Camera::Path { .. }) {
+        call(SET_ENTITY_VISIBLE, &[mover.0[0], mover.0[1], flag(false)])?;
+        HIDDEN.store(true, Relaxed);
+        tracing::info!(
+            "bench route: {}: the player is hidden and goes along {PLAYER_BEHIND} m behind the camera; no car is made",
+            scene.name
+        );
+    }
     let camera = if scene.cinema.camera.detached() {
         let handle = make_camera(&scene.cinema)?;
         tracing::info!(
@@ -1546,6 +1612,7 @@ fn start_flight(scene: &'static Scene, mover: Entity, frame: i64) -> Step<Flight
         camera,
         clock: None,
         swept: false,
+        eye: None,
     })
 }
 
@@ -1591,18 +1658,27 @@ impl Flight {
         self.last_frame = frame;
         let pose = scene.pose(t);
         let (x, y) = pose.at;
+        let path = matches!(scene.cinema.camera, Camera::Path { .. });
         // Follow the ground, smoothed over time; the last height where it
-        // has not streamed in yet. Absolute heights need no ground.
-        if matches!(scene.heights, Heights::Ground { .. })
-            && let Some(g) = ground_z(x, y)?
-        {
-            let alpha = 1.0 - (-dt / GROUND_SMOOTH).exp();
-            self.ground = Some(self.ground.map_or(g, |h| h + (g - h) * alpha));
+        // has not streamed in yet. Absolute heights need no ground. A low
+        // path camera looks just above itself.
+        if matches!(scene.heights, Heights::Ground { .. }) {
+            let from = match self.ground {
+                Some(h) if path && pose.z <= LOW_FLIGHT => h + pose.z + GROUND_PROBE_ABOVE,
+                _ => 1000.0,
+            };
+            if let Some(g) = ground_below(x, y, from)? {
+                let alpha = 1.0 - (-dt / GROUND_SMOOTH).exp();
+                self.ground = Some(self.ground.map_or(g, |h| h + (g - h) * alpha));
+            }
         }
         let z = scene.height(&pose, self.ground);
         let p = vector(x, y, z);
         let e = self.mover;
-        if self.camera.is_some() {
+        if let Some(view) = scene.path_view(t, self.ground) {
+            self.carry(&view, dt)?;
+            self.aim_camera(view, frame)?;
+        } else if self.camera.is_some() {
             let heading = scene.subject_heading(&pose);
             call(
                 SET_ENTITY_COORDS_NO_OFFSET,
@@ -1613,7 +1689,9 @@ impl Flight {
                 at: (x, y, z),
                 heading,
             };
-            self.aim_camera(&subject, t, frame)?;
+            if let Some(view) = scene.cinema.camera.view(&subject, t) {
+                self.aim_camera(view, frame)?;
+            }
         } else {
             let (heading, relative, pitch) = scene.aim(&pose, z, t);
             call(
@@ -1661,15 +1739,44 @@ impl Flight {
         Ok(())
     }
 
+    /// Takes the hidden player along behind a path camera's eye, and puts
+    /// the title's streaming focus on the eye with the camera's velocity.
+    fn carry(&mut self, view: &View, dt: f32) -> Step<()> {
+        let (heading, _) = view.aim();
+        let (fx, fy) = cinema::forward(heading);
+        let e = self.mover;
+        let behind = vector(
+            view.eye.0 - fx * PLAYER_BEHIND,
+            view.eye.1 - fy * PLAYER_BEHIND,
+            view.eye.2,
+        );
+        call(
+            SET_ENTITY_COORDS_NO_OFFSET,
+            &[e.0[0], e.0[1], behind[0], behind[1], 0, 0, 0, f(0.0)],
+        )?;
+        call(SET_ENTITY_HEADING, &[e.0[0], e.0[1], f(heading)])?;
+        let velocity = match self.eye {
+            Some(last) if dt > 0.0 => (
+                (view.eye.0 - last.0) / dt,
+                (view.eye.1 - last.1) / dt,
+                (view.eye.2 - last.2) / dt,
+            ),
+            _ => (0.0, 0.0, 0.0),
+        };
+        self.eye = Some(view.eye);
+        let at = vector(view.eye.0, view.eye.1, view.eye.2);
+        let v = vector(velocity.0, velocity.1, velocity.2);
+        call(SET_FOCUS_POS_AND_VEL, &[at[0], at[1], v[0], v[1]])?;
+        FOCUSED.store(true, Relaxed);
+        Ok(())
+    }
+
     /// Points the scene's script camera for this frame, and keeps the
     /// picture coming from it: made again if the title dropped it, asked
     /// again (now and then) if the title took the picture back.
-    fn aim_camera(&mut self, subject: &Placed, t: f32, frame: i64) -> Step<()> {
+    fn aim_camera(&mut self, view: View, frame: i64) -> Step<()> {
         let scene = self.scene;
         let Some(camera) = self.camera.as_mut() else {
-            return Ok(());
-        };
-        let Some(view) = scene.cinema.camera.view(subject, t) else {
             return Ok(());
         };
         if !cam_exists(camera.handle)? {
@@ -1803,6 +1910,9 @@ fn stop(e: &RouteError) {
 /// state. The route's car is left as it is.
 fn release_player() {
     camera_off();
+    if FOCUSED.swap(false, Relaxed) {
+        let _ = call(CLEAR_FOCUS, &[]);
+    }
     if let Some(vehicle) = KEPT.lock().unwrap_or_else(|e| e.into_inner()).take() {
         let _ = call(
             SET_ENTITY_COLLISION,
@@ -1827,6 +1937,9 @@ fn release_player() {
         &[me.0[0], me.0[1], flag(true), flag(true), flag(true)],
     );
     let _ = freeze(me, false);
+    if HIDDEN.swap(false, Relaxed) {
+        let _ = call(SET_ENTITY_VISIBLE, &[me.0[0], me.0[1], flag(true)]);
+    }
 }
 
 /// Before PLAYER_PED_ID's handler: one step of the route, unless the route
@@ -1861,6 +1974,31 @@ unsafe extern "C" fn on_player_ped_id(regs: *mut Regs) {
 /// `base` is the mapped title image of `size` bytes, and no title thread
 /// runs yet.
 pub unsafe fn install(blake3_hex: &str, base: usize, size: usize) {
+    // SAFETY: forwarded from the caller.
+    let camera = unsafe { install_route(blake3_hex, base, size) };
+    let seed = crate::modules::benchseed::seed();
+    if camera != "none" || seed.is_some() {
+        tracing::info!(
+            "{}",
+            summary(camera, seed, crate::modules::benchseed::bound())
+        );
+    }
+}
+
+/// The one line a run's checks read: the camera the route flies (`path`,
+/// `follow`, `free`, `orbit`, `car`, `scout`; `off` when a route was asked
+/// for and is not running; `none` when none was), the seed, and how many of
+/// the title's imports the seed's module took.
+fn summary(camera: &str, seed: Option<u64>, hooks: usize) -> String {
+    let seed = seed.map_or_else(|| "off".to_owned(), |s| s.to_string());
+    format!("bench: camera={camera} seed={seed} hooks={hooks}")
+}
+
+/// [`install`]'s work; the camera label for its summary line.
+///
+/// # Safety
+/// As [`install`].
+unsafe fn install_route(blake3_hex: &str, base: usize, size: usize) -> &'static str {
     let file = std::env::var("LARP_BENCH_SCENE_FILE")
         .ok()
         .map(|p| p.trim().to_owned())
@@ -1871,28 +2009,28 @@ pub unsafe fn install(blake3_hex: &str, base: usize, size: usize) {
             .map(|p| (p, std::fs::read_to_string(p).map_err(|e| e.to_string()))),
     ) {
         Ok(Some(route)) => route,
-        Ok(None) => return,
+        Ok(None) => return "none",
         Err(why) => {
             tracing::warn!("bench route: off: {why}");
-            return;
+            return "off";
         }
     };
     if !blake3_hex.eq_ignore_ascii_case(RETAIL_BUILD) {
         tracing::warn!("bench route: off: the route knows game build 1.0.2.1 only");
-        return;
+        return "off";
     }
     let scouting = matches!(route, Route::Scout);
     let extra = extra_natives(&route);
     for n in ALL.iter().chain(&extra) {
         if n.rva + 0x100 > size {
             tracing::warn!("bench route: off: {} is outside the image", n.name);
-            return;
+            return "off";
         }
         // SAFETY: inside the mapped image (checked above); handler_id checks
         // the cold block it follows is inside the image too.
         if unsafe { handler_id(base, size, base + n.rva) } != Some(n.id) {
             tracing::warn!("bench route: off: {} is not where 1.0.2.1 has it", n.name);
-            return;
+            return "off";
         }
     }
     // `scout` logs the model of the player's vehicle too where its natives
@@ -1944,13 +2082,32 @@ pub unsafe fn install(blake3_hex: &str, base: usize, size: usize) {
         Err(e) => {
             DONE.store(true, Relaxed);
             tracing::warn!("bench route: off: PLAYER_PED_ID not hooked: {e}");
+            return "off";
         }
+    }
+    match ROUTE.get() {
+        Some(Route::Fly(s)) => s.cinema.camera.mode(),
+        Some(Route::Scout) => "scout",
+        None => "off",
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_summary_line_is_what_the_gate_reads() {
+        assert_eq!(
+            summary("path", Some(1), 11),
+            "bench: camera=path seed=1 hooks=11"
+        );
+        assert_eq!(
+            summary("off", None, 0),
+            "bench: camera=off seed=off hooks=0"
+        );
+        assert_eq!(builtin("downtown").unwrap().cinema.camera.mode(), "path");
+    }
 
     #[test]
     fn the_routes_are_downtown_the_showcases_and_scout() {
@@ -1966,7 +2123,9 @@ mod tests {
         assert!(matches!(asked(Some("scout")), Ok(Some(Route::Scout))));
         let e = asked(Some("drive")).unwrap_err();
         assert!(
-            e.contains("downtown, reflections, shadows, lod_foliage, volumetrics, scout"),
+            e.contains(
+                "downtown, reflections, reflections_water, shadows, lod_foliage, volumetrics, scout"
+            ),
             "{e}"
         );
     }
@@ -1974,8 +2133,18 @@ mod tests {
     #[test]
     fn the_showcases_are_slow_and_in_their_places() {
         let showcases = scene::parse_file(SHOWCASES, "showcases").unwrap();
-        assert_eq!(showcases.len(), 4);
+        assert_eq!(showcases.len(), 5);
         for s in &showcases {
+            assert!(
+                matches!(s.cinema.camera, Camera::Path { .. }),
+                "{}: a showcase is a path camera",
+                s.name
+            );
+            assert!(
+                s.path.iter().all(|w| w.z <= 3.5),
+                "{}: a showcase is close up, at eye level",
+                s.name
+            );
             assert!(
                 s.path.iter().all(|w| w.speed <= 6.0),
                 "{}: a showcase moves slowly",
@@ -1995,8 +2164,15 @@ mod tests {
             );
         }
         let shadows = builtin("shadows").unwrap();
-        // Held at the Ocean View Hotel from 64.75 s to 84.75 s of the lap.
-        assert_eq!(shadows.pose(75.0).at, (2030.0, 639.0));
+        // Held across from the Ocean View Hotel from 144.9 s to 154.9 s of the lap.
+        assert_eq!(shadows.pose(150.0).at, (2026.0, 639.0));
+        // The held view is still: the eased path around it is symmetric.
+        let held = shadows.path_view(150.0, Some(2.0)).unwrap();
+        assert!((held.eye.0 - 2026.0).abs() < 0.5 && (held.eye.1 - 639.0).abs() < 0.5);
+        assert!(
+            (held.eye.2 - 3.7).abs() < 1e-3,
+            "1.7 m above the ground at 2 m"
+        );
         assert_eq!(builtin("volumetrics").unwrap().clock, (18, 45));
     }
 
@@ -2103,17 +2279,28 @@ mod tests {
     }
 
     #[test]
-    fn the_built_in_routes_keep_the_follow_camera_and_need_no_new_natives() {
-        for name in [
-            "downtown",
-            "reflections",
-            "shadows",
-            "lod_foliage",
-            "volumetrics",
-        ] {
+    fn the_built_in_routes_fly_a_path_camera_and_make_no_car() {
+        for name in builtin_names().iter().filter(|n| *n != "scout") {
             let s = builtin(name).unwrap();
-            assert_eq!(*s.cinema, Cinema::default(), "{name}");
-            assert!(extra_natives(&Route::Fly(s)).is_empty(), "{name}");
+            assert!(
+                matches!(s.cinema.camera, Camera::Path { .. }),
+                "{name}: no car carries the camera"
+            );
+            assert_eq!(s.cinema.subject, Subject::Player, "{name}");
+            assert_eq!(s.cinema.car_model, None, "{name}");
+            let extra: Vec<&str> = extra_natives(&Route::Fly(s))
+                .iter()
+                .map(|n| n.name)
+                .collect();
+            assert_eq!(
+                extra.len(),
+                CAMERA_NATIVES.len() + PATH_NATIVES.len(),
+                "{name}"
+            );
+            assert!(
+                extra.contains(&"SET_ENTITY_VISIBLE") && extra.contains(&"SET_FOCUS_POS_AND_VEL"),
+                "{name}"
+            );
         }
         let scout: Vec<&str> = extra_natives(&Route::Scout)
             .iter()
@@ -2153,6 +2340,7 @@ mod tests {
         all.extend_from_slice(SCOUT_NATIVES);
         all.extend_from_slice(CAMERA_NATIVES);
         all.extend_from_slice(MODEL_NATIVES);
+        all.extend_from_slice(PATH_NATIVES);
         all.sort_by_key(|n| n.rva);
         all.dedup_by_key(|n| n.rva);
         for w in all.windows(2) {
@@ -2178,6 +2366,28 @@ mod tests {
         assert_eq!(h, p.travel);
         assert_eq!(rel, sweep(1.5));
         assert_eq!(pitch, -0.15);
+    }
+
+    #[test]
+    fn downtown_flies_its_square_with_the_path_camera() {
+        let d = downtown();
+        // Mid-leg the camera is where the car was, and looks along the leg
+        // turned by the sweep, pitched down.
+        let t = 1.5;
+        let v = d.path_view(t, Some(0.0)).unwrap();
+        let p = d.pose(t);
+        assert!((v.eye.0 - p.at.0).abs() < 0.5 && (v.eye.1 - p.at.1).abs() < 0.5);
+        assert!((v.eye.2 - (REFERENCE_GROUND + UP)).abs() < 1e-3);
+        let (heading, pitch) = v.aim();
+        let want = p.travel + sweep(t).to_degrees();
+        assert!((heading - want).abs() < 0.5, "{heading} vs {want}");
+        assert!(
+            (pitch - scene::DEFAULT_PITCH.to_degrees()).abs() < 0.1,
+            "{pitch}"
+        );
+        // At a corner the path is rounded: the eye is inside the square.
+        let corner = d.path_view(SIDE / SPEED, Some(0.0)).unwrap();
+        assert!(corner.eye.0 < CORNER.0 + SIDE - 1.0 && corner.eye.1 > CORNER.1 + 1.0);
     }
 
     #[test]
