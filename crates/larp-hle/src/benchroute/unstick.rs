@@ -19,16 +19,28 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
-use larp_game::weather::{CLOCK_STILL_MS, Global, Release, Sample, StuckWeather, Verdict, WEATHER_HELD_MS, Watch};
+use larp_game::weather::{
+    CLOCK_STILL_MS, Global, Release, Sample, StuckWeather, Verdict, WEATHER_HELD_MS, Watch,
+};
 
 use super::benchmark::{CLEAR_WEATHER_TYPE_PERSIST, GET_CLOCK_HOURS, GET_CLOCK_MINUTES};
 use super::{Native, PAUSE_CLOCK, Step, call, flag, int_result, read_bytes};
 
-const GET_GAME_TIMER: Native = Native { name: "GET_GAME_TIMER", id: 0x582C_0998_B098_1713, rva: 0x3E8_5810 };
-const GET_CLOCK_DAY_OF_MONTH: Native =
-    Native { name: "GET_CLOCK_DAY_OF_MONTH", id: 0x3ABB_7F5A_20D0_2869, rva: 0x3CD_0D70 };
-const SET_WEATHER_TYPE_FROZEN: Native =
-    Native { name: "_SET_WEATHER_TYPE_FROZEN", id: 0x247E_EB50_28B5_3208, rva: 0x3E9_1FC0 };
+const GET_GAME_TIMER: Native = Native {
+    name: "GET_GAME_TIMER",
+    id: 0x582C_0998_B098_1713,
+    rva: 0x3E8_5810,
+};
+const GET_CLOCK_DAY_OF_MONTH: Native = Native {
+    name: "GET_CLOCK_DAY_OF_MONTH",
+    id: 0x3ABB_7F5A_20D0_2869,
+    rva: 0x3CD_0D70,
+};
+const SET_WEATHER_TYPE_FROZEN: Native = Native {
+    name: "_SET_WEATHER_TYPE_FROZEN",
+    id: 0x247E_EB50_28B5_3208,
+    rva: 0x3E9_1FC0,
+};
 
 /// The natives the watch needs beyond the route's, checked at install.
 /// Ids and offsets from ViceHook's 1.0.2.1 NativeDB; each handler's impl
@@ -56,7 +68,9 @@ fn mode_from(value: &str) -> Result<Mode, String> {
         "" | "on" | "1" | "true" | "yes" => Ok(Mode::On),
         "log" => Ok(Mode::Log),
         "off" | "0" | "false" | "no" => Ok(Mode::Off),
-        other => Err(format!("LARP_WEATHER_UNSTICK={other:?} is not on, log or off")),
+        other => Err(format!(
+            "LARP_WEATHER_UNSTICK={other:?} is not on, log or off"
+        )),
     }
 }
 
@@ -78,7 +92,11 @@ static WATCH: Mutex<Option<Watch>> = Mutex::new(None);
 
 /// The hold globals of this build, each checked against the instruction
 /// of the title's that addresses it; why not, otherwise.
-pub(super) fn table(blake3_hex: &str, base: usize, size: usize) -> Result<&'static StuckWeather, String> {
+pub(super) fn table(
+    blake3_hex: &str,
+    base: usize,
+    size: usize,
+) -> Result<&'static StuckWeather, String> {
     let table = larp_game::hooks::hooks(blake3_hex)
         .and_then(|h| h.stuck_weather.as_ref())
         .ok_or("no table for this game build")?;
@@ -90,7 +108,10 @@ pub(super) fn table(blake3_hex: &str, base: usize, size: usize) -> Result<&'stat
         let mut code = [0u8; 16];
         let code = &mut code[..g.len];
         if !read_bytes((base + g.site) as u64, code) || !g.matches(code) {
-            return Err(format!("the {name} global is not where 1.0.2.1 has it (title+{:#x})", g.site));
+            return Err(format!(
+                "the {name} global is not where 1.0.2.1 has it (title+{:#x})",
+                g.site
+            ));
         }
     }
     Ok(table)
@@ -157,7 +178,9 @@ pub(super) fn tick() {
 }
 
 fn step() -> Step<()> {
-    let Some(table) = TABLE.get().copied() else { return Ok(()) };
+    let Some(table) = TABLE.get().copied() else {
+        return Ok(());
+    };
     let now = int_result(GET_GAME_TIMER)? as u32;
     let last = LAST.load(Relaxed);
     if now >= last && now - last < 1000 {
@@ -180,17 +203,27 @@ fn step() -> Step<()> {
         weather_persist: int(table.weather_persist) >= 0,
         weather_frozen: byte(table.weather_frozen),
     };
-    let verdict = WATCH.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|w| w.sample(s));
+    let verdict = WATCH
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+        .and_then(|w| w.sample(s));
     let log_only = MODE.get() == Some(&Mode::Log);
     let at = format!("{:02}:{:02}", clock.1, clock.2);
     match verdict {
         None => {}
         Some(Verdict::Release(r)) if log_only => {
-            tracing::info!("weather unstick: would release {} (log only; clock {at}, {s:?})", label(r));
+            tracing::info!(
+                "weather unstick: would release {} (log only; clock {at}, {s:?})",
+                label(r)
+            );
         }
         Some(Verdict::Release(r)) => {
             release(table, r)?;
-            tracing::info!("weather unstick: released {} in free roam (clock {at})", label(r));
+            tracing::info!(
+                "weather unstick: released {} in free roam (clock {at})",
+                label(r)
+            );
         }
         Some(Verdict::HeldByScript(_)) if log_only => {}
         Some(Verdict::HeldByScript(r)) => tracing::info!(
