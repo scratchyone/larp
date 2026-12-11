@@ -211,6 +211,10 @@ extern "system" fn resolve_privilege_result(_: This, block: *mut AsyncBlock) -> 
     xasync::XAsyncGetResult(block, (&raw const RESOLVE).cast(), 0, none, none.cast())
 }
 
+/// Bodies longer than this are not read for achievements (an update is a
+/// few hundred bytes).
+const MAX_READ_BODY: usize = 1 << 20;
+
 /// The documented "failed to get token": tokens come from the service.
 pub const FAILED_TO_GET_TOKEN: HRESULT = 0x8924_5111_u32 as i32;
 
@@ -219,18 +223,23 @@ extern "system" fn token_async(
     _: This,
     _: Handle,
     _options: u32,
-    _method: *const c_char,
+    method: *const c_char,
     url: *const c_char,
     _header_count: usize,
     _headers: *const c_void,
-    _body_size: usize,
-    _body: *const c_void,
+    body_size: usize,
+    body: *const c_void,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    tracing::debug!(
-        url = text(url).unwrap_or_default(),
-        "token and signature: offline"
-    );
+    let url = text(url).unwrap_or_default();
+    tracing::debug!(url = %url, "token and signature: offline");
+    let body = if body.is_null() || body_size == 0 || body_size > MAX_READ_BODY {
+        &[][..]
+    } else {
+        // SAFETY: the caller passes `body_size` bytes at `body`, alive for the call.
+        unsafe { std::slice::from_raw_parts(body.cast::<u8>(), body_size) }
+    };
+    crate::achievements::token_request(&text(method).unwrap_or_default(), &url, body);
     xasync::finished(block, (&raw const TOKEN).cast(), FAILED_TO_GET_TOKEN)
 }
 extern "system" fn token_size(_: This, block: *mut AsyncBlock, out: *mut usize) -> HRESULT {

@@ -28,6 +28,7 @@ macro_rules! assert_layout {
     }};
 }
 
+pub(crate) mod achievements;
 pub mod autoq;
 pub mod crashguard;
 pub mod firstperson;

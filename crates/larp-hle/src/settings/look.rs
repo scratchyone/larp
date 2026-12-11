@@ -66,6 +66,10 @@ pub(super) enum Item {
     /// Runs the built-in benchmark, or cancels the one running
     /// (`crate::benchroute::benchmark`).
     Benchmark,
+    /// An achievement: an index into `crate::achievements::shown()`.
+    Achievement(usize),
+    /// The Achievements tab with none to list.
+    NoAchievements,
 }
 
 struct Section {
@@ -239,11 +243,79 @@ fn tabs(s: &State) -> Vec<Tab> {
     for (name, items) in UNTESTED_TABS.iter().zip(untested) {
         tabs.push(Tab { name, sections: vec![Section { title: "look.section.untested", items }] });
     }
+    tabs.push(achievements_tab(&crate::achievements::shown()));
     for t in &mut tabs {
         t.sections.retain(|s| !s.items.is_empty());
     }
     tabs.retain(|t| !t.sections.is_empty());
     tabs
+}
+
+/// The Achievements tab: unlocked, in progress, locked (as `shown` orders
+/// them), or a row saying there are none yet.
+fn achievements_tab(shown: &[crate::achievements::Shown]) -> Tab {
+    let section = |title: &'static str, which: fn(&crate::achievements::Shown) -> bool| Section {
+        title,
+        items: shown.iter().enumerate().filter(|(_, a)| which(a)).map(|(i, _)| Item::Achievement(i)).collect(),
+    };
+    let mut sections = vec![
+        section("look.section.achievements_unlocked", |a| a.unlocked.is_some()),
+        section("look.section.achievements_progress", |a| a.unlocked.is_none() && a.progress > 0),
+        section("look.section.achievements_locked", |a| a.unlocked.is_none() && a.progress == 0),
+    ];
+    if shown.is_empty() {
+        sections.push(Section { title: "look.section.achievements_none", items: vec![Item::NoAchievements] });
+    }
+    Tab { name: "look.tab.achievements", sections }
+}
+
+/// When an achievement was unlocked, as the list shows it (UTC).
+fn unlocked_text(ms: u64) -> String {
+    let (y, mo, d, h, mi, _, _) = crate::achievements::ledger::parts(ms);
+    format!("{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}")
+}
+
+/// An achievement's row: its name (or that it is hidden), and when it was
+/// unlocked, how far it is, or that it is locked.
+fn achievement_line(a: &crate::achievements::Shown) -> Line {
+    let label = match &a.name {
+        Some(name) => name.clone(),
+        None if a.hidden() => t("achievements.hidden").to_owned(),
+        None => larp_core::i18n::format("achievements.unnamed", &[&a.id]),
+    };
+    let (value, control, dim) = match (a.unlocked, a.progress) {
+        (Some(at), _) => (unlocked_text(at), Control::Choice, false),
+        (None, p) if p > 0 => (format!("{p}%"), Control::Progress(p), false),
+        _ => (t("achievements.locked").to_owned(), Control::Choice, true),
+    };
+    Line::Row { label, values: vec![value.clone()], value, control, dim, pending: false }
+}
+
+/// What the help at the right says of an achievement: its title, its
+/// description and notes.
+fn achievement_help(a: &crate::achievements::Shown) -> (String, String, Vec<String>) {
+    let (title, about) = if a.hidden() {
+        (t("achievements.hidden").to_owned(), t("achievements.hidden_about").to_owned())
+    } else {
+        (
+            a.name.clone().unwrap_or_else(|| larp_core::i18n::format("achievements.unnamed", &[&a.id])),
+            a.description.clone().unwrap_or_default(),
+        )
+    };
+    let mut notes = Vec::new();
+    match a.unlocked {
+        Some(at) => notes.push(larp_core::i18n::format("achievements.about_unlocked", &[&unlocked_text(at)])),
+        None if a.progress > 0 => notes.push(larp_core::i18n::format("achievements.about_progress", &[&a.progress])),
+        None => {}
+    }
+    if let Some(g) = a.gamerscore {
+        notes.push(format!("\t{}", larp_core::i18n::format("achievements.about_gamerscore", &[&g])));
+    }
+    notes.push(format!("\t{}", larp_core::i18n::format("achievements.about_id", &[&a.id])));
+    if a.name.is_none() && !a.hidden() {
+        notes.push(format!("\t{}", t("achievements.about_unnamed")));
+    }
+    (title, about, notes)
 }
 
 fn rows(tab: &Tab) -> Vec<Item> {
@@ -309,7 +381,13 @@ fn set_to(s: &mut State, item: Item, to: usize) {
         }
         Item::KeyboardDriving => menu::set_keyboard_driving(s, to != 0),
         Item::ShaderWatch => larp_gpu::shader_reload::set_watching(to != 0),
-        Item::Restart | Item::Export | Item::Import | Item::ShaderReload | Item::Benchmark => {}
+        Item::Restart
+        | Item::Export
+        | Item::Import
+        | Item::ShaderReload
+        | Item::Benchmark
+        | Item::Achievement(_)
+        | Item::NoAchievements => {}
     }
 }
 
@@ -489,7 +567,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                     menu::change(s, o, menu::pick(next));
                 }
             },
-            None => {}
+            Some(Item::Achievement(_) | Item::NoAchievements) | None => {}
         }
     } else if act & BACK != 0 {
         menu::close(s);
@@ -503,6 +581,8 @@ enum Control {
     Switch(bool),
     /// One of a list: the value, its place ("2 / 5") and both arrows.
     Choice,
+    /// How far along something is, in percent: a bar and the number.
+    Progress(u8),
 }
 
 /// A line of the list as it is laid out.
@@ -585,6 +665,7 @@ fn console_name(series_s: bool) -> &'static str {
 fn view(s: &State) -> View {
     let chinese = larp_core::i18n::language().starts_with("zh");
     let tabs = tabs(s);
+    let achievements = crate::achievements::shown();
     let tab = s.menu.look.tab.min(tabs.len() - 1);
     let list = rows(&tabs[tab]);
     let at = s.menu.look.row.get(tab).copied().unwrap_or(0).min(list.len().saturating_sub(1));
@@ -736,6 +817,18 @@ fn view(s: &State) -> View {
                         pending,
                     }
                 }
+                Item::Achievement(i) => match achievements.get(i) {
+                    Some(a) => achievement_line(a),
+                    None => Line::Heading(String::new()),
+                },
+                Item::NoAchievements => Line::Row {
+                    label: t("achievements.none").to_owned(),
+                    value: String::new(),
+                    values: Vec::new(),
+                    control: Control::Choice,
+                    dim: true,
+                    pending: false,
+                },
                 Item::Opt(o) => {
                     let opt = &s.opts[o];
                     let label = menu::setting_label(opt.def).to_owned();
@@ -769,6 +862,16 @@ fn view(s: &State) -> View {
         }
     }
     let (help_title, help_text, options, mut notes) = match list.get(at) {
+        Some(&Item::Achievement(i)) => match achievements.get(i) {
+            Some(a) => {
+                let (title, about, notes) = achievement_help(a);
+                (title, about, Vec::new(), notes)
+            }
+            None => (String::new(), String::new(), Vec::new(), Vec::new()),
+        },
+        Some(Item::NoAchievements) => {
+            (t("look.tab.achievements").to_owned(), t("achievements.none_about").to_owned(), Vec::new(), Vec::new())
+        }
         Some(Item::Style) => (
             t("look.menu_style.label").to_owned(),
             t("look.menu_style.about").to_owned(),
@@ -1105,7 +1208,7 @@ fn probe_view() -> View {
 
 // ---------------------------------------------------------------- painting
 
-type Rgb = (u8, u8, u8);
+pub(crate) type Rgb = (u8, u8, u8);
 
 const PLUM_TL: Rgb = (0x5A, 0x2E, 0x63);
 const PLUM_BL: Rgb = (0x45, 0x24, 0x56);
@@ -1118,9 +1221,9 @@ const INK: Rgb = (0x24, 0x00, 0x38);
 const PINK: Rgb = (0xFD, 0x74, 0xAF);
 const DIM: Rgb = (0xB8, 0x9C, 0xC0);
 
-const TITLE_FACE: &str = "Bahnschrift SemiBold Condensed";
+pub(crate) const TITLE_FACE: &str = "Bahnschrift SemiBold Condensed";
 const HEAD_FACE: &str = "Bahnschrift SemiBold Condensed";
-const BODY_FACE: &str = "Verdana";
+pub(crate) const BODY_FACE: &str = "Verdana";
 const CHINESE_FACE: &str = "Microsoft YaHei UI";
 
 #[repr(C)]
@@ -1192,12 +1295,12 @@ const TRANSPARENT: i32 = 1;
 const ANTIALIASED_QUALITY: u32 = 4;
 const DEFAULT_CHARSET: u32 = 1;
 
-type Font = (&'static str, u32, i32);
+pub(crate) type Font = (&'static str, u32, i32);
 
 /// A DIB section to paint on: shapes into its pixels, text with GDI as it
 /// comes (GDI leaves the alpha byte of the pixels it touched at 0, which
 /// [`Canvas::finish`] makes solid).
-struct Canvas {
+pub(crate) struct Canvas {
     dc: *mut c_void,
     bitmap: *mut c_void,
     old: *mut c_void,
@@ -1209,7 +1312,7 @@ struct Canvas {
 }
 
 impl Canvas {
-    fn new(w: u32, h: u32, chinese: bool) -> Option<Canvas> {
+    pub(crate) fn new(w: u32, h: u32, chinese: bool) -> Option<Canvas> {
         let info = BitmapInfo {
             header: BitmapInfoHeader {
                 size: size_of::<BitmapInfoHeader>() as u32,
@@ -1244,7 +1347,7 @@ impl Canvas {
         }
     }
 
-    fn px(&mut self) -> &mut [u8] {
+    pub(crate) fn px(&mut self) -> &mut [u8] {
         // SAFETY: the DIB section's pixels, 4 bytes each, ours while the canvas lives; GDI's
         // drawing so far is finished first.
         unsafe {
@@ -1262,7 +1365,7 @@ impl Canvas {
         })
     }
 
-    fn width(&mut self, text: &str, font: Font) -> f32 {
+    pub(crate) fn width(&mut self, text: &str, font: Font) -> f32 {
         let f = self.font(font);
         let wide: Vec<u16> = text.encode_utf16().collect();
         let mut size = GdiSize { cx: 0, cy: 0 };
@@ -1275,7 +1378,7 @@ impl Canvas {
     }
 
     /// Text at `x` with its middle at `mid`.
-    fn text(&mut self, x: f32, mid: f32, text: &str, font: Font, (r, g, b): Rgb) {
+    pub(crate) fn text(&mut self, x: f32, mid: f32, text: &str, font: Font, (r, g, b): Rgb) {
         let f = self.font(font);
         let wide: Vec<u16> = text.encode_utf16().collect();
         let top = mid - font.1 as f32 * if font.0 == BODY_FACE { 0.70 } else { 0.62 };
@@ -1287,13 +1390,13 @@ impl Canvas {
         }
     }
 
-    fn text_right(&mut self, right: f32, mid: f32, text: &str, font: Font, rgb: Rgb) {
+    pub(crate) fn text_right(&mut self, right: f32, mid: f32, text: &str, font: Font, rgb: Rgb) {
         let w = self.width(text, font);
         self.text(right - w, mid, text, font, rgb);
     }
 
     /// `text` cut with "…" to fit `room`.
-    fn fitted(&mut self, text: &str, font: Font, room: f32) -> String {
+    pub(crate) fn fitted(&mut self, text: &str, font: Font, room: f32) -> String {
         if self.width(text, font) <= room {
             return text.to_owned();
         }
@@ -1308,7 +1411,7 @@ impl Canvas {
     }
 
     /// `text` broken into lines no wider than `room`.
-    fn wrap(&mut self, text: &str, font: Font, room: f32) -> Vec<String> {
+    pub(crate) fn wrap(&mut self, text: &str, font: Font, room: f32) -> Vec<String> {
         let mut lines = Vec::new();
         let mut line = String::new();
         let cjk = text.chars().any(|c| larp_core::i18n::char_width(c) > 1);
@@ -1346,7 +1449,7 @@ impl Canvas {
         }
     }
 
-    fn rect(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, rgb: Rgb, a: f32, solid: bool) {
+    pub(crate) fn rect(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, rgb: Rgb, a: f32, solid: bool) {
         let (w, h) = (self.w, self.h);
         let px = self.px();
         for y in (y0.floor() as i32).max(0)..(y1.ceil() as i32).min(h) {
@@ -1381,7 +1484,7 @@ impl Canvas {
     }
 
     /// A shape by its signed distance (negative inside) over its box, smoothed at the edge.
-    fn shape(&mut self, (x0, y0, x1, y1): (f32, f32, f32, f32), rgb: Rgb, a: f32, solid: bool, d: impl Fn(f32, f32) -> f32) {
+    pub(crate) fn shape(&mut self, (x0, y0, x1, y1): (f32, f32, f32, f32), rgb: Rgb, a: f32, solid: bool, d: impl Fn(f32, f32) -> f32) {
         let (w, h) = (self.w, self.h);
         let px = self.px();
         for y in (y0.floor() as i32 - 1).max(0)..(y1.ceil() as i32 + 1).min(h) {
@@ -1403,17 +1506,17 @@ impl Canvas {
         });
     }
 
-    fn disc(&mut self, cx: f32, cy: f32, r: f32, rgb: Rgb) {
+    pub(crate) fn disc(&mut self, cx: f32, cy: f32, r: f32, rgb: Rgb) {
         self.shape((cx - r, cy - r, cx + r, cy + r), rgb, 1.0, true, |px, py| ((px - cx).powi(2) + (py - cy).powi(2)).sqrt() - r);
     }
 
-    fn ring(&mut self, cx: f32, cy: f32, r: f32, t: f32, rgb: Rgb) {
+    pub(crate) fn ring(&mut self, cx: f32, cy: f32, r: f32, t: f32, rgb: Rgb) {
         self.shape((cx - r - t, cy - r - t, cx + r + t, cy + r + t), rgb, 1.0, true, |px, py| {
             (((px - cx).powi(2) + (py - cy).powi(2)).sqrt() - r).abs() - t / 2.0
         });
     }
 
-    fn line(&mut self, (ax, ay): (f32, f32), (bx, by): (f32, f32), t: f32, rgb: Rgb) {
+    pub(crate) fn line(&mut self, (ax, ay): (f32, f32), (bx, by): (f32, f32), t: f32, rgb: Rgb) {
         let (dx, dy) = (bx - ax, by - ay);
         let len2 = (dx * dx + dy * dy).max(1e-6);
         let r = t / 2.0;
@@ -1433,7 +1536,7 @@ impl Canvas {
     }
 
     /// The picture as RGBA: GDI's letters (alpha left at 0) made solid.
-    fn finish(mut self) -> Vec<[u8; 4]> {
+    pub(crate) fn finish(mut self) -> Vec<[u8; 4]> {
         self.px().chunks_exact(4).map(|p| [p[2], p[1], p[0], if p[3] == 0 { 255 } else { p[3] }]).collect()
     }
 }
@@ -1514,6 +1617,22 @@ fn draw_control(
             let cx = if on { x + wd - ht / 2.0 } else { x + ht / 2.0 };
             c.disc(cx, mid, r, IVORY);
             c.text_right(geo.x(855.0), mid, if on { yes_no.0 } else { yes_no.1 }, font, ink);
+        }
+        Control::Progress(p) => {
+            // A pink bar filled to `p` percent, the number at the right.
+            let text = format!("{p}%");
+            let end = geo.x(855.0);
+            c.text_right(end, mid, &text, font, ink);
+            let (x1, ht) = (end - c.width("100%", font) - geo.s(18.0), geo.s(8.0));
+            let x0 = (x1 - geo.s(190.0)).max(label_end + geo.s(24.0));
+            if x1 > x0 {
+                let track = if picked { (0xB9, 0xA6, 0xBE) } else { (0x8F, 0x7B, 0x96) };
+                c.capsule(x0, mid - ht / 2.0, x1 - x0, ht, track);
+                let fill = (x1 - x0) * f32::from(p.min(100)) / 100.0;
+                if fill >= ht {
+                    c.capsule(x0, mid - ht / 2.0, fill, ht, PINK);
+                }
+            }
         }
         Control::Choice => {
             // As Darner's: the value, its place in the list ("1 / 4"), then both arrows at the right.

@@ -160,9 +160,12 @@ enum Place {
     Middle = 0,
     Corner = 1,
     Top = 2,
+    /// The bottom right corner: a painted toast that slides in and out
+    /// ([`show_toast`]).
+    Toast = 3,
 }
 
-const PLACES: [Place; 3] = [Place::Middle, Place::Corner, Place::Top];
+const PLACES: [Place; 4] = [Place::Middle, Place::Corner, Place::Top, Place::Toast];
 
 /// A place's panel: whether it shows, and the panel with its number (one
 /// more at each show, over all places).
@@ -188,8 +191,8 @@ enum Content {
     Painted(Painter),
 }
 
-static SLOTS: [Slot; 3] =
-    [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None), since: AtomicU64::new(0) } }; 3];
+static SLOTS: [Slot; 4] =
+    [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None), since: AtomicU64::new(0) } }; 4];
 /// Whether any panel shows: the one thing the present reads while none does.
 static SHOWN: AtomicBool = AtomicBool::new(false);
 /// Held while a place's flag and [`SHOWN`] change together, so that one
@@ -289,6 +292,69 @@ pub(crate) fn hide_top_if(number: u64) {
     if panel.as_ref().is_some_and(|(n, _)| *n == number) {
         take_away(Place::Top);
     }
+}
+
+/// How far in from the bottom right corner the toast stands.
+fn toast_margin(height: u32) -> u32 {
+    (28 * height).div_ceil(1080)
+}
+
+/// The toast shown: its number, how long it shows, and when it was first
+/// drawn (its slide starts there, not at the show: painting takes a frame
+/// or two).
+static TOAST: Mutex<Option<(u64, std::time::Duration, Option<std::time::Instant>)>> = Mutex::new(None);
+/// How long the toast takes to slide in, and out.
+const TOAST_SLIDE: std::time::Duration = std::time::Duration::from_millis(380);
+
+/// Shows the picture `painter` paints (its own size, alpha and all) in the
+/// bottom right corner from the next present on, sliding in from the right
+/// edge and out again after `showing`: the number to hide it by
+/// ([`hide_toast_if`]), once it has slid out. Where the output cannot be
+/// blended over, it stands still.
+pub fn show_toast(painter: Painter, showing: std::time::Duration) -> u64 {
+    let slot = &SLOTS[Place::Toast as usize];
+    let number = NUMBER.fetch_add(1, Ordering::Relaxed) + 1;
+    *TOAST.lock().unwrap_or_else(|e| e.into_inner()) = Some((number, showing, None));
+    *slot.panel.lock().unwrap_or_else(|e| e.into_inner()) = Some((number, Content::Painted(painter)));
+    let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
+    shown_from(slot, number);
+    SHOWN.store(true, Ordering::Release);
+    number
+}
+
+/// Hides the toast if it is still the one numbered `number`.
+pub fn hide_toast_if(number: u64) {
+    let slot = &SLOTS[Place::Toast as usize];
+    let panel = slot.panel.lock().unwrap_or_else(|e| e.into_inner());
+    if panel.as_ref().is_some_and(|(n, _)| *n == number) {
+        take_away(Place::Toast);
+    }
+}
+
+/// How many pixels right of its place the toast stands at `now`: `travel`
+/// (its width and margin, out of sight) as it first shows, eased in to 0,
+/// held, then eased out again at the end of its time.
+fn toast_slide(travel: u32, now: std::time::Instant) -> u32 {
+    let mut toast = TOAST.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((_, showing, first)) = toast.as_mut() else { return 0 };
+    let started = *first.get_or_insert(now);
+    slide_at(now.saturating_duration_since(started), *showing, travel)
+}
+
+/// [`toast_slide`] at `t` into a showing of `showing`.
+fn slide_at(t: std::time::Duration, showing: std::time::Duration, travel: u32) -> u32 {
+    let slide = TOAST_SLIDE.as_secs_f32();
+    let (t, total) = (t.as_secs_f32(), showing.as_secs_f32().max(2.0 * slide));
+    let out = if t < slide {
+        let k = 1.0 - t / slide;
+        k * k * k
+    } else if t > total - slide {
+        let k = ((t - (total - slide)) / slide).min(1.0);
+        k * k * k
+    } else {
+        0.0
+    };
+    (travel as f32 * out).round() as u32
 }
 
 /// The number of the top's panel while it shows.
@@ -912,7 +978,7 @@ pub(crate) struct Placed {
 /// place's panel as it is when it runs, so one before the last of its
 /// place would make what the last makes again.
 fn latest_of_each<T>(jobs: impl IntoIterator<Item = (Place, T)>) -> Vec<(Place, T)> {
-    let mut last: [Option<T>; 3] = [None, None, None];
+    let mut last: [Option<T>; 4] = [None, None, None, None];
     for (place, job) in jobs {
         last[place as usize] = Some(job);
     }
@@ -1245,7 +1311,7 @@ mod copy {
         ((dpi as f32 / 96.0 * AT_96_DPI * stretch * 8.0).round() / 8.0).clamp(0.5, 4.0)
     }
 
-    static DRAWN: [Mutex<Option<Drawn>>; 3] = [const { Mutex::new(None) }; 3];
+    static DRAWN: [Mutex<Option<Drawn>>; 4] = [const { Mutex::new(None) }; 4];
 
     /// A panel made ready for the present by [`prepare`]: its number, the
     /// upload buffer holding it as [`Drawn::buffer`] does, its inset, and
@@ -1285,7 +1351,7 @@ mod copy {
             ready: Option<(Output, Prepared)>,
         }
 
-        static SHARED: [Mutex<Shared>; 3] = [const { Mutex::new(Shared { asked: None, ready: None }) }; 3];
+        static SHARED: [Mutex<Shared>; 4] = [const { Mutex::new(Shared { asked: None, ready: None }) }; 4];
 
         fn shared(place: Place) -> std::sync::MutexGuard<'static, Shared> {
             SHARED[place as usize].lock().unwrap_or_else(|e| e.into_inner())
@@ -1372,7 +1438,7 @@ mod copy {
                     (s > 0).then_some(())?;
                     (raster(panel, Look::menu(s)), 0)
                 }
-                Place::Corner | Place::Top => {
+                Place::Corner | Place::Top | Place::Toast => {
                     let look = match place {
                         Place::Corner => Look::corner_styled(corner_scale(height), style),
                         _ => Look::corner(corner_scale(height)),
@@ -1402,7 +1468,7 @@ mod copy {
             };
             return Some(Prepared { number, buffer: Some((resource, footprint)), inset, blend: true });
         }
-        let picture = if place == Place::Corner { super::flattened(picture) } else { picture };
+        let picture = if matches!(place, Place::Corner | Place::Toast) { super::flattened(picture) } else { picture };
         let pitch = (picture.width as u64 * texel.bytes() as u64).next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
         let (resource, data) = crate::host::upload_buffer_on(device, crate::hostmem::Pool::Upload, pitch * u64::from(picture.height))?;
         let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
@@ -1543,6 +1609,10 @@ mod copy {
                 super::panels::place((w, h), (width, height), margin)
             }
             Place::Top => ((width - w) / 2, d.inset),
+            Place::Toast => {
+                let margin = super::toast_margin(height);
+                (width.saturating_sub(w + margin), height.saturating_sub(h + margin))
+            }
         }
     }
 
@@ -1564,7 +1634,10 @@ mod copy {
         if f.Width + d.inset > width || f.Height + d.inset > height {
             return None;
         }
-        let at = at(place, d, (width, height), (f.Width, f.Height));
+        let mut at = at(place, d, (width, height), (f.Width, f.Height));
+        if place == Place::Toast {
+            at.0 += super::toast_slide(f.Width + super::toast_margin(height), std::time::Instant::now());
+        }
         // The menu's painted picture is blended in linear light under HDR10
         // (the frame under it read back); the corner's panel, on every
         // present, by the blend state in PQ's own steps, which reads
@@ -1625,8 +1698,29 @@ mod copy {
 mod tests {
     use super::{
         BACKDROP_ALPHA, BACKGROUND, Band, CornerStyle, Look, Panel, Picture, Place, Row, SLOTS, Span, Texel, Tone, current,
-        encode, flattened, hide_top, latest_of_each, raster, show_at_top,
+        encode, flattened, hide_top, latest_of_each, raster, show_at_top, slide_at,
     };
+
+    /// The toast starts out of sight, settles at its place, holds still and
+    /// leaves out of sight again by the end of its time.
+    #[test]
+    fn the_toast_slides_in_holds_and_slides_out() {
+        use std::time::Duration;
+        let ms = Duration::from_millis;
+        let showing = ms(6000);
+        assert_eq!(slide_at(ms(0), showing, 600), 600);
+        let mut last = 600;
+        for t in (0..=380).step_by(20) {
+            let x = slide_at(ms(t), showing, 600);
+            assert!(x <= last, "moves back at {t} ms");
+            last = x;
+        }
+        assert_eq!(slide_at(ms(380), showing, 600), 0);
+        assert_eq!(slide_at(ms(3000), showing, 600), 0);
+        assert!(slide_at(ms(5800), showing, 600) > 0);
+        assert_eq!(slide_at(ms(6000), showing, 600), 600);
+        assert_eq!(slide_at(ms(9000), showing, 600), 600);
+    }
 
     /// Of the jobs waiting, the overlay's thread makes each place's last
     /// only: a key held through the menu makes one picture, not a queue.

@@ -20,7 +20,7 @@
 
 mod extra;
 mod file;
-mod look;
+pub(crate) mod look;
 mod menu;
 mod share;
 
