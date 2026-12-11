@@ -912,6 +912,7 @@ pub(crate) fn run_narrow(m: &Module, seed: u64, limit: usize, narrow: u64) -> Re
 
 /// Whether every value `m` reads is made where every path to the read has
 /// made it (SSA dominance), each block's own values before their reads.
+#[cfg(test)]
 pub(crate) fn check_dominance(m: &Module) -> Result<(), String> {
     let n = m.blocks.len();
     let reached = m.reached();
