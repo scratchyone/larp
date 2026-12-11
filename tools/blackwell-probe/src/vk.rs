@@ -564,7 +564,7 @@ impl Gpu {
             let main = self.module(spirv)?;
             cleanup_modules.push(main);
             let start = std::time::Instant::now();
-            let (pipeline, kind, target_stage) = match r.model {
+            let mut make = |flags: vk::PipelineCreateFlags, cache: vk::PipelineCache| -> Result<(vk::Pipeline, &'static str, vk::ShaderStageFlags), String> { Ok(match r.model {
                 Some(Model::Compute) => {
                     let mut req = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
                         .required_subgroup_size(wave_size);
@@ -677,11 +677,24 @@ impl Gpu {
                     )
                 }
                 other => return Err(format!("stage {other:?} is not supported yet")),
+            }) };
+            let (pipeline, kind, target_stage) = make(flags, vk::PipelineCache::null())?;
+            // Drivers may skip caching pipelines built with CAPTURE_* flags: the
+            // cached copy is a plain build of the same pipeline.
+            let cached = if cache != vk::PipelineCache::null() {
+                make(vk::PipelineCreateFlags::empty(), cache).map(|(p, _, _)| p).ok()
+            } else {
+                None
             };
             let compile_ms = start.elapsed().as_secs_f64() * 1e3;
             let execs = self.executables(pipeline);
-            // SAFETY: the pipeline is ours and idle.
-            unsafe { self.device.destroy_pipeline(pipeline, None) };
+            // SAFETY: the pipelines are ours and idle.
+            unsafe {
+                self.device.destroy_pipeline(pipeline, None);
+                if let Some(p) = cached {
+                    self.device.destroy_pipeline(p, None);
+                }
+            }
             let execs = execs?;
             let (target, partners): (Vec<_>, Vec<_>) = execs
                 .into_iter()
