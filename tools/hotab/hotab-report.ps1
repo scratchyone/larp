@@ -87,6 +87,15 @@ foreach ($d in $Dir) {
         "A/A (AA2 vs AA1, $n frames at the same route time):"
         "  draws: the same on {0} of {1} frames, mean |difference| {2}" -f $same, $n, (F (Mean $dd) 1)
         "  frame_ms: mean difference {0}, sd per frame {1}; card ms (both queues): mean {2}, sd per frame {3}" -f (F (Mean $dfm)), (F (Sd $dfm)), (F (Mean $dgpu)), (F (Sd $dgpu))
+        $x = @(); $y = @()
+        foreach ($r in $laps['AA2']) { if ($a1.ContainsKey($r.route_t)) { $x += N $a1[$r.route_t].frame_ms; $y += N $r.frame_ms } }
+        $mx = Mean $x; $my = Mean $y; $sxy = 0.0; $sxx = 0.0; $syy = 0.0
+        for ($i = 0; $i -lt $x.Count; $i++) { $sxy += ($x[$i] - $mx) * ($y[$i] - $my); $sxx += ($x[$i] - $mx) * ($x[$i] - $mx); $syy += ($y[$i] - $my) * ($y[$i] - $my) }
+        $corr = if ($sxx -gt 0 -and $syy -gt 0) { $sxy / [math]::Sqrt($sxx * $syy) } else { [double]::NaN }
+        $sameShare = if ($n -gt 0) { $same / $n } else { 0 }
+        $pass = ($sameShare -ge 0.95) -and ($corr -ge 0.9)
+        "  frame_ms correlation frame by frame: {0}" -f (F $corr)
+        "  A/A {0}: draws identical on {1}% of aligned frames (bar 95%), frame-time correlation {2} (bar 0.9)" -f $(if ($pass) { 'PASS' } else { 'FAIL' }), (F (100 * $sameShare) 1), (F $corr)
     }
 
     # ABBA blocks: A(4i+1) B(2i+1) B(2i+2) A(4i+2)... labelled A1 B1 B2 A2, A3 B3 B4 A4, ...

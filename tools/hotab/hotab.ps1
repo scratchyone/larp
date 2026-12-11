@@ -52,7 +52,7 @@ $ErrorActionPreference = 'Stop'
 
 $cmdFile = Join-Path $Dir 'hotab.cmd'
 $outFile = Join-Path $Dir 'hotab.out'
-if (-not $Switch -and -not $ReplaceDir) { throw 'give -Switch (with -AValue/-BValue) or -ReplaceDir with -PackDir' }
+if ($Blocks -gt 0 -and -not $Switch -and -not $ReplaceDir) { throw 'give -Switch (with -AValue/-BValue) or -ReplaceDir with -PackDir (or -Blocks 0 for A/A laps only)' }
 if ($ReplaceDir -and -not $PackDir) { throw '-ReplaceDir needs -PackDir' }
 foreach ($bad in @('C:\larp\cache', 'C:\larp\data')) {
     if ($Dir.TrimEnd('\').ToLower().StartsWith($bad.ToLower())) { throw "-Dir may not be inside $bad" }
