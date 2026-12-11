@@ -321,3 +321,122 @@ fn corpus_refusals() {
         println!("REACH {n}\t{b}\t->\t{a}");
     }
 }
+
+/// What the computed term of a heap load is made of, for the corpus census.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum Made {
+    /// Literals and root constants alone: known at the bind.
+    Constants,
+    /// A root parameter's address (a table or view base).
+    RootAddress,
+    /// Something read from memory (a scalar or vector load).
+    Memory,
+    /// A lane's own value (a VGPR, a vector instruction).
+    Lanes,
+    /// Anything the walk does not follow.
+    Other,
+}
+
+/// The worst [`Made`] of value `v` of `p`, under layout `layout` of stage
+/// `stage`.
+fn made_of(
+    p: &larp_shader::ir::Program,
+    layout: &[RootParam],
+    stage: HwStage,
+    v: larp_shader::ir::Value,
+    depth: u32,
+) -> Made {
+    use larp_shader::ir::Reg;
+    if depth > 24 {
+        return Made::Other;
+    }
+    if let Some(&(reg, _)) = p.inputs.iter().find(|i| i.1 == v) {
+        let Reg::S(code) = reg else { return Made::Lanes };
+        let param = layout.iter().find(|rp| {
+            let first = stage.user_sgpr(rp.user_data);
+            u32::from(code).checked_sub(first.into()).is_some_and(|d| d < rp.sgprs)
+        });
+        return match param.map(|rp| rp.root) {
+            Some(RootType::Constants) => Made::Constants,
+            Some(_) => Made::RootAddress,
+            None => Made::Other,
+        };
+    }
+    for b in &p.blocks {
+        if let Some(phi) = b.phis.iter().find(|ph| ph.value == v) {
+            return phi.args.iter().map(|&a| made_of(p, layout, stage, a, depth + 1)).max().unwrap_or(Made::Other);
+        }
+        if let Some(inst) = b.insts.iter().find(|i| i.writes.iter().any(|w| w.1 == v)) {
+            let name = inst.name();
+            if name.starts_with("s_load") || name.starts_with("s_buffer_load") || name.starts_with("buffer_") || name.starts_with("global_") {
+                return Made::Memory;
+            }
+            if name.starts_with("v_readfirstlane") || name.starts_with("v_readlane") {
+                return Made::Lanes;
+            }
+            if !name.starts_with("s_") {
+                return Made::Lanes;
+            }
+            return inst
+                .reads
+                .iter()
+                .filter(|r| !matches!(r.0, Reg::Scc))
+                .map(|r| made_of(p, layout, stage, r.1, depth + 1))
+                .max()
+                .unwrap_or(Made::Constants);
+        }
+    }
+    Made::Other
+}
+
+/// Offline census of the heap loads of a corpus's programs refused as
+/// "descriptor from the heap": what each one's computed index is made of
+/// (the worst of a program's loads). `LARP_REACH_CORPUS`, `LARP_REACH_ONLY`
+/// as for [`corpus_refusals`]; `LARP_HEAP_OUT=<tsv>` (hash, made).
+#[test]
+#[ignore = "needs a shader corpus"]
+fn corpus_heap_indices() {
+    use larp_shader::{Container, FourCC};
+    let Ok(path) = std::env::var("LARP_REACH_CORPUS") else { return };
+    let out = std::env::var("LARP_HEAP_OUT").expect("LARP_HEAP_OUT");
+    let only: Option<std::collections::HashSet<String>> = std::env::var("LARP_REACH_ONLY")
+        .ok()
+        .map(|f| std::fs::read_to_string(f).expect("only").lines().filter_map(|l| l.split('\t').next()).map(str::to_owned).collect());
+    let data = std::fs::read(path).expect("read corpus");
+    let mut rows = String::new();
+    let mut at = 8;
+    while at + 4 <= data.len() {
+        let n = u32::from_le_bytes(data[at..at + 4].try_into().unwrap()) as usize;
+        at += 4;
+        let Some(c) = data.get(at..at + n) else { break };
+        at += n;
+        let hash = blake3::hash(c).to_hex()[..16].to_string();
+        if only.as_ref().is_some_and(|o| !o.contains(&hash)) {
+            continue;
+        }
+        if super::container_reach(c) != Err(Refusal::Heap) {
+            continue;
+        }
+        let Ok(k) = Container::parse(c) else { continue };
+        let Some(part) = k.part(FourCC::DXIL) else { continue };
+        let Ok(programs) = larp_shader::native_programs(part.data) else { continue };
+        let Some(native) = programs.into_iter().find(|p| p.stage == HwStage::Cs) else { continue };
+        let Ok(p) = larp_shader::spill::build(&native) else { continue };
+        let st = larp_shader::structure::structure(&p);
+        let Ok(res) = larp_shader::resource::track(&p, &native.layout, native.stage, st.as_ref().ok()) else { continue };
+        let heap = |param: usize| native.layout.get(param).is_some_and(|rp| rp.root == RootType::ResourceHeap);
+        let mut worst = None;
+        for (_, a) in res.scalar.iter().filter(|(_, a)| heap(a.param)) {
+            let m = match a.dynamic {
+                None => Made::Constants,
+                Some(v) => made_of(&p, &native.layout, native.stage, v, 0),
+            };
+            worst = Some(worst.map_or(m, |w: Made| w.max(m)));
+        }
+        let fetched_from_heap = res.descriptors.iter().any(|d| {
+            d.source.leaves().iter().any(|l| matches!(l, larp_shader::resource::Source::Fetched { .. }))
+        });
+        rows.push_str(&format!("{hash}\t{:?}\t{}\n", worst, fetched_from_heap));
+    }
+    std::fs::write(out, rows).expect("write");
+}
