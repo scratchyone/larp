@@ -47,19 +47,22 @@ pub(super) enum Start {
     Benchmark,
     /// Nothing asked: the menu's benchmark, idle until asked for.
     Menu,
+    /// `LARP_BENCHMARK=off`: no benchmark; the hook is there only for the
+    /// clock trace (`leaktrace`).
+    Trace,
 }
 
 /// The route the menu's benchmark flies unless asked for another.
 pub const DEFAULT_ROUTE: &str = "downtown";
 
-const GET_CLOCK_HOURS: Native = Native { name: "GET_CLOCK_HOURS", id: 0x3D4E_6E66_37D3_0DF7, rva: 0x3CD_0E10 };
-const GET_CLOCK_MINUTES: Native = Native { name: "GET_CLOCK_MINUTES", id: 0x47DC_2440_B1E9_DDCE, rva: 0x3CD_0E60 };
+pub(super) const GET_CLOCK_HOURS: Native = Native { name: "GET_CLOCK_HOURS", id: 0x3D4E_6E66_37D3_0DF7, rva: 0x3CD_0E10 };
+pub(super) const GET_CLOCK_MINUTES: Native = Native { name: "GET_CLOCK_MINUTES", id: 0x47DC_2440_B1E9_DDCE, rva: 0x3CD_0E60 };
 const GET_CLOCK_SECONDS: Native = Native { name: "GET_CLOCK_SECONDS", id: 0x9D4A_0F7F_49EF_E541, rva: 0x3CD_0F00 };
 const GET_PREV_WEATHER: Native =
     Native { name: "GET_PREV_WEATHER_TYPE_HASH_NAME", id: 0x4358_CD16_B414_BD51, rva: 0x3E8_6EC0 };
 const GET_MAX_WANTED_LEVEL: Native =
     Native { name: "GET_MAX_WANTED_LEVEL", id: 0x1D48_67B5_2FB3_052E, rva: 0x3E8_6760 };
-const CLEAR_WEATHER_TYPE_PERSIST: Native =
+pub(super) const CLEAR_WEATHER_TYPE_PERSIST: Native =
     Native { name: "CLEAR_WEATHER_TYPE_PERSIST", id: 0xECE1_B516_27A2_01A3, rva: 0x3E8_3470 };
 
 /// The natives a benchmark needs beyond its route's, checked at install.
