@@ -713,10 +713,11 @@ pub(crate) fn indirect(p: &std::sync::Arc<crate::pipeline::host::HostPipeline>) 
 /// classes ([`Classes::frame`]), and every 10 s the line a warm-up waits
 /// on (`pending_split=0`, `pending_upgrade=0`).
 /// The hot A/B arm (`larp_core::hotab`, `LARP_MESH_SPLIT_DRAW`), read once
-/// a frame at the frame's decision: "0" draws every class on the mesh path,
-/// anything else (or unset) as [`Classes`] decides.
+/// a frame at the frame's decision: off ("0") draws every class on the mesh
+/// path; on (or unset) as [`Classes`] decides.
 fn split_arm() -> bool {
-    larp_core::hotab::var("LARP_MESH_SPLIT_DRAW").is_none_or(|v| v.trim() != "0")
+    let v = larp_core::hotab::var("LARP_MESH_SPLIT_DRAW");
+    larp_core::switch::value_flag("LARP_MESH_SPLIT_DRAW", v.as_deref().map(std::ffi::OsStr::new), true)
 }
 
 pub(crate) fn frame() {
