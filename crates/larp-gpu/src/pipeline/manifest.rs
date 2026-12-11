@@ -107,10 +107,14 @@ const RUNTIME_ONLY_PREFIXES: [&str; 4] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_BE
 /// things outside the title's pipelines: its data, the blobs' folder (which
 /// is in the identity as the folder itself), captures, the input script,
 /// controls, and the upscaler, frame generation and pad libraries. Moving
-/// one, or writing it with quotes, kept no manifest before. Not
-/// `LARP_SHADER_REPLACE`, whose replacements a description is made from, nor
+/// one, or writing it with quotes, kept no manifest before. Also the shader
+/// replacements' folder (`LARP_SHADER_REPLACE`): what a description is made
+/// from there is its files, in the identity by their bytes
+/// ([`Parts::replacements`]), not where the folder is; and the engine module
+/// the launcher loads (`LARP_ENGINE_DLL`), whose pipeline code is in
+/// [`codegen`]. Batch runs give each run its own copy of both. Not
 /// `LARP_GAME_DIR`, the title itself.
-const PLACES: [&str; 11] = [
+const PLACES: [&str; 13] = [
     "LARP_DATA_DIR",
     "LARP_CACHE_DIR",
     "LARP_CAPTURE",
@@ -122,6 +126,8 @@ const PLACES: [&str; 11] = [
     "LARP_STREAMLINE_DIR",
     "LARP_SDL_PATH",
     "LARP_MFG_UNLOCKER_DLL",
+    "LARP_SHADER_REPLACE",
+    "LARP_ENGINE_DLL",
 ];
 /// The `LARP_` variables `larp-gpu` reads that do change, or have not been
 /// shown not to change, what a pipeline is described as: what
@@ -132,7 +138,7 @@ const PLACES: [&str; 11] = [
 /// `docs/switches.md`). Moving one to `RUNTIME_ONLY` changes the identity of
 /// every manifest made with it set, so it is a decision, not a tidy-up.
 #[cfg_attr(not(test), allow(dead_code))]
-const MANIFEST_AFFECTING: [&str; 174] = [
+const MANIFEST_AFFECTING: [&str; 173] = [
     "LARP_AFTERMATH",
     "LARP_AFTERMATH_PATH",
     "LARP_ALIAS_POOL_DUMP",
@@ -280,7 +286,6 @@ const MANIFEST_AFFECTING: [&str; 174] = [
     "LARP_SAMPLER_ORDER",
     "LARP_SER_RAYGEN",
     "LARP_SHADER_NAMES",
-    "LARP_SHADER_REPLACE",
     "LARP_SHADER_REPLACE_WATCH",
     "LARP_SHADER_SAVE",
     "LARP_SKIP_PIPELINES",
@@ -1138,13 +1143,13 @@ mod tests {
         ];
         let env = blob_env(vars.iter().rev().map(|k| (OsString::from(k), OsString::from("v"))));
         let names: Vec<&[u8]> = env.iter().map(|(k, _)| k.as_slice()).collect();
-        assert_eq!(names, [&b"LARP_PRELOADX"[..], b"LARP_SHADER_REPLACE", b"Larp_Pipeline_Blobs", b"VKD3D_CONFIG"]);
+        assert_eq!(names, [&b"LARP_PRELOADX"[..], b"Larp_Pipeline_Blobs", b"VKD3D_CONFIG"]);
     }
 
     #[test]
     fn changing_runtime_knobs_reuses_the_warm_manifest() {
         let base = parts();
-        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        let bytes = encode(&base.identity(), &[0; ENGINE], vec![(name(1), name(2))]);
         for (key, value) in [
             ("LARP_TRACY_FINE", "1"),
             ("LARP_TRACY_WAIT", "10"),
@@ -1156,7 +1161,7 @@ mod tests {
         ] {
             let mut recording = base.clone();
             recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
-            let entries = decode(&bytes, &recording.identity())
+            let (entries, _) = decode(&bytes, &recording.identity())
                 .unwrap_or_else(|| panic!("{key} invalidated the manifest"));
             assert_eq!(entries.get(&name(1)), Some(&name(2)));
         }
@@ -1210,7 +1215,7 @@ mod tests {
     #[test]
     fn moving_larps_own_folders_reuses_the_warm_manifest() {
         let base = parts();
-        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        let bytes = encode(&base.identity(), &[0; ENGINE], vec![(name(1), name(2))]);
         let mut moved = base.clone();
         moved.env.extend(blob_env(
             [
@@ -1218,15 +1223,18 @@ mod tests {
                 ("LARP_CAPTURE", "\"D:\\runs\\a\\cap\""),
                 ("LARP_INPUT_SCRIPT", "0:A;3:A"),
                 ("LARP_DLSS_PATH", "D:\\dlss"),
+                // A batch run's own copies of the replacements and the engine.
+                ("LARP_SHADER_REPLACE", "D:\\runs\\a\\bin\\shader-replace"),
+                ("LARP_ENGINE_DLL", "D:\\runs\\a\\bin\\larp_engine.dll"),
             ]
             .into_iter()
             .map(|(k, v)| (OsString::from(k), OsString::from(v))),
         ));
-        let entries = decode(&bytes, &moved.identity()).expect("a folder invalidated the manifest");
+        let (entries, _) = decode(&bytes, &moved.identity()).expect("a folder invalidated the manifest");
         assert_eq!(entries.get(&name(1)), Some(&name(2)));
-        // A shader replacement folder still does.
+        // The replacements' files still do.
         let mut replaced = base.clone();
-        replaced.env.extend(blob_env([(OsString::from("LARP_SHADER_REPLACE"), OsString::from("D:\\r"))].into_iter()));
+        replaced.replacements[0] ^= 1;
         assert!(decode(&bytes, &replaced.identity()).is_none());
     }
 
@@ -1267,9 +1275,9 @@ mod tests {
             assert!(described_into(&mut after, key, Some(name), false));
         }
         let identity = parts().identity();
-        let bytes = encode(&identity, after.into_iter().collect());
+        let bytes = encode(&identity, &[0; ENGINE], after.into_iter().collect());
         let began = std::time::Instant::now();
-        let read = decode(&bytes, &identity).expect("this build's manifest");
+        let (read, _) = decode(&bytes, &identity).expect("this build's manifest");
         let decoded = began.elapsed();
         let began = std::time::Instant::now();
         let mut skipped = 0u32;

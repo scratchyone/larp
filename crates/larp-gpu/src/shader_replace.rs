@@ -299,16 +299,16 @@ pub(crate) fn identity() -> [u8; 32] {
     *hash.finalize().as_bytes()
 }
 
-/// The folder's path and its files and those of its variant folders
+/// The folder's files and those of its variant folders
 /// ([`attach_variants`]), each by its path in the folder and its bytes, in
-/// sorted order; a file that does not read counts by its error's kind.
+/// sorted order; a file that does not read counts by its error's kind. Not
+/// the folder's own path: a copy elsewhere replaces the same programs.
 fn folder_identity(dir: &Path) -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
     let mut part = |bytes: &[u8]| {
         hash.update(&(bytes.len() as u64).to_le_bytes());
         hash.update(bytes);
     };
-    part(dir.as_os_str().as_encoded_bytes());
     for sub in ["", "heap-2097152", "nvidia-od", "nvidia-od/heap-2097152"] {
         let at = if sub.is_empty() { dir.to_path_buf() } else { dir.join(sub) };
         let Ok(entries) = std::fs::read_dir(&at) else {
@@ -1756,6 +1756,31 @@ pub(crate) fn report() {
 mod tests {
     use super::*;
     use super::{B8f3f797ReplacePolicy, NvidiaShadowPolicy, b8f3f797_replace_policy, nvidia_shadow_policy};
+
+    /// A batch run's own copy of the folder is the same replacements; a
+    /// changed file, a file added or one in a variant folder is not.
+    #[test]
+    fn the_folders_identity_is_its_files_not_where_it_is() {
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap_or_default().as_nanos();
+        let root = std::env::temp_dir().join(format!("larp-replace-identity-{}-{nonce}", std::process::id()));
+        let (a, b) = (root.join("run-a").join("shader-replace"), root.join("run-b").join("shader-replace"));
+        for dir in [&a, &b] {
+            std::fs::create_dir_all(dir.join("heap-2097152")).unwrap();
+            std::fs::write(dir.join("191ecaed66eea3b1.cs.dxil"), b"one").unwrap();
+            std::fs::write(dir.join("heap-2097152").join("191ecaed66eea3b1.cs.dxil"), b"wide").unwrap();
+        }
+        let same = folder_identity(&a);
+        assert_eq!(same, folder_identity(&b));
+        std::fs::write(b.join("191ecaed66eea3b1.cs.dxil"), b"two").unwrap();
+        assert_ne!(same, folder_identity(&b));
+        std::fs::write(b.join("191ecaed66eea3b1.cs.dxil"), b"one").unwrap();
+        std::fs::write(b.join("heap-2097152").join("191ecaed66eea3b1.cs.dxil"), b"wider").unwrap();
+        assert_ne!(same, folder_identity(&b));
+        std::fs::write(b.join("heap-2097152").join("191ecaed66eea3b1.cs.dxil"), b"wide").unwrap();
+        std::fs::write(b.join("2a2ecaed66eea3b1.ps.dxil"), b"one").unwrap();
+        assert_ne!(same, folder_identity(&b));
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn replacement_hash_uses_inline_u64_and_preserves_filename_format() {
