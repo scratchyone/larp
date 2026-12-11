@@ -302,7 +302,7 @@ fn split_digest() -> &'static [u8; 32] {
         for name in larp_shader::SWITCHES {
             h.update(name.as_bytes());
             h.update(b"=");
-            if let Some(v) = std::env::var_os(name) {
+            if let Some(v) = larp_core::switch::var_os(name) {
                 h.update(v.as_encoded_bytes());
             }
             h.update(&[0]);

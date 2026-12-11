@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, and this switch
 /// itself.
-const RUNTIME_ONLY: [&str; 35] = [
+const RUNTIME_ONLY: [&str; 36] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -79,6 +79,8 @@ const RUNTIME_ONLY: [&str; 35] = [
     "LARP_MESH_AS_VS",
     // Whether split classes draw split this frame (a hot A/B arm).
     "LARP_MESH_SPLIT_DRAW",
+    // Mesh pipelines and their splits without their pixel stage (a diagnostic).
+    "LARP_MESH_NULL_PS",
     "LARP_GPU_PROFILE_BY_PASS",
     "LARP_OPT_ASYNC_COPY",
     "LARP_SUBMIT_PARTS",
