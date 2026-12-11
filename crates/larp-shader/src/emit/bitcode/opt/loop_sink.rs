@@ -269,3 +269,104 @@ impl Module {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::super::{Attr, Bin, Module, Op, Term, TypeDef, V, pred};
+
+    /// entry: handle, a load of an SRV (and one of a UAV) at base+16; loop: i from 0 while
+    /// i < n, acc += load components; exit: store acc. Returns the module and the ids of
+    /// the SRV load, the UAV load and the loop body block.
+    fn looped() -> (Module, u32, u32, usize) {
+        let mut m = Module::default();
+        let i1t = m.ty(TypeDef::Int(1));
+        let i8t = m.ty(TypeDef::Int(8));
+        let i32t = m.ty(TypeDef::Int(32));
+        let voidt = m.ty(TypeDef::Void);
+        let i8ptr = m.ty(TypeDef::Ptr(i8t, 0));
+        let handle_ty = m.ty(TypeDef::Struct(Some("dx.types.Handle".into()), vec![i8ptr]));
+        let resret = m.ty(TypeDef::Struct(Some("dx.types.ResRet.i32".into()), vec![i32t, i32t, i32t, i32t, i32t]));
+        let props_ty = m.ty(TypeDef::Struct(Some("dx.types.ResourceProperties".into()), vec![i32t, i32t]));
+        let tid_ty = m.ty(TypeDef::Func(i32t, vec![i32t, i32t]));
+        let tid = m.function("dx.op.threadId.i32", tid_ty, Some(Attr::ReadNone), false);
+        let heap_ty = m.ty(TypeDef::Func(handle_ty, vec![i32t, i32t, i1t, i1t]));
+        let heap = m.function("dx.op.createHandleFromHeap", heap_ty, Some(Attr::ReadNone), false);
+        let ann_ty = m.ty(TypeDef::Func(handle_ty, vec![i32t, handle_ty, props_ty]));
+        let ann = m.function("dx.op.annotateHandle", ann_ty, Some(Attr::ReadNone), false);
+        let raw_ty = m.ty(TypeDef::Func(resret, vec![i32t, handle_ty, i32t, i32t, i8t, i32t]));
+        let raw = m.function("dx.op.rawBufferLoad.i32", raw_ty, Some(Attr::ReadOnly), false);
+        let sink_ty = m.ty(TypeDef::Func(voidt, vec![i32t, i32t]));
+        let sink = m.function("dx.op.testSink.i32", sink_ty, None, false);
+        let main_ty = m.ty(TypeDef::Func(voidt, vec![]));
+        m.function("main", main_ty, None, true);
+        let entry = m.new_block();
+        let head = m.new_block();
+        let body = m.new_block();
+        let exit = m.new_block();
+        let (k0, k1, k4, k16, k93) = (m.i32(0), m.i32(1), m.i32(4), m.i32(16), m.i32(93));
+        let (k139, k216, k218, k11, kuav) = (m.i32(139), m.i32(216), m.i32(218), m.i32(11), m.i32(0x100b));
+        let kf = m.bool(false);
+        let mask = m.i8(15);
+        let undef = m.undef(i32t);
+        let x = m.call(entry, tid, vec![k93, k0]);
+        let n = m.bin(entry, Bin::And, x, m.i32(7));
+        let base = m.bin(entry, Bin::Shl, x, k4);
+        let h = m.call(entry, heap, vec![k218, k0, kf, kf]);
+        let srv_props = m.aggregate(props_ty, &[k11, k0]);
+        let uav_props = m.aggregate(props_ty, &[kuav, k0]);
+        let srv = m.call(entry, ann, vec![k216, h, srv_props]);
+        let uav = m.call(entry, ann, vec![k216, h, uav_props]);
+        let addr = m.bin(entry, Bin::Add, base, k16);
+        let ls = m.call(entry, raw, vec![k139, srv, addr, undef, mask, k4]);
+        let ls0 = m.extract(entry, ls, 0);
+        let ls1 = m.extract(entry, ls, 1);
+        let lu = m.call(entry, raw, vec![k139, uav, addr, undef, mask, k4]);
+        let lu0 = m.extract(entry, lu, 0);
+        m.terminate(entry, Term::Br(head));
+        let i = m.phi(head, i32t);
+        let acc = m.phi(head, i32t);
+        let more = m.cmp(head, pred::IULT, i, n);
+        m.terminate(head, Term::CondBr(more, body, exit));
+        // the loop reads `srv` and `base` itself, so they are live through it anyway
+        let other = m.call(body, raw, vec![k139, srv, base, undef, mask, k4]);
+        let other0 = m.extract(body, other, 0);
+        let a1 = m.bin(body, Bin::Add, acc, ls0);
+        let a2 = m.bin(body, Bin::Xor, a1, ls1);
+        let a3 = m.bin(body, Bin::Add, a2, lu0);
+        let a4 = m.bin(body, Bin::Add, a3, other0);
+        let i2 = m.bin(body, Bin::Add, i, k1);
+        m.terminate(body, Term::Br(head));
+        m.set_phi(i, vec![(k0, entry), (i2, body)]);
+        m.set_phi(acc, vec![(k0, entry), (a4, body)]);
+        m.call(exit, sink, vec![acc, i]);
+        m.terminate(exit, Term::Ret);
+        let (V::Inst(ls), V::Inst(lu)) = (ls, lu) else { unreachable!() };
+        (m, ls, lu, body)
+    }
+
+    #[test]
+    fn srv_components_are_loaded_again_in_the_loop_and_the_runs_agree() {
+        let (mut m, ls, lu, body) = looped();
+        let before: Vec<_> = (0..32).map(|s| super::super::super::interp::run(&m, s, 10_000)).collect();
+        assert_eq!(m.sink_loads_into_loops(), 2, "both SRV components, not the UAV's");
+        m.drop_dead_insts();
+        let after: Vec<_> = (0..32).map(|s| super::super::super::interp::run(&m, s, 10_000)).collect();
+        for (a, b) in before.iter().zip(&after) {
+            assert!(a.finished && b.finished);
+            assert_eq!(a.effects, b.effects);
+        }
+        // the SRV load (with its address) is now in the loop body, the UAV load is not
+        let in_body = |id: u32, m: &Module| m.blocks[body].body.iter().any(|&b| {
+            matches!(&m.insts[b as usize].op, Op::Call(_, a) if a == match &m.insts[id as usize].op { Op::Call(_, a) => a, _ => unreachable!() })
+        });
+        assert!(!m.blocks[0].body.contains(&ls), "the SRV load left the entry block");
+        assert!(m.blocks[0].body.contains(&lu), "the UAV load stays");
+        assert!(!in_body(lu, &m));
+        let loads_in_body = m.blocks[body]
+            .body
+            .iter()
+            .filter(|&&b| matches!(&m.insts[b as usize].op, Op::Call(f, _) if m.funcs[*f as usize].name.starts_with("dx.op.rawBufferLoad")))
+            .count();
+        assert_eq!(loads_in_body, 2);
+    }
+}
