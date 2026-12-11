@@ -285,7 +285,7 @@ pub fn play(dir: &std::path::Path, options: &Options) -> anyhow::Result<Report> 
     commit_on_touch();
     *REPORT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Report::default());
     FRAMES.store(0, Ordering::Relaxed);
-    let skip = match (&map, options.trim) {
+    let mut skip = match (&map, options.trim) {
         (_, false) => Skip::default(),
         (Some(m), true) => trim_plan(&rec::records(m.bytes())?, options.window)?,
         (None, true) => trim_plan_packed(&path, options.window)?,
@@ -745,17 +745,26 @@ struct Skip {
     window: u64,
     /// Lists the window submits: from this record (seq) on, each plays.
     lists: HashMap<u64, u64>,
+    /// Lists whose first close before the window has played: a list is made
+    /// open, so its first close plays (on no work) and leaves it closed, as
+    /// the window's first reset of it needs.
+    closed: std::collections::HashSet<u64>,
 }
 
 impl Skip {
-    fn skipped(&self, r: &rec::Record<'_>) -> bool {
+    fn skipped(&mut self, r: &rec::Record<'_>) -> bool {
         if r.seq >= self.window {
             return false;
         }
         match r.table {
             rec::T_LIST | rec::T_NEWER_LIST => {
                 let this = u64::from_le_bytes(r.payload[..8].try_into().unwrap_or_default());
-                self.lists.get(&this).is_none_or(|&from| r.seq < from)
+                let skipped = self.lists.get(&this).is_none_or(|&from| r.seq < from);
+                if r.slot == 9 {
+                    // Played or not, the list is closed from here.
+                    return !self.closed.insert(this) && skipped;
+                }
+                skipped
             }
             rec::T_QUEUE | rec::T_NEWER_QUEUE | rec::T_ALLOCATOR => true,
             rec::T_FENCE => r.slot == 10,
@@ -827,7 +836,11 @@ fn trim_plan(records: &[rec::Record<'_>], index: u32) -> anyhow::Result<Skip> {
             lists.insert(this, r.seq);
         }
     }
-    Ok(Skip { window, lists })
+    Ok(Skip {
+        window,
+        lists,
+        closed: Default::default(),
+    })
 }
 
 /// The capture's stream mapped read-only (tens of GB: never read whole into
@@ -1307,5 +1320,53 @@ fn translate_record_at(at: u64) {
     {
         // SAFETY: as above.
         unsafe { (at as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, g]) };
+    }
+}
+
+#[cfg(test)]
+mod skip_tests {
+    use super::*;
+
+    fn list(seq: u64, slot: u16, this: u64) -> (u64, u16, Vec<u8>) {
+        (seq, slot, this.to_le_bytes().to_vec())
+    }
+
+    #[test]
+    fn a_trimmed_play_closes_each_list_it_made_once_before_the_window() {
+        let mut skip = Skip {
+            window: 100,
+            lists: HashMap::from([(0xb, 50)]),
+            closed: Default::default(),
+        };
+        let plays = |skip: &mut Skip, (seq, slot, payload): (u64, u16, Vec<u8>)| {
+            !skip.skipped(&rec::Record {
+                seq,
+                thread: 0,
+                table: rec::T_LIST,
+                slot,
+                payload: &payload,
+            })
+        };
+        // List a: made open, recorded, closed, reset and closed again, all before the window.
+        assert!(
+            !plays(&mut skip, list(1, 50, 0xa)),
+            "work before the window is left out"
+        );
+        assert!(plays(&mut skip, list(2, 9, 0xa)), "its first close plays");
+        assert!(!plays(&mut skip, list(3, 10, 0xa)));
+        assert!(
+            !plays(&mut skip, list(4, 9, 0xa)),
+            "a later close stays out, after its reset left out"
+        );
+        // List b: the window submits it from its reset at 50.
+        assert!(plays(&mut skip, list(10, 9, 0xb)), "its first close plays");
+        assert!(plays(&mut skip, list(50, 10, 0xb)));
+        assert!(plays(&mut skip, list(51, 50, 0xb)));
+        assert!(
+            plays(&mut skip, list(60, 9, 0xb)),
+            "a close after the reset it plays from plays"
+        );
+        // In the window everything plays.
+        assert!(plays(&mut skip, list(100, 10, 0xa)));
     }
 }
