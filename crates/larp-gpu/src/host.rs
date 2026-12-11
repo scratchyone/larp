@@ -2602,8 +2602,7 @@ pub(crate) fn process_memory() -> (u64, u64) {
 }
 
 /// The process's private bytes ([`process_memory`]'s second), around the
-/// making of lists.
-#[cfg(feature = "diagnostics")]
+/// making of lists, the session watch and the commit lines.
 pub(crate) fn private_bytes() -> u64 {
     process_memory().1
 }

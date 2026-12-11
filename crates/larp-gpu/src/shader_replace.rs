@@ -761,10 +761,10 @@ fn attach_variants(
         // a plain build leaves the folder alone.
         if cfg!(feature = "diagnostics")
             && let Some(mut counted) =
-                load_variant(&dir.join("rt-counts").join(&fname), file, "counters", refused)
+                load_variant(&dir.join("rt-counts").join(&fname), file, "counters", refused, refusals)
         {
             counted.wide =
-                load_variant(&dir.join("rt-counts").join("heap-2097152").join(&fname), file, "counters wide", refused)
+                load_variant(&dir.join("rt-counts").join("heap-2097152").join(&fname), file, "counters wide", refused, refusals)
                     .map(Box::new);
             file.counted = Some(Box::new(counted));
         }
