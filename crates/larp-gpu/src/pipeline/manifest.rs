@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, and this switch
 /// itself.
-const RUNTIME_ONLY: [&str; 31] = [
+const RUNTIME_ONLY: [&str; 32] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -83,6 +83,7 @@ const RUNTIME_ONLY: [&str; 31] = [
     "LARP_DETILE_BANDS",
     "LARP_RT_FAST_TRACE",
     "LARP_GEOMETRY_WHOLE_GUARD",
+    "LARP_CAPTURE_BENCH_EVERY",
 ];
 /// Nor do those with these prefixes (the bench routes move the player and
 /// the clock, never a pipeline).
@@ -1005,6 +1006,7 @@ mod tests {
             ("LARP_STACKS", "10,60"),
             ("LARP_STACKS_AT_KILL", "1"),
             ("LARP_TITLE_WATCHDOG", "0"),
+            ("LARP_CAPTURE_BENCH_EVERY", "30"),
         ] {
             assert_eq!(with(Some((key, value))), base, "{key}={value} changed the identity");
         }

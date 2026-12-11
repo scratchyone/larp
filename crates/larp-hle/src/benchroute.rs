@@ -212,11 +212,11 @@ const CLEAR_FOCUS: Native = Native {
 };
 const PATH_NATIVES: &[Native] = &[SET_ENTITY_VISIBLE, SET_FOCUS_POS_AND_VEL, CLEAR_FOCUS];
 
-/// What a hot A/B lap (`larp_core::hotab`) puts back at its start beyond the
-/// clock and weather: the traffic and pedestrians around its start cleared
-/// and filled again. Checked at install only with the session on; laps run
-/// without them (and say so) where one is not where 1.0.2.1 has it. From
-/// the NativeDB as for the others.
+/// `LARP_BENCH_POPULATION=off`'s natives beyond the density ones, checked
+/// only when it is asked for: the area round the camera cleared of what
+/// was already there, and no random boats or trains.
+/// Also what a hot A/B lap (`larp_core::hotab`) clears at its start; with
+/// traffic live it fills the area again ([`LAP_NATIVES`]).
 const CLEAR_AREA: Native = Native {
     name: "CLEAR_AREA",
     id: 0x1588_2A4E_C477_D569,
@@ -237,6 +237,19 @@ const LAP_NATIVES: &[Native] = &[CLEAR_AREA, INSTANTLY_FILL_PED_POPULATION, INST
 const LAP_CLEAR_RADIUS: f32 = 1500.0;
 /// [`LAP_NATIVES`] are where 1.0.2.1 has them.
 static LAP_NATIVES_OK: AtomicBool = AtomicBool::new(false);
+const SET_RANDOM_BOATS: Native = Native {
+    name: "SET_RANDOM_BOATS",
+    id: 0xB1C9_2478_0BB2_BB92,
+    rva: 0x4A9_0F30,
+};
+const SET_RANDOM_TRAINS: Native = Native {
+    name: "SET_RANDOM_TRAINS",
+    id: 0x817D_5675_EEA9_3911,
+    rva: 0x4A9_0F80,
+};
+const POPULATION_NATIVES: &[Native] = &[CLEAR_AREA, SET_RANDOM_BOATS, SET_RANDOM_TRAINS];
+/// The radius (m) `LARP_BENCH_POPULATION=off` clears round the camera.
+const CLEAR_RADIUS: f32 = 1500.0;
 
 const CAMERA_NATIVES: &[Native] = &[
     CREATE_CAMERA,
@@ -281,6 +294,9 @@ fn extra_natives(route: &Route) -> Vec<Native> {
             if scene.cinema.subject == Subject::CurrentVehicle {
                 extra.extend_from_slice(VEHICLE_NATIVES);
             }
+            if population_off() {
+                extra.extend_from_slice(POPULATION_NATIVES);
+            }
             extra
         }
     }
@@ -290,6 +306,78 @@ fn extra_natives(route: &Route) -> Vec<Native> {
 fn empty() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("LARP_BENCH_EMPTY").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// `LARP_BENCH_POPULATION=off`: no traffic, pedestrians, parked cars,
+/// boats or trains (the densities at 0 every frame, as `LARP_BENCH_EMPTY`,
+/// and what was already there cleared round the camera when the flight
+/// starts and at each tour stop), so what moves in the world does not
+/// differ between boots.
+fn population_off() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| {
+        std::env::var("LARP_BENCH_POPULATION")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "0"))
+    })
+}
+
+/// `LARP_BENCH_PREROLL_S=<seconds>`: the flight's first view held that long
+/// (on the flight's clock) before its time starts, so streaming and the
+/// exposure settle the same way on every boot.
+fn preroll() -> f32 {
+    static S: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *S.get_or_init(|| {
+        std::env::var("LARP_BENCH_PREROLL_S")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .filter(|s: &f32| s.is_finite() && *s >= 0.0 && *s <= 600.0)
+            .unwrap_or(0.0)
+    })
+}
+
+/// The camera's place and aim, rounded to a centimetre, hashed (FNV-1a):
+/// one number per logged frame to diff boots by.
+fn view_hash(view: &View) -> u64 {
+    let cm = |v: f32| ((v * 100.0).round() as i64).to_le_bytes();
+    [
+        view.eye.0,
+        view.eye.1,
+        view.eye.2,
+        view.target.0,
+        view.target.1,
+        view.target.2,
+    ]
+    .iter()
+    .flat_map(|v| cm(*v))
+    .fold(0xCBF2_9CE4_8422_2325u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01B3)
+    })
+}
+
+/// Clears the area round `at` of vehicles and pedestrians already there
+/// (`LARP_BENCH_POPULATION=off`).
+fn clear_around(at: (f32, f32, f32)) -> Step<()> {
+    let v = vector(at.0, at.1, at.2);
+    call(CLEAR_AREA, &[v[0], v[1], f(CLEAR_RADIUS), int(0)]).map(drop)
+}
+
+/// `LARP_CAPTURE_BENCH_EVERY=<n>` (with `LARP_CAPTURE`): every nth game
+/// frame of the flight is saved as `frame-g<flight frame>.png`, the flight
+/// frame counted from the route's start, so boots whose loading took a
+/// different number of frames save the same view under the same name.
+fn capture_every() -> Option<i64> {
+    static EVERY: std::sync::OnceLock<Option<i64>> = std::sync::OnceLock::new();
+    *EVERY.get_or_init(|| {
+        std::env::var("LARP_CAPTURE_BENCH_EVERY")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .filter(|n: &i64| *n > 0)
+    })
+}
+
+/// The name a flight frame is saved under.
+fn flight_frame_name(prefix: &str, flight_frame: i64) -> String {
+    format!("{prefix}g{flight_frame:06}")
 }
 
 /// `LARP_BENCH_HOLD_S=<seconds>`: the flight held at that moment of the lap, a still view.
@@ -1225,6 +1313,11 @@ struct Flight {
     hot: Option<HotLap>,
     /// A hot lap was asked for: the world is put back this step.
     reset_world: bool,
+    /// The pre-roll is over (and what follows it done).
+    rolled: bool,
+    /// The area round the camera is to be cleared where it next stands
+    /// (`LARP_BENCH_POPULATION=off`).
+    clear_pending: bool,
 }
 
 /// The hot A/B session's laps: the lap asked for last (none: the flight
@@ -1337,6 +1430,9 @@ fn camera_off() {
     let _ = render_script_cams(false);
     let _ = call(DESTROY_CAM, &[int(handle as i32), flag(false)]);
 }
+
+/// How often (flight frames) the camera's place and a hash of it are logged.
+const CAM_LOG_FRAMES: i64 = 30;
 
 /// Re-asks a script camera the title stopped rendering through at most
 /// this often (game frames).
@@ -1737,6 +1833,8 @@ fn start_flight(scene: &'static Scene, mover: Entity, frame: i64) -> Step<Flight
         eye: None,
         hot: None,
         reset_world: false,
+        rolled: false,
+        clear_pending: false,
     })
 }
 
@@ -1755,8 +1853,30 @@ impl Flight {
                 now.duration_since(self.last).as_secs_f32(),
             ),
         };
+        let rolling = elapsed < preroll();
+        if !rolling && !self.rolled {
+            self.rolled = true;
+            if preroll() > 0.0 {
+                tracing::info!(
+                    game_frame = frame,
+                    "bench route: {}: the pre-roll of {} s ends; the flight's time starts",
+                    scene.name,
+                    preroll()
+                );
+            }
+            if population_off() {
+                call(SET_RANDOM_BOATS, &[flag(false)])?;
+                call(SET_RANDOM_TRAINS, &[flag(false)])?;
+                self.clear_pending = true;
+                tracing::info!(
+                    "bench route: {}: population off (densities 0, the area cleared, no random boats or trains)",
+                    scene.name
+                );
+            }
+        }
+        let elapsed = (elapsed - preroll()).max(0.0);
         let t = self.hot_lap(frame).or(hold()).or(scene.hold).unwrap_or(elapsed);
-        if empty() {
+        if empty() || population_off() {
             for n in [
                 PED_DENSITY,
                 SCENARIO_PED_DENSITY,
@@ -1777,6 +1897,19 @@ impl Flight {
                 "bench route: {}: frame mark",
                 scene.name
             );
+        }
+        if let Some(every) = capture_every() {
+            let flight = frame - self.start_frame;
+            if flight % every == 0 {
+                let name = flight_frame_name("frame-", flight);
+                tracing::info!(
+                    game_frame = frame,
+                    presented_frame = larp_gpu::queue::presented(),
+                    "bench route: {}: capture {name}",
+                    scene.name
+                );
+                larp_gpu::capture::named(name);
+            }
         }
         self.last = now;
         self.last_frame = frame;
@@ -1914,7 +2047,11 @@ impl Flight {
     fn put_world_back(&self, at: (f32, f32, f32)) -> Step<()> {
         let seeds = crate::modules::benchseed::restart_for_lap();
         fix_time_and_weather(self.scene)?;
-        let traffic = if LAP_NATIVES_OK.load(Relaxed) {
+        let traffic = if population_off() {
+            let v = vector(at.0, at.1, at.2);
+            call(CLEAR_AREA, &[v[0], v[1], f(CLEAR_RADIUS), int(0)])?;
+            format!("population off: the area within {CLEAR_RADIUS:.0} m cleared")
+        } else if LAP_NATIVES_OK.load(Relaxed) {
             let v = vector(at.0, at.1, at.2);
             call(CLEAR_AREA, &[v[0], v[1], f(LAP_CLEAR_RADIUS), int(0)])?;
             call(INSTANTLY_FILL_PED_POPULATION, &[])?;
@@ -1956,6 +2093,10 @@ impl Flight {
         let v = vector(velocity.0, velocity.1, velocity.2);
         call(SET_FOCUS_POS_AND_VEL, &[at[0], at[1], v[0], v[1]])?;
         FOCUSED.store(true, Relaxed);
+        if self.clear_pending {
+            self.clear_pending = false;
+            clear_around(view.eye)?;
+        }
         Ok(())
     }
 
@@ -1981,6 +2122,20 @@ impl Flight {
             );
             camera.handle = make_camera(&scene.cinema)?;
             camera.shown = None;
+        }
+        let flight = frame - self.start_frame;
+        if flight % CAM_LOG_FRAMES == 0 {
+            tracing::info!(
+                game_frame = frame,
+                "bench: cam f={flight} eye={:.2},{:.2},{:.2} at={:.2},{:.2},{:.2} hash={:016x}",
+                view.eye.0,
+                view.eye.1,
+                view.eye.2,
+                view.target.0,
+                view.target.1,
+                view.target.2,
+                view_hash(&view)
+            );
         }
         let h = int(camera.handle);
         let eye = vector(view.eye.0, view.eye.1, view.eye.2);
@@ -2393,6 +2548,31 @@ mod tests {
                 (10.0, None),
             ]
         );
+    }
+
+    #[test]
+    fn flight_frames_are_named_by_their_count_from_the_start() {
+        assert_eq!(flight_frame_name("frame-", 0), "frame-g000000");
+        assert_eq!(flight_frame_name("frame-", 300), "frame-g000300");
+        assert_eq!(flight_frame_name("wet_street-", 5712), "wet_street-g005712");
+    }
+
+    #[test]
+    fn the_view_hash_follows_the_view_to_a_centimetre() {
+        let v = View {
+            eye: (1.0, 2.0, 3.0),
+            target: (4.0, 5.0, 6.0),
+        };
+        let nudged = View {
+            eye: (1.004, 2.0, 3.0),
+            ..v
+        };
+        let moved = View {
+            eye: (1.02, 2.0, 3.0),
+            ..v
+        };
+        assert_eq!(view_hash(&v), view_hash(&nudged));
+        assert_ne!(view_hash(&v), view_hash(&moved));
     }
 
     #[test]
