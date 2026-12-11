@@ -309,7 +309,7 @@ static QUEUED: AtomicBool = AtomicBool::new(false);
 /// writes and their bytes, the nanoseconds its thread was busy, host
 /// submissions and those that found blocks still marked, and the
 /// nanoseconds submissions waited for the blocks ([`feeder`]).
-static COUNTS: [AtomicU64; 2 * EVENTS + 20] = [const { AtomicU64::new(0) }; 2 * EVENTS + 20];
+static COUNTS: [AtomicU64; 2 * EVENTS + 28] = [const { AtomicU64::new(0) }; 2 * EVENTS + 28];
 const REFUSED: usize = 2 * EVENTS;
 const DROPPED: usize = 2 * EVENTS + 2;
 const FAULTED: usize = 2 * EVENTS + 4;
@@ -509,6 +509,7 @@ pub(crate) fn fill(shadow: &Arc<Shadow>, mapped: Option<Mapped>) -> bool {
         {
             take(start, v.at as *mut u8, end - start);
             store_fence();
+            guard_start(start, end);
             feeder::start(start, end, v.at);
             tracing::info!(
                 "the fed graphics heap's verifier (LARP_FEED_VERIFY): the direct feed writes a second buffer over a GPU \
@@ -1706,12 +1707,13 @@ pub(crate) fn report(frames: f64) {
 /// queue was sent, and the submissions put behind it: `crate::host`
 /// `copy_line`.)
 pub(crate) fn line(frames: f64) {
-    let c: [u64; 2 * EVENTS + 20] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
+    let c: [u64; 2 * EVENTS + 28] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
     if !made() {
         return;
     }
     let n = |v: u64| v as f64 / frames;
     verify_report(&c, frames);
+    guard_report(&c, frames);
     if direct().is_some() {
         // What the direct feed costs the threads that announce (the title's
         // job threads), the feeder, and the host submissions that wait for it.
@@ -1946,6 +1948,202 @@ fn direct() -> Option<usize> {
 
 mod feeder;
 
+/// The direct feed's guard (on with the feeder unless `LARP_FEED_GUARD=0`).
+///
+/// The title refills fed-heap memory (its frame rings) as soon as its own
+/// view of the card says the memory's last reader is done, which on the
+/// console is close behind. Here the host card runs further behind, so a
+/// block the feeder writes straight into the one card buffer can land under
+/// a submission still in flight that reads the old bytes. The copies never
+/// did: their bytes go up only ahead of the submission they are for.
+///
+/// So each [`SEGMENT`] of the heap keeps the numbers of the submissions that
+/// read it (`Readers`): the newest, and the newest of the older ones. A
+/// submission's reads are marked before its flush ([`guard_reads`]). The
+/// feeder writes a block only where every reader has finished; the flush for
+/// submission `k` also where the newest reader is `k` itself and every older
+/// one has finished. Any other block is held back: the feeder leaves it for
+/// the flush, and the flush takes its bytes into memory of its own
+/// ([`spill`]) for a copy on the graphics queue ahead of `k`'s lists and
+/// behind every flight in the air (`Host::feed_spill_send`). Its segments
+/// are marked as read by `k` so that nothing is written straight over them
+/// before the copy has run. Nothing waits on a fence: a held-back block
+/// costs a copy, counted ([`GUARD`]).
+pub(crate) const SEGMENT_SHIFT: u32 = 16;
+
+pub(crate) struct Readers {
+    newest: Box<[AtomicU64]>,
+    older: Box<[AtomicU64]>,
+}
+
+impl Readers {
+    pub(crate) fn new(segments: usize) -> Readers {
+        Readers {
+            newest: (0..segments).map(|_| AtomicU64::new(0)).collect(),
+            older: (0..segments).map(|_| AtomicU64::new(0)).collect(),
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.newest.len()
+    }
+
+    /// Submission `k` reads segment `s`. Called from the one thread that
+    /// submits, in the order of the numbers.
+    pub(crate) fn mark(&self, s: usize, k: u64) {
+        let newest = self.newest[s].load(Ordering::Acquire);
+        if newest == k {
+            return;
+        }
+        if newest > self.older[s].load(Ordering::Relaxed) {
+            self.older[s].store(newest, Ordering::Release);
+        }
+        self.newest[s].store(k, Ordering::Release);
+    }
+
+    /// Whether segment `s` may be written straight now, with submissions up
+    /// to `finished` done: by the feeder (`flushing` 0), or by the flush for
+    /// submission `flushing`, which comes before its lists.
+    pub(crate) fn writable(&self, s: usize, finished: u64, flushing: u64) -> bool {
+        let older = self.older[s].load(Ordering::Acquire);
+        let newest = self.newest[s].load(Ordering::Acquire);
+        older <= finished && (newest <= finished || (flushing != 0 && newest == flushing))
+    }
+
+    pub(crate) fn newest(&self, s: usize) -> u64 {
+        self.newest[s].load(Ordering::Acquire)
+    }
+}
+
+static READERS: OnceLock<Readers> = OnceLock::new();
+/// The submission whose flush runs, 0 between flushes.
+static FLUSHING: AtomicU64 = AtomicU64::new(0);
+/// Blocks held back at a flush: offset in the heap, their bytes then.
+static SPILLS: Mutex<Vec<(u64, Vec<u8>)>> = Mutex::new(Vec::new());
+/// The guard's counts: asks noted, of them of unknown extent, segments
+/// marked; blocks the feeder held back; spilled pieces and bytes; spill
+/// lists sent and their bytes.
+const GUARD: usize = 2 * EVENTS + 20;
+
+fn guard_asked() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !matches!(std::env::var("LARP_FEED_GUARD").ok().as_deref().map(str::trim), Some("0" | "off" | "false" | "no")))
+}
+
+/// Whether the guard is on (the feeder made, and not switched off).
+pub(crate) fn guard_on() -> bool {
+    READERS.get().is_some()
+}
+
+fn guard_start(hs: usize, he: usize) {
+    if guard_asked() {
+        let _ = READERS.set(Readers::new((he - hs).div_ceil(1 << SEGMENT_SHIFT)));
+        tracing::info!(
+            "the direct feed's guard: no block is written straight while a submission still in flight reads its 64 KiB; \
+             such blocks go up as copies on the graphics queue behind their readers"
+        );
+    } else {
+        tracing::warn!("the direct feed's guard is off (LARP_FEED_GUARD=0): blocks may land under submissions still reading them");
+    }
+}
+
+/// Submission `k`'s reads of the fed heap (title address, bytes; 0 bytes:
+/// an extent not known, taken as the whole heap), marked before its flush;
+/// the flush that follows is `k`'s.
+pub(crate) fn guard_reads(k: u64, asks: &[(u64, u64)]) {
+    let Some(r) = READERS.get() else { return };
+    let (hs, he) = (RANGE[0].load(Ordering::Acquire), RANGE[1].load(Ordering::Acquire));
+    let (mut unknown, mut marked) = (0u64, 0u64);
+    let mut last = usize::MAX;
+    for &(at, len) in asks {
+        let (from, to) = if len == 0 {
+            unknown += 1;
+            (hs, he)
+        } else {
+            (at.max(hs), at.saturating_add(len).min(he))
+        };
+        if from >= to {
+            continue;
+        }
+        let (a, b) = (((from - hs) >> SEGMENT_SHIFT) as usize, ((to - 1 - hs) >> SEGMENT_SHIFT) as usize);
+        for s in a..=b.min(r.len() - 1) {
+            if s != last {
+                r.mark(s, k);
+                marked += 1;
+                last = s;
+            }
+        }
+    }
+    count(GUARD, asks.len() as u64);
+    count(GUARD + 1, unknown);
+    count(GUARD + 2, marked);
+    FLUSHING.store(k, Ordering::Release);
+}
+
+/// Whether the heap's bytes at title address `at` may be written straight
+/// now (the feeder's and the flush's test, [`feeder`]).
+fn writable(at: usize) -> bool {
+    let Some(r) = READERS.get() else { return true };
+    let hs = RANGE[0].load(Ordering::Acquire) as usize;
+    r.writable((at - hs) >> SEGMENT_SHIFT, crate::host::finished(), FLUSHING.load(Ordering::Acquire))
+}
+
+/// A held-back piece `[from, to)` of title memory at the flush: its bytes
+/// now, for a copy ahead of the flushing submission.
+fn spill(from: usize, to: usize) {
+    let mut bytes = vec![0u8; to - from];
+    take(from, bytes.as_mut_ptr(), to - from);
+    let hs = RANGE[0].load(Ordering::Acquire) as usize;
+    count(GUARD + 4, 1);
+    count(GUARD + 5, (to - from) as u64);
+    SPILLS.lock().unwrap_or_else(|e| e.into_inner()).push(((from - hs) as u64, bytes));
+}
+
+/// After the flush for submission `k`: the held-back pieces, with the card
+/// buffer the feeder writes (the fed heap's, or the verifier's), their
+/// segments marked as read by `k` (the copy runs ahead of `k`'s lists).
+pub(crate) fn take_spills(k: u64) -> Option<(Vec<(u64, Vec<u8>)>, ID3D12Resource)> {
+    FLUSHING.store(0, Ordering::Release);
+    let r = READERS.get()?;
+    let spills = std::mem::take(&mut *SPILLS.lock().unwrap_or_else(|e| e.into_inner()));
+    for (off, bytes) in &spills {
+        let (a, b) = ((off >> SEGMENT_SHIFT) as usize, ((off + bytes.len() as u64 - 1) >> SEGMENT_SHIFT) as usize);
+        for s in a..=b.min(r.len() - 1) {
+            r.mark(s, k);
+        }
+    }
+    let target = match VERIFY.get() {
+        Some(v) => v.buffer.clone(),
+        None => FED.get()?.buffer.clone(),
+    };
+    Some((spills, target))
+}
+
+/// Counts a sent spill list: its pieces and bytes.
+pub(crate) fn spills_sent(pieces: usize, bytes: usize) {
+    count(GUARD + 6, pieces as u64);
+    count(GUARD + 7, bytes as u64);
+}
+
+fn guard_report(c: &[u64], frames: f64) {
+    if !guard_on() {
+        return;
+    }
+    let n = |v: u64| v as f64 / frames;
+    tracing::info!(
+        "the direct feed's guard, per frame: {:.0} reads of the fed heap noted ({:.1} of unknown extent), {:.0} segments \
+         marked; {:.0} blocks the feeder held back; at the flushes {:.1} pieces ({:.3} MB) held back and sent as {:.3} MB \
+         of graphics-queue copies; fence waits 0 (held-back blocks are copied, never waited for)",
+        n(c[GUARD]),
+        n(c[GUARD + 1]),
+        n(c[GUARD + 2]),
+        n(c[GUARD + 3]),
+        n(c[GUARD + 4]),
+        n(c[GUARD + 5]) / 1e6,
+        n(c[GUARD + 7]) / 1e6,
+    );
+}
+
 /// `LARP_FEED_DELTA`: `stats` keeps a mirror of what the direct feed wrote
 /// and counts how much of each write changed; `1`/`on`/`write` also writes
 /// only the 64-byte lines that changed. Off by default.
@@ -2001,13 +2199,29 @@ pub(crate) fn verify_target(buffer: ID3D12Resource, at: *mut u8, len: usize) {
 /// the heap's length, the blocks the direct feed wrote since the last pass
 /// (into `mask`, one bit a 256-byte block) and the card's own ranges now, as
 /// offsets into the heap.
-pub(crate) fn verify_take(mask: &mut [u32], own: &mut Vec<(u32, u32)>) -> Option<(ID3D12Resource, ID3D12Resource, u64)> {
+pub(crate) fn verify_take(number: u64, mask: &mut [u32], own: &mut Vec<(u32, u32)>) -> Option<(ID3D12Resource, ID3D12Resource, u64)> {
     let v = VERIFY.get()?;
     let f = feeder::get()?;
     let fed = FED.get()?;
     let (hs, he) = (RANGE[0].load(Ordering::Acquire) as usize, RANGE[1].load(Ordering::Acquire) as usize);
     if !f.take_seen(mask) {
         return None;
+    }
+    // With the guard: only blocks of segments this submission reads, the
+    // bytes it must see (a block the feeder wrote ahead for later ones that
+    // nothing in flight reads differs from the copies rightly).
+    if let Some(r) = READERS.get() {
+        let per = 1usize << (SEGMENT_SHIFT - 8);
+        for (i, word) in mask.iter_mut().enumerate() {
+            if *word == 0 {
+                continue;
+            }
+            for bit in 0..32 {
+                if *word & (1 << bit) != 0 && r.newest((i * 32 + bit) / per) != number {
+                    *word &= !(1 << bit);
+                }
+            }
+        }
     }
     own.clear();
     for &(a, b) in CARDS_OWN.read().unwrap_or_else(|e| e.into_inner()).iter() {
@@ -2158,6 +2372,7 @@ fn fill_direct(shadow: &Arc<Shadow>, start: usize, end: usize, mapped: Mapped) -
     // The feeder, before the direct feed is published, so every announcement
     // it takes marks; not with the check, whose model the writes keep.
     if !modelled {
+        guard_start(start, end);
         feeder::start(start, end, mapped.at);
     }
     DIRECT.store(mapped.keep(), Ordering::Release);
@@ -2234,10 +2449,11 @@ fn written_checked(from: usize, to: usize, event: Event, base: usize, hs: usize)
 
 /// Before host submission lists go, with the direct feed: every block
 /// announced so far written into the card buffer ([`feeder`]).
-pub(crate) fn feeder_flush() {
+pub(crate) fn feeder_flush(number: u64) {
     if let Some(f) = feeder::get() {
         f.flush();
     }
+    let _ = number;
 }
 
 /// Whether copies wait for a submission ([`send`]).
@@ -2324,6 +2540,29 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
 
 #[cfg(test)]
 mod tests {
+
+    /// The guard's table: a segment two submissions read is written
+    /// straight by the feeder only once both have finished, and by the flush
+    /// of the newer one once the older has.
+    #[test]
+    fn readers_hold_a_segment_until_every_reader_finished() {
+        let r = Readers::new(2);
+        r.mark(0, 5);
+        r.mark(0, 6);
+        r.mark(0, 6);
+        // Submissions up to 4 finished: 5 and 6 still in flight.
+        assert!(!r.writable(0, 4, 0));
+        assert!(!r.writable(0, 4, 6), "the flush for 6 wrote under 5");
+        // 5 finished: the flush for 6 (before 6's lists) may write; the
+        // feeder, for later submissions, may not.
+        assert!(r.writable(0, 5, 6));
+        assert!(!r.writable(0, 5, 0));
+        assert!(!r.writable(0, 5, 7));
+        assert!(r.writable(0, 6, 0));
+        // A segment nothing read.
+        assert!(r.writable(1, 0, 0));
+    }
+
     use super::*;
 
     fn old_outside(from: usize, to: usize, skip: &[(usize, usize)]) -> Vec<(usize, usize)> {

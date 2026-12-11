@@ -1753,6 +1753,11 @@ pub(crate) fn shown_after_let_go(texture: &ID3D12Resource, slot: u32, by: &str) 
     }
 }
 
+/// The last submission the card has finished (`FINISHED`).
+pub(crate) fn finished() -> u64 {
+    FINISHED.load(Ordering::SeqCst)
+}
+
 /// Drops `object` once every submission running now has finished: at once
 /// if none is.
 pub(crate) fn retire<T: 'static>(object: T) {
@@ -5320,6 +5325,10 @@ struct Deferred {
     /// (`crate::heapfeed::Reads`).
     #[cfg(feature = "diagnostics")]
     fed_reads: crate::heapfeed::Reads,
+    /// With the direct feed's guard: the ranges of the fed heap the list's
+    /// binds read (title address, bytes; 0 bytes for a read of unknown
+    /// extent), marked with its submission's number ([`crate::heapfeed::guard_reads`]).
+    fed_asks: Vec<(u64, u64)>,
     /// The list ends at a bottom-of-pipe value write that a queue may wait
     /// for (`crate::list`'s cut at such a write): its submission signals
     /// the host queue's fence right behind it ([`Host::submit`]).
@@ -5439,6 +5448,7 @@ impl Deferred {
             heap_constants,
             #[cfg(feature = "diagnostics")]
             fed_reads,
+            fed_asks,
             ends_at_write,
         } = self;
         ALIVE[6].fetch_sub(uploads.len() as u64, Ordering::Relaxed);
@@ -5469,6 +5479,7 @@ impl Deferred {
         heap_constants.reuse();
         #[cfg(feature = "diagnostics")]
         fed_reads.reuse();
+        fed_asks.reuse();
         *ends_at_write = false;
     }
 }
@@ -9413,7 +9424,7 @@ impl Host {
         // it last is `SLOTS` compares behind (diagnostic: not waited for).
         let mask = unsafe { std::slice::from_raw_parts_mut((r.at + k * r.slot) as *mut u32, words) };
         let mut own = Vec::new();
-        let Some((direct, copies, len)) = crate::heapfeed::verify_take(mask, &mut own) else { return };
+        let Some((direct, copies, len)) = crate::heapfeed::verify_take(number, mask, &mut own) else { return };
         let (gx, gy) = crate::feedverify::groups(len);
         let mut constants = [0u32; crate::feedverify::CONSTANTS as usize];
         constants[0] = len as u32;
@@ -9455,6 +9466,57 @@ impl Host {
         self.card_sent(crate::queues::GRAPHICS);
         keep_small(number, (lease, list), Vec::new());
         crate::heapfeed::VERIFIED[0].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The direct feed's guard: the blocks the flush for submission `number`
+    /// could not write straight (an unfinished submission reads them,
+    /// `crate::heapfeed::take_spills`) go to the card buffer as copies on the
+    /// graphics queue, ahead of `number`'s lists and behind every live
+    /// flight, so none lands under a reader.
+    fn feed_spill_send(&self, number: u64) {
+        let Some((spills, target)) = crate::heapfeed::take_spills(number) else { return };
+        if spills.is_empty() {
+            return;
+        }
+        let total: usize = spills.iter().map(|s| s.1.len()).sum();
+        let Some((upload, at)) = self.upload_buffer(Pool::FedHeap, total as u64) else {
+            fail(format_args!("no upload memory for the fed heap's held-back blocks ({total} bytes)"));
+        };
+        let mut offset = 0usize;
+        for (_, bytes) in &spills {
+            // SAFETY: the mapped upload buffer of `total` bytes.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), at.add(offset), bytes.len()) };
+            offset += bytes.len();
+        }
+        self.graphics_send(crate::queues::SEND_READBACK, |_| true);
+        let Some((lease, list)) = self.small_list() else {
+            fail(format_args!("no host list for the fed heap's held-back blocks"));
+        };
+        crate::cardzones::layer(&list, true, "layer: the fed heap's held-back blocks");
+        // SAFETY: the list's last submission finished; live buffers (the
+        // upload is retired behind this submission, the target lives for the run).
+        let sent = unsafe {
+            (|| -> windows::core::Result<()> {
+                let mut offset = 0u64;
+                for (to, bytes) in &spills {
+                    list.CopyBufferRegion(&target, *to, &upload, offset, bytes.len() as u64);
+                    offset += bytes.len() as u64;
+                }
+                crate::cardzones::layer_close(&list);
+                crate::submitzones::host(|| -> windows::core::Result<()> {
+                    list.Close()?;
+                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                    Ok(())
+                })
+            })()
+        };
+        if let Err(e) = sent {
+            fail(format_args!("the fed heap's held-back blocks could not be sent ({e})"));
+        }
+        self.card_sent(crate::queues::GRAPHICS);
+        retire(upload);
+        keep_small(number, (lease, list), Vec::new());
+        crate::heapfeed::spills_sent(spills.len(), total);
     }
 
     fn small_send(&self, number: u64) {
@@ -12942,6 +13004,8 @@ impl Host {
         let mut ends: Vec<usize> = Vec::new();
         let mut groups_of: Vec<usize> = Vec::with_capacity(runs.len());
         let any_waits = PLANNED.with(|p| p.borrow().values().any(|v| matches!(v, Planned::Wait(..))));
+        let guard = crate::heapfeed::guard_on();
+        let mut fed_asks: Vec<(u64, u64)> = Vec::new();
         for (i, list) in runs.iter().enumerate() {
             crate::submitzones::to(crate::submitzones::Place::Steps);
             // Fills of this list to be done on the CPU once the flights
@@ -12970,6 +13034,9 @@ impl Host {
                 }
             }
             let had_deferred = list.run_deferred(&mut batch);
+            if guard {
+                list.take_fed_asks(&mut fed_asks);
+            }
             crate::submitzones::to(crate::submitzones::Place::Preludes);
             firsts.push(lists.len());
             let repeat = list.repeat();
@@ -13109,8 +13176,18 @@ impl Host {
         crate::bufobj::check::sweep();
         // The direct feed's blocks (`crate::heapfeed::feeder_flush`): every
         // one announced so far in the card buffer before this submission's
-        // lists go.
-        crate::heapfeed::feeder_flush();
+        // lists go. With its guard, this submission's reads of the fed heap
+        // are marked first, so that no block they read is written behind
+        // their back from here on; the flush writes straight where no
+        // unfinished submission reads, and the rest goes as copies on the
+        // graphics queue behind those that do.
+        if guard {
+            crate::heapfeed::guard_reads(this_submission, &fed_asks);
+        }
+        crate::heapfeed::feeder_flush(this_submission);
+        if guard {
+            self.feed_spill_send(this_submission);
+        }
         // Taken buffers' and buffer objects' bytes
         // (`crate::shadow::owned_sends`): up ahead of everything.
         drop(objects_timer);
@@ -14985,6 +15062,17 @@ impl HostList {
     #[cfg(feature = "diagnostics")]
     pub(crate) fn heap_constants(&self, address: u64, size: u32, pipeline: usize) {
         self.deferred().heap_constants.note(address, size, pipeline);
+    }
+
+    /// With the direct feed's guard: a bind reads `len` bytes at title
+    /// address `address` of the fed heap (0: an extent not known).
+    pub(crate) fn fed_ask(&self, address: u64, len: u64) {
+        self.deferred().fed_asks.push((address, len));
+    }
+
+    /// The fed heap's ranges the list's binds read, taken.
+    fn take_fed_asks(&self, into: &mut Vec<(u64, u64)>) {
+        into.append(&mut self.deferred().fed_asks);
     }
 
     /// Diagnostics, with the fed heap's check: a bind reads `len` bytes at

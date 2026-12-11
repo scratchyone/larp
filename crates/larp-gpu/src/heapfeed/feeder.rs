@@ -74,6 +74,14 @@ pub(super) struct Feeder {
     /// partition `w % PARTS`'s lock.
     mirror: usize,
     delta: super::Delta,
+    /// Blocks the guard held back from the feeder (`super::writable`): the
+    /// next flush writes or spills them.
+    held: Box<[AtomicU64]>,
+    /// The guard's test for the block at a title address, and the flush's
+    /// way with a held-back piece (`super::writable`, `super::spill`; a test
+    /// passes its own).
+    writable: fn(usize) -> bool,
+    spill: fn(usize, usize),
 }
 
 // SAFETY: `mirror` is a leaked allocation of the heap's length, each block of
@@ -98,6 +106,10 @@ pub(super) fn start(hs: usize, he: usize, base: usize) {
         f.seen = Some((0..f.dirty.len()).map(|_| AtomicU64::new(0)).collect());
     }
     f.delta = super::delta_mode();
+    if super::guard_on() {
+        f.writable = super::writable;
+        f.spill = super::spill;
+    }
     if f.delta != super::Delta::Off {
         let mut m = vec![0u8; he - hs].into_boxed_slice();
         take(hs, m.as_mut_ptr(), he - hs);
@@ -132,6 +144,9 @@ impl Feeder {
             seen: None,
             mirror: 0,
             delta: super::Delta::Off,
+            held: (0..(he - hs).div_ceil(1 << SHIFT).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
+            writable: |_| true,
+            spill: |_, _| {},
         }
     }
 
@@ -161,20 +176,57 @@ impl Feeder {
 
     /// Partition `p`'s marked blocks written; its lock held by the caller.
     /// Whether it found any.
-    fn pass_locked(&self, p: usize) -> bool {
+    fn pass_locked(&self, p: usize, flushing: bool) -> bool {
         let mut any = false;
         let mut w = p;
         while w < self.dirty.len() {
-            if self.dirty[w].load(Ordering::Relaxed) != 0 {
+            let held = flushing && self.held[w].load(Ordering::Relaxed) != 0;
+            if self.dirty[w].load(Ordering::Relaxed) != 0 || held {
                 let mut bits = self.dirty[w].swap(0, Ordering::SeqCst);
                 if bits != 0 {
                     self.pending.fetch_sub(1, Ordering::SeqCst);
+                    any = true;
+                }
+                if held {
+                    bits |= self.held[w].swap(0, Ordering::SeqCst);
                     any = true;
                 }
                 // Held over the cut and the writes, as an announcement held
                 // it before ([`super::CARDS_OWN`]).
                 let own = self.cards.read().unwrap_or_else(|e| e.into_inner());
                 let (mut wrote, mut cut) = (0u64, 0u64);
+                // The guard: the blocks that may not be written straight
+                // now. The feeder holds them back for the flush; the flush
+                // spills them (their bytes now, copied ahead of its lists).
+                let mut kept_back = 0u64;
+                let mut b0 = bits;
+                while b0 != 0 {
+                    let i = b0.trailing_zeros() as usize;
+                    b0 &= b0 - 1;
+                    let at = (self.hs + ((w * 64 + i) << SHIFT)).min(self.he);
+                    if !(self.writable)(at) {
+                        kept_back |= 1 << i;
+                    }
+                }
+                if kept_back != 0 {
+                    bits &= !kept_back;
+                    if flushing {
+                        let mut k = kept_back;
+                        while k != 0 {
+                            let lo = k.trailing_zeros() as usize;
+                            let run = (k >> lo).trailing_ones() as usize;
+                            k &= if run == 64 { 0 } else { !(((1u64 << run) - 1) << lo) };
+                            let a = (self.hs + ((w * 64 + lo) << SHIFT)).min(self.he);
+                            let b = (self.hs + ((w * 64 + lo + run) << SHIFT)).min(self.he);
+                            for (x, y) in outside(a, b, &own) {
+                                (self.spill)(x, y);
+                            }
+                        }
+                    } else {
+                        self.held[w].fetch_or(kept_back, Ordering::SeqCst);
+                        count(super::GUARD + 3, u64::from(kept_back.count_ones()));
+                    }
+                }
                 while bits != 0 {
                     let lo = bits.trailing_zeros() as usize;
                     let run = (bits >> lo).trailing_ones() as usize;
@@ -327,11 +379,11 @@ impl Feeder {
         self.dirty.len()
     }
 
-    fn sweep(&self) -> bool {
+    fn sweep(&self, flushing: bool) -> bool {
         let mut any = false;
         for (p, lock) in self.locks.iter().enumerate() {
             let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-            any |= self.pass_locked(p);
+            any |= self.pass_locked(p, flushing);
         }
         any
     }
@@ -340,7 +392,7 @@ impl Feeder {
         loop {
             if self.pending.load(Ordering::SeqCst) > 0 {
                 let busy = std::time::Instant::now();
-                self.sweep();
+                self.sweep(false);
                 count(FEEDER_NS, busy.elapsed().as_nanos() as u64);
                 continue;
             }
@@ -360,15 +412,12 @@ impl Feeder {
     /// it only waits for writes under way (each partition's lock taken once).
     pub(super) fn flush(&self) {
         let waited = std::time::Instant::now();
-        let backlog = self.pending.load(Ordering::SeqCst);
         count(FLUSHES, 1);
-        if backlog <= 0 {
-            for lock in &self.locks {
-                drop(lock.lock().unwrap_or_else(|e| e.into_inner()));
-            }
-        } else {
+        // Every partition passed under its lock (writes under way waited
+        // out), the blocks held back by the guard with the marked ones.
+        if self.sweep(true) {
             count(FLUSHES + 1, 1);
-            while self.sweep() {}
+            while self.sweep(true) {}
         }
         count(FLUSH_NS, waited.elapsed().as_nanos() as u64);
     }
@@ -404,7 +453,7 @@ mod tests {
                 let (f, stop) = (&f, &stop);
                 s.spawn(move || {
                     while !stop.load(Ordering::Relaxed) {
-                        f.sweep();
+                        f.sweep(false);
                         std::thread::yield_now();
                     }
                 });
@@ -513,7 +562,7 @@ mod tests {
                         let (a, b) = if (n + t) % 2 == 0 { (hs, hs + len) } else { (hs + 128, hs + len - 8) };
                         f.mark(a, b);
                         if t < 2 {
-                            f.sweep();
+                            f.sweep(false);
                         }
                         n += 1;
                     }
@@ -542,4 +591,63 @@ mod tests {
             stop.store(true, Ordering::Relaxed);
         });
     }
+
+    /// The guard (the hazard of reusing ring memory early): a block that a
+    /// submission still in flight reads is never written straight. The
+    /// title has refilled it for a later frame; the feeder holds it back,
+    /// the flush spills it (its bytes then, for a copy ordered behind the
+    /// reader) and leaves the card's bytes alone; once the reader has
+    /// finished, a new announcement of it is written straight. Without the
+    /// guard the feeder wrote the new bytes under the reader at once.
+    #[test]
+    fn a_block_an_unfinished_submission_reads_is_not_written_under_it() {
+        static READER_DONE: AtomicBool = AtomicBool::new(false);
+        static SPILLED: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+        let len = 2 * 64 * 256;
+        let title = atomics(len, |_| 1);
+        let card = atomics(len, |_| 1);
+        let hs = title.as_ptr() as usize;
+        let mut f = Feeder::new(hs, hs + len, card.as_ptr() as usize, cards(Vec::new()));
+        // Segment: the first 64 blocks, read by submission 7 (unfinished).
+        let reader_block = hs + 3 * 256;
+        f.writable = |at| READER_DONE.load(Ordering::SeqCst) || !in_first_segment(at);
+        f.spill = |x, y| SPILLED.lock().unwrap().push((x, y));
+        fn in_first_segment(at: usize) -> bool {
+            FIRST.with(|v| {
+                let (a, b) = *v.borrow();
+                at >= a && at < b
+            })
+        }
+        thread_local! { static FIRST: std::cell::RefCell<(usize, usize)> = const { std::cell::RefCell::new((0, 0)) }; }
+        FIRST.with(|v| *v.borrow_mut() = (hs, hs + 64 * 256));
+        // The title refills the block (and one outside the busy segment).
+        for i in 3 * 256..4 * 256 {
+            title[i].store(2, Ordering::Relaxed);
+        }
+        for i in 70 * 256..71 * 256 {
+            title[i].store(3, Ordering::Relaxed);
+        }
+        f.mark(reader_block, reader_block + 256);
+        f.mark(hs + 70 * 256, hs + 71 * 256);
+        // The feeder's pass: the free block goes, the busy one is held.
+        f.sweep(false);
+        assert_eq!(card[70 * 256].load(Ordering::Relaxed), 3, "a block no reader holds is written straight");
+        assert_eq!(card[3 * 256].load(Ordering::Relaxed), 1, "written under a submission still reading it");
+        assert_eq!(f.held[0].load(Ordering::Relaxed), 1 << 3);
+        // The flush: the busy block is spilled, not written.
+        f.flush();
+        assert_eq!(card[3 * 256].load(Ordering::Relaxed), 1, "the flush wrote under a submission still reading it");
+        assert_eq!(*SPILLED.lock().unwrap(), vec![(reader_block, reader_block + 256)]);
+        assert!(f.held.iter().all(|h| h.load(Ordering::Relaxed) == 0));
+        // The reader finished: the next announcement is written straight.
+        READER_DONE.store(true, Ordering::SeqCst);
+        for i in 3 * 256..4 * 256 {
+            title[i].store(4, Ordering::Relaxed);
+        }
+        f.mark(reader_block, reader_block + 256);
+        f.flush();
+        assert_eq!(card[3 * 256].load(Ordering::Relaxed), 4);
+        assert_eq!(SPILLED.lock().unwrap().len(), 1);
+    }
+
 }

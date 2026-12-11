@@ -1953,6 +1953,9 @@ impl Shadow {
             if crate::heapfeed::check_on() {
                 list.fed_read(address, len, ask);
             }
+            if crate::heapfeed::guard_on() {
+                list.fed_ask(address, if asked == 0 { 0 } else { len });
+            }
             return first;
         }
         #[cfg(feature = "diagnostics")]
