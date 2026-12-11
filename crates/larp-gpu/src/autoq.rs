@@ -47,7 +47,7 @@ const KEEP: usize = 32;
 
 /// The card's idle microseconds and the upscaler's evaluations since the
 /// start (`crate::drsdiag`'s per-side card time).
-pub(crate) fn totals() -> (u64, u64) {
+pub fn totals() -> (u64, u64) {
     (crate::host::card_idle_total_us(), UPSCALED.load(Relaxed))
 }
 
