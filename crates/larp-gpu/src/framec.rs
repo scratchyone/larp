@@ -475,14 +475,39 @@ impl<T> Hooked<T> {
     }
 }
 
+impl<T> Hooked<T> {
+    /// The list without recording what is held first: for commands that are
+    /// no work and order nothing (markers, timestamps), which may go ahead of
+    /// held dispatches.
+    pub(crate) fn unhooked(&self) -> &T {
+        &self.raw
+    }
+}
+
 impl<T> std::ops::Deref for Hooked<T> {
     type Target = T;
     #[inline]
+    #[track_caller]
     fn deref(&self) -> &T {
-        if let Some(s) = &self.sched {
+        if let Some(s) = &self.sched
+            && s.holds.load(Ordering::Relaxed)
+        {
+            note_command(std::panic::Location::caller());
             s.flush(Why::Command);
         }
         &self.raw
+    }
+}
+
+/// Windows recorded because of another command on the list, by the place in
+/// the layer that recorded it, since the last report.
+static COMMANDS: Mutex<Vec<(&'static std::panic::Location<'static>, u64)>> = Mutex::new(Vec::new());
+
+fn note_command(at: &'static std::panic::Location<'static>) {
+    let mut c = COMMANDS.lock().unwrap_or_else(|e| e.into_inner());
+    match c.iter_mut().find(|e| std::ptr::eq(e.0, at)) {
+        Some(e) => e.1 += 1,
+        None => c.push((at, 1)),
     }
 }
 
@@ -545,6 +570,14 @@ fn publish(counts: &mut Counts, why: &mut [u64; 4]) {
         ENDED.iter().enumerate().map(|(i, n)| (i, n.swap(0, Ordering::Relaxed))).filter(|e| e.1 > 0).collect();
     let shadow = std::mem::take(&mut *SHADOW.lock().unwrap_or_else(|e| e.into_inner()));
     tracing::info!("{}", ends_report(&ended, &shadow, secs.as_secs_f64()));
+    let mut commands = std::mem::take(&mut *COMMANDS.lock().unwrap_or_else(|e| e.into_inner()));
+    commands.sort_by_key(|e| std::cmp::Reverse(e.1));
+    let at: Vec<String> = commands
+        .iter()
+        .take(8)
+        .map(|(l, n)| format!("{}:{} {:.0}", l.file().rsplit(['/', '\\']).next().unwrap_or(""), l.line(), *n as f64 / secs.as_secs_f64()))
+        .collect();
+    tracing::info!("framec sched commands that ended windows, per second, by where the layer recorded them: {}", at.join(", "));
 }
 
 /// The census line: counts per second.

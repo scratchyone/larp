@@ -14415,7 +14415,7 @@ impl HostList {
             let at = self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32;
             if let Some((heap, _)) = self.stamps() && at < STAMPS - 1 {
                 // SAFETY: an open list and our query heap.
-                unsafe { self.list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
+                unsafe { self.list.unhooked().EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
             }
             let what = what();
             crate::capture::op(std::ptr::from_ref(self) as usize, || what.clone());
@@ -14458,13 +14458,13 @@ impl HostList {
             stack[n] = 0;
             // SAFETY: an open list; the marker is copied when recorded.
             unsafe {
-                self.list.SetMarker(UNICODE, Some(stack.as_ptr().cast()), 2 * (n + 1) as u32)
+                self.list.unhooked().SetMarker(UNICODE, Some(stack.as_ptr().cast()), 2 * (n + 1) as u32)
             };
         } else {
             let text: Vec<u16> = what.encode_utf16().chain([0]).collect();
             // SAFETY: an open list; the marker is copied when recorded.
             unsafe {
-                self.list.SetMarker(UNICODE, Some(text.as_ptr().cast()), 2 * text.len() as u32)
+                self.list.unhooked().SetMarker(UNICODE, Some(text.as_ptr().cast()), 2 * text.len() as u32)
             };
         }
         self.notes
@@ -14484,7 +14484,7 @@ impl HostList {
                 let at = _notes.len() as u32;
                 if let Some((heap, _)) = self.stamps() && at < STAMPS - 1 {
                     // SAFETY: an open list and our query heap.
-                    unsafe { self.list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
+                    unsafe { self.list.unhooked().EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
                 }
             }
             std::borrow::Cow::Owned(format!("pix: {name}"))
@@ -14494,7 +14494,7 @@ impl HostList {
         crate::pix::with_utf16_nul(&text, |wide| {
             // SAFETY: an open host list; the runtime copies the UTF-16LE buffer on record.
             unsafe {
-                self.list.SetMarker(
+                self.list.unhooked().SetMarker(
                     crate::pix::METADATA_UNICODE,
                     Some(wide.as_ptr().cast()),
                     (wide.len() * 2) as u32,
@@ -14511,7 +14511,7 @@ impl HostList {
         crate::pix::with_utf16_nul(name, |wide| {
             // SAFETY: an open host list; the runtime copies the UTF-16LE buffer on record.
             unsafe {
-                self.list.BeginEvent(
+                self.list.unhooked().BeginEvent(
                     crate::pix::METADATA_UNICODE,
                     Some(wide.as_ptr().cast()),
                     (wide.len() * 2) as u32,

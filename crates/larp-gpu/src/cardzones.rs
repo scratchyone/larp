@@ -316,7 +316,7 @@ fn mark_info(
     let scope = SCOPE.get();
     let key = (what ^ scope.map_or(0, |s| (s.as_ptr() as u64).rotate_left(32))) | 1;
     if list.zones.key.load(Ordering::Relaxed) != key {
-        marked(&list.list, &list.zones, key, scope, name(), info);
+        marked(list.list.unhooked(), &list.zones, key, scope, name(), info);
     }
     if list.zones.capturing.load(Ordering::Relaxed) {
         list.zones.calls.fetch_add(1, Ordering::Relaxed);
