@@ -396,7 +396,7 @@ impl<N, T: Clone + PartialEq, X> Window<N, T, X> {
             while let Some(t) = moves.next_if(|t| t.0 == level) {
                 textures.push(t.1);
             }
-            let barrier = !textures.is_empty() || merged && (at_level.is_some() || level > 0);
+            let barrier = !textures.is_empty() || (merged && (at_level.is_some() || level > 0));
             levels.push(Level { barrier, textures, nodes: Vec::new() });
             *at_level = Some(level);
         };
