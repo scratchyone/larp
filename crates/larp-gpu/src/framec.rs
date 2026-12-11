@@ -28,7 +28,7 @@
 //! are counted (`rewritten`): that the GPU does not see them is the design's
 //! claim above, and the count says how often it is relied on.
 
-use crate::barriers::{Global, Transition};
+use crate::barriers::{Global, HeldTexture};
 use crate::render_graph::Access;
 use crate::render_graph::sched::{Counts, LevelSink, Window};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -254,8 +254,8 @@ struct Plain<'a> {
     real: &'a mut Real,
 }
 
-impl LevelSink<Node, Global, Transition> for Plain<'_> {
-    fn barrier(&mut self, barriers: &[Global], textures: &[Transition]) {
+impl LevelSink<Node, Global, HeldTexture> for Plain<'_> {
+    fn barrier(&mut self, barriers: &[Global], textures: &[HeldTexture]) {
         crate::barriers::record_transitions_raw(self.list7, barriers, textures);
     }
 
@@ -391,7 +391,7 @@ static SHADOW: Mutex<Counts> = Mutex::new(Counts {
 });
 
 struct Inner {
-    window: Window<Node, Global, Transition>,
+    window: Window<Node, Global, HeldTexture>,
     /// The same dispatches in a window that also takes in the title barrier
     /// calls the real one may not (texture barriers and the rest of
     /// `crate::barriers::NOT_OWABLE`), as one barrier each: what admitting
@@ -462,7 +462,7 @@ impl Sched {
     /// `textures` (`crate::barriers::Owe::Transitions`): taken in (true), or
     /// not, with nothing held (false: recorded as any other call, after
     /// [`Sched::end`]).
-    pub(crate) fn transition(&self, globals: &[Global], textures: Vec<(crate::render_graph::Span, Transition)>) -> bool {
+    pub(crate) fn transition(&self, globals: &[Global], textures: Vec<(crate::render_graph::Span, HeldTexture)>) -> bool {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if inner.window.is_empty() {
             return false;

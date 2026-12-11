@@ -1640,13 +1640,13 @@ pub(crate) enum Owe<'a> {
     /// barriers, and each texture barrier with the title memory of its
     /// texture. `crate::framec`'s window may take it in (`Some`: nothing to
     /// record now); `None`: it is recorded as any other call is.
-    Transitions(&'a [Global], Vec<((u64, u64), Transition)>),
+    Transitions(&'a [Global], Vec<((u64, u64), HeldTexture)>),
 }
 
 /// A title texture barrier held in a `crate::framec` window
 /// (`crate::render_graph::sched::Window::transition`), with the host
 /// texture it borrows.
-pub(crate) struct Transition {
+pub(crate) struct HeldTexture {
     texture: Texture,
     _copy: std::sync::Arc<crate::resource::HostTexture>,
 }
@@ -1694,7 +1694,7 @@ fn transitions_owable(read: &Read, is_compute: bool) -> Option<Vec<Global>> {
 
 /// A `crate::framec` window's barrier call: the global barriers `globals`
 /// (collapsed as a title call's are) and the texture barriers `transitions`.
-pub(crate) fn record_transitions_raw(list7: &ID3D12GraphicsCommandList7, globals: &[Global], transitions: &[Transition]) {
+pub(crate) fn record_transitions_raw(list7: &ID3D12GraphicsCommandList7, globals: &[Global], transitions: &[HeldTexture]) {
     let mut globals = globals.to_vec();
     if crate::perf_flags::opt_barriers() {
         collapse_globals(&mut globals);
@@ -1859,7 +1859,7 @@ pub(crate) fn title_groups(
                     .zip(&read.says)
                     .zip(&read.spans)
                     .filter_map(|((t, &(at, _)), span)| {
-                        Some((span.as_ref().copied()?, Transition { texture: *t, _copy: read.copies[at].clone() }))
+                        Some((span.as_ref().copied()?, HeldTexture { texture: *t, _copy: read.copies[at].clone() }))
                     })
                     .collect();
                 if owe(Owe::Transitions(&globals, transitions)).is_some() {
