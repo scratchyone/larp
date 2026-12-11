@@ -84,6 +84,15 @@ fn covered() -> Covered {
 /// process has them, but for what `change` changes.
 fn key_with(rows: &[ProofRow], change: impl FnOnce(&mut EpochInputs), container: &[u8]) -> ([u8; 32], EpochState) {
     let covered = covered();
+    key_covered(rows, Some(&covered), change, container)
+}
+
+fn key_covered<'a>(
+    rows: &'a [ProofRow],
+    covered: Option<&'a Covered>,
+    change: impl FnOnce(&mut EpochInputs<'a>),
+    container: &[u8],
+) -> ([u8; 32], EpochState) {
     let mut i = EpochInputs {
         rows,
         epoch: 1,
@@ -91,7 +100,7 @@ fn key_with(rows: &[ProofRow], change: impl FnOnce(&mut EpochInputs), container:
         profile: profile(),
         switches_unset: true,
         diagnostics: false,
-        covered: Some(&covered),
+        covered,
         cache_source: "the shader cache",
     };
     change(&mut i);
@@ -170,11 +179,11 @@ fn another_host_profile_keys_by_the_sources() {
 #[test]
 fn covered_programs_of_another_corpus_or_none_key_by_the_sources() {
     let rows = [row(1, SOURCE)];
-    let (k, state) = key_with(&rows, |i| i.covered = None, PROGRAM);
+    let (k, state) = key_covered(&rows, None, |_| {}, PROGRAM);
     assert_eq!((k, state), (BY_SOURCE, EpochState::NoCovered));
     let other = Covered::new([8; 32], vec![larp_shader::epoch::container_id(PROGRAM)]);
     let covered = covered();
-    let (k, state) = key_with(&rows, |i| i.covered = Some(&other), PROGRAM);
+    let (k, state) = key_covered(&rows, Some(&other), |_| {}, PROGRAM);
     assert_eq!((k, state), (BY_SOURCE, EpochState::NoCovered));
     assert!(covered.contains(PROGRAM) && !covered.contains(UNSEEN));
 }
