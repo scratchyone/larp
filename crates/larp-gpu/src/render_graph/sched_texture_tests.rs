@@ -173,7 +173,7 @@ fn check(program: &[Op], run: &Run) {
         assert_eq!(found.len(), 1, "texture barrier {x:?} recorded {} times: {program:?} -> {out:?}", found.len());
         found[0]
     };
-    let mut last_of: Vec<Option<usize>> = vec![None; 8];
+    let mut last_of: Vec<Option<usize>> = vec![None; 16];
     for (p, op) in program.iter().enumerate() {
         let Op::Textures(_, textures) = op else { continue };
         for &x in textures {
@@ -414,8 +414,12 @@ fn random_programs_with_texture_barriers_keep_hazards_and_layouts() {
                 1 => Op::Dispatch(Access::unknown()),
                 2..=3 => Op::Barrier(rng.below(3) as u32),
                 4..=6 => {
-                    let n = 1 + rng.below(2) as usize;
-                    let textures = (0..n).map(|k| (rng.below(3) as usize, id * 4 + k as u32)).collect();
+                    // One or two textures (a call names a texture once).
+                    let first = rng.below(3) as usize;
+                    let mut textures = vec![(first, id * 4)];
+                    if rng.below(2) == 0 {
+                        textures.push(((first + 1 + rng.below(2) as usize) % 3, id * 4 + 1));
+                    }
                     // Some calls are texture barriers alone that sync nothing.
                     let globals = if rng.below(4) == 0 { Vec::new() } else { vec![100 + rng.below(2) as u32] };
                     Op::Textures(globals, textures)

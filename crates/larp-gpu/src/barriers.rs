@@ -1692,7 +1692,8 @@ fn transitions_owable(read: &Read, is_compute: bool) -> Option<Vec<Global>> {
     Some(globals)
 }
 
-/// A `crate::framec` window's barrier call: the global barriers `globals`
+/// A barrier call of a window of the level scheduler (`crate::framec`), on
+/// the list itself (not through its hook): the global barriers `globals`
 /// (collapsed as a title call's are) and the texture barriers `transitions`.
 pub(crate) fn record_transitions_raw(list7: &ID3D12GraphicsCommandList7, globals: &[Global], transitions: &[HeldTexture]) {
     let mut globals = globals.to_vec();
@@ -1753,18 +1754,6 @@ fn owable(read: &Read) -> bool {
         && read.zeroed.is_empty()
         && !read.kept.is_empty()
         && read.kept.iter().all(|g| g.known() && !g.orders_indirect())
-}
-
-/// Global barriers a window of the level scheduler merged (`crate::framec`),
-/// recorded as one `Barrier` call on the list itself (not through its hook).
-pub(crate) fn record_globals_raw(list7: &ID3D12GraphicsCommandList7, globals: &[Global]) {
-    let mut globals = globals.to_vec();
-    if crate::perf_flags::opt_barriers() {
-        collapse_globals(&mut globals);
-    }
-    if !globals.is_empty() {
-        record(list7, &globals, &[]);
-    }
 }
 
 /// Global barriers the render graph owed, recorded now as one `Barrier`
