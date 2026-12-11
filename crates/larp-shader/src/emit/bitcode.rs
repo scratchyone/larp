@@ -10,7 +10,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 
 pub mod opt;
 mod pairs;
-#[cfg(test)]
+#[allow(dead_code)]
 pub(crate) mod interp;
 #[cfg(test)]
 pub(crate) mod ll;
