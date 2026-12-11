@@ -56,12 +56,15 @@ foreach ($bad in @('C:\larp\cache', 'C:\larp\data')) {
     if ($Dir.TrimEnd('\').ToLower().StartsWith($bad.ToLower())) { throw "-Dir may not be inside $bad" }
 }
 
-$script:seq = [long](Get-Date -UFormat %s) * 10
+$script:seq = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() * 10
 $script:outAt = 0
 function Send([string]$line) {
     $script:seq++
     $text = "$($script:seq) $line"
-    [System.IO.File]::AppendAllText($cmdFile, "$text`n")
+    for ($try = 0; ; $try++) {
+        try { [System.IO.File]::AppendAllText($cmdFile, "$text`n"); break }
+        catch [System.IO.IOException] { if ($try -ge 50) { throw }; Start-Sleep -Milliseconds 20 }
+    }
     Write-Host "> $text"
     return $script:seq
 }
@@ -70,7 +73,7 @@ function Await([long]$n, [int]$timeoutS) {
     $deadline = (Get-Date).AddSeconds($timeoutS)
     while ((Get-Date) -lt $deadline) {
         if (Test-Path $outFile) {
-            $lines = @(Get-Content $outFile)
+            $lines = @(Get-Content $outFile -ErrorAction SilentlyContinue)
             for ($i = $script:outAt; $i -lt $lines.Count; $i++) {
                 if ($lines[$i] -match "^$n (ok|refused|failed) ") {
                     $script:outAt = $i + 1
