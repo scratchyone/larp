@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use larp_pipeline::{Cache, CacheKey, Converter};
 use larp_shader::emit::{HostShader, StaticSampler, UserData};
 use larp_shader::resource::RootIndexedView;
+use larp_shader::epoch::{Covered, EpochInputs, EpochState, epoch_build, epoch_state};
 use larp_shader::{HwStage, RootType};
 
 mod legacy;
@@ -50,7 +51,12 @@ pub(crate) fn counts() -> (u64, u64) {
 /// end of the title's slots there, the clean-up passes, and every
 /// `LARP_` switch a translation reads, `larp_shader::SWITCHES`).
 fn build() -> &'static [u8; 32] {
-    static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
+    &identity().0
+}
+
+/// [`build`], and whether every switch a translation reads is unset.
+fn identity() -> &'static ([u8; 32], bool) {
+    static BUILD: OnceLock<([u8; 32], bool)> = OnceLock::new();
     BUILD.get_or_init(|| {
         let limit = larp_shader::emit::loop_limit();
         if limit != larp_shader::emit::DEFAULT_LOOP_LIMIT {
@@ -86,18 +92,63 @@ fn build() -> &'static [u8; 32] {
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an
         // earlier run of the same executable cached with the switch unset.
+        let mut switches_unset = true;
         for name in larp_shader::SWITCHES {
             hash.update(name.as_bytes());
             hash.update(b"=");
-            if let Some(value) = std::env::var_os(name) {
+            if let Some(value) = larp_core::switch::var_os(name) {
                 hash.update(value.as_encoded_bytes());
+                switches_unset = false;
             }
             hash.update(&[0]);
         }
         // And which clean-up passes ran over the translated code.
         hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
-        *hash.finalize().as_bytes()
+        (*hash.finalize().as_bytes(), switches_unset)
     })
+}
+
+/// Whether this process keys translations by the translator's epoch
+/// (`larp_shader::epoch`), and the programs the census covered.
+fn epoch() -> &'static (EpochState, Option<Covered>) {
+    static EPOCH: OnceLock<(EpochState, Option<Covered>)> = OnceLock::new();
+    EPOCH.get_or_init(|| {
+        let &(_, switches_unset) = identity();
+        let covered = crate::pipeline::manifest::engine_path()
+            .ok()
+            .and_then(|p| std::fs::read(p.with_file_name(COVERED_FILE)).ok())
+            .and_then(|b| Covered::parse(&b));
+        let rows = larp_shader::epoch::proof_rows(larp_shader::epoch::PROOF).unwrap_or_default();
+        let state = epoch_state(&EpochInputs {
+            rows: &rows,
+            epoch: larp_shader::epoch::TRANSLATOR_EPOCH,
+            source: larp_shader::epoch::source_digest(include_str!("shader_cache.rs")),
+            profile: larp_shader::epoch::Profile::current().digest(),
+            switches_unset,
+            diagnostics: cfg!(feature = "diagnostics"),
+            covered: covered.as_ref(),
+            cache_source: include_str!("shader_cache.rs"),
+        });
+        tracing::info!(
+            epoch = larp_shader::epoch::TRANSLATOR_EPOCH,
+            proven = matches!(state, EpochState::Proven(_)),
+            why = ?state,
+            covered = covered.as_ref().map_or(0, Covered::len),
+            profile = ?larp_shader::epoch::Profile::current(),
+            "shader cache: translator epoch"
+        );
+        (state, covered)
+    })
+}
+
+/// The census's covered programs, beside the engine (`larp_shader::epoch::Covered`).
+const COVERED_FILE: &str = "census-covered.bin";
+
+/// The build key of `container`'s translation: the epoch's for a program a
+/// recorded census covered with this source and profile, else [`build`].
+fn build_for(container: &[u8]) -> &'static [u8; 32] {
+    let (state, covered) = epoch();
+    epoch_build(state, covered.as_ref(), build(), container)
 }
 
 /// The translation of a console shader container, from the cache when
@@ -140,7 +191,7 @@ pub(crate) fn has_current_cached(container: &[u8], quad: bool) -> bool {
     has_current_cached_in(
         cache,
         id,
-        build(),
+        build_for(container),
         larp_shader::emit::host_uses_wave32(),
         larp_shader::emit::differs_by_diagnostics(container),
         &larp_shader::emit::rules_for(container),
@@ -288,7 +339,7 @@ fn translation(
         Some(cache) => cached(
             cache,
             id,
-            build(),
+            build_for(container),
             larp_shader::emit::host_uses_wave32(),
             larp_shader::emit::differs_by_diagnostics(container),
             &larp_shader::emit::rules_for(container),

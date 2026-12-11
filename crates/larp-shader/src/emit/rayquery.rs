@@ -684,7 +684,7 @@ mod tests {
         #[cfg(windows)]
         {
             let explicit = validator::Validator::default_path();
-            if explicit.is_some() || std::env::var_os("LARP_DXIL").is_some() {
+            if explicit.is_some() || larp_core::switch::var_os("LARP_DXIL").is_some() {
                 let mut val = validator::Validator::load(explicit.as_deref())
                     .expect("Windows SDK / LARP_DXIL dxil.dll validator should load");
                 val.validate(&mut shader.dxil)
@@ -760,7 +760,7 @@ mod tests {
             #[cfg(windows)]
             {
                 let explicit = validator::Validator::default_path();
-                if explicit.is_some() || std::env::var_os("LARP_DXIL").is_some() {
+                if explicit.is_some() || larp_core::switch::var_os("LARP_DXIL").is_some() {
                     let mut val = validator::Validator::load(explicit.as_deref())
                         .expect("Windows SDK / LARP_DXIL dxil.dll validator should load");
                     val.validate(&mut container)

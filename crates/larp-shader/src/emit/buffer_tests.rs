@@ -1785,7 +1785,7 @@ mod gpu {
     /// `LARP_TEST_GBV` is set: then an error if either cannot be turned on or the device has no
     /// info queue (no debug layer on it), rather than a device without them.
     fn checked_device(warp: bool) -> Result<Host, String> {
-        let gbv = std::env::var_os("LARP_TEST_GBV").is_some();
+        let gbv = larp_core::switch::var_os("LARP_TEST_GBV").is_some();
         if gbv {
             // SAFETY: a plain D3D12 call with a valid out pointer, before any device is made.
             unsafe {
@@ -1971,7 +1971,7 @@ mod gpu {
     /// console's wave size.
     #[test]
     fn lanes_that_skipped_a_region_store_through_the_descriptor_it_loaded() {
-        let gbv = std::env::var_os("LARP_TEST_GBV").is_some();
+        let gbv = larp_core::switch::var_os("LARP_TEST_GBV").is_some();
         const VCC_LO: u32 = 106;
         const EXEC_LO: u32 = 126;
         let body = [

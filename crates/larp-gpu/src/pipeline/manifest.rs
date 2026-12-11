@@ -762,7 +762,7 @@ fn engine_hash() -> io::Result<[u8; 32]> {
 }
 
 /// The path of the module this code is linked into.
-fn engine_path() -> io::Result<PathBuf> {
+pub(crate) fn engine_path() -> io::Result<PathBuf> {
     use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::System::LibraryLoader::{
         GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW,

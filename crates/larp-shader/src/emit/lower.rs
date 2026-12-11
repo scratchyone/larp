@@ -2551,7 +2551,7 @@ pub fn host_float_bits() -> u32 {
     }
     static ASKED: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     let bits = *ASKED.get_or_init(|| {
-        std::env::var("LARP_HOST_FLOAT").ok().and_then(|v| {
+        larp_core::switch::var("LARP_HOST_FLOAT").ok().and_then(|v| {
             let s = v.trim();
             if s == "0" || s.eq_ignore_ascii_case("off") {
                 Some(0)
@@ -2590,10 +2590,7 @@ pub fn ieee_mul() -> bool {
     }
     static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ASKED.get_or_init(|| {
-        std::env::var("LARP_IEEE_MUL").is_ok_and(|v| {
-            let s = v.trim();
-            s == "1" || s.eq_ignore_ascii_case("on")
-        })
+        larp_core::switch::on("LARP_IEEE_MUL")
     })
 }
 
@@ -2895,7 +2892,7 @@ pub fn host_uses_hw_f16_rtz() -> bool {
     }
     static ENV: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
     let env = *ENV.get_or_init(|| {
-        std::env::var("LARP_HW_F16_RTZ")
+        larp_core::switch::var("LARP_HW_F16_RTZ")
             .ok()
             .and_then(|v| match v.trim().to_ascii_lowercase().as_str() {
                 "1" | "true" | "yes" | "on" => Some(true),
