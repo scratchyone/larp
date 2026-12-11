@@ -30,6 +30,10 @@ use crate::ir::{Function, Inst, Op, Scalar, V};
 
 /// The most reference instructions one DIR instruction may copy.
 pub const MAX_SLICE: usize = 20_000;
+/// The deepest operand chain one copy follows (the copy recurses: bounded stack use).
+pub const MAX_DEPTH: usize = 1_500;
+/// The most reference instructions one shader may copy in all (bounded translate time).
+pub const MAX_COPIED: usize = 200_000;
 
 pub struct SpliceEnv {
     snap: Snapshot,
@@ -57,6 +61,8 @@ pub struct SpliceEnv {
     /// Reference instructions copied, DIR instructions spliced.
     pub copied_insts: usize,
     pub spliced: usize,
+    /// Current recursion depth of [`Self::copy`].
+    depth: usize,
 }
 
 impl SpliceEnv {
@@ -120,6 +126,7 @@ impl SpliceEnv {
             loops: (Vec::new(), Vec::new()),
             copied_insts: 0,
             spliced: 0,
+            depth: 0,
         }
     }
 
@@ -161,10 +168,17 @@ impl SpliceEnv {
             local.insert(i, mine);
             return Ok(mine);
         }
-        if *budget == 0 {
+        if *budget == 0 || self.depth >= MAX_DEPTH || self.copied_insts >= MAX_COPIED {
             return Err(EmitError::Env("reference slice too long".into()));
         }
         *budget -= 1;
+        self.depth += 1;
+        let r = self.copy_slice(e, i, budget, local);
+        self.depth -= 1;
+        r
+    }
+
+    fn copy_slice(&mut self, e: &mut Emitter<'_, '_>, i: u32, budget: &mut usize, local: &mut HashMap<u32, Val>) -> Result<Val> {
         let InstDef { ty, op } = self.snap.insts[i as usize].clone();
         let mut args = |me: &mut Self, xs: Vec<Val>| -> Result<Vec<Val>> {
             let mut out = Vec::with_capacity(xs.len());
