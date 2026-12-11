@@ -190,6 +190,29 @@ impl Translated {
     }
 }
 
+/// The split of the mesh program `container` for a pipeline whose pixel
+/// stage's code is `pixel`: cut to what that stage reads
+/// (`larp_shader::emit::translate_mesh_split`), or with `None` every output
+/// kept (`larp_shader::emit::split_mesh_program`), which links with any pixel
+/// stage as the uncut mesh program does. (`translate_mesh_split` with no
+/// pixel stage is the split of a pipeline without one: no outputs but the
+/// position's.)
+pub(crate) fn split_record(container: &[u8], pixel: Option<&[u8]>) -> crate::meshsplit::SplitRecord {
+    let split = match pixel {
+        Some(pixel) => larp_shader::emit::translate_mesh_split(container, Some(pixel)),
+        None => larp_shader::emit::split_mesh_program(container).map(|(_, split)| split),
+    };
+    match split {
+        Ok(split) => crate::meshsplit::SplitRecord::Split(crate::meshsplit::SplitCode {
+            vs: split.vs.dxil,
+            cs: split.index_cs.dxil,
+            lanes: split.lanes,
+            max_prims: split.max_prims,
+        }),
+        Err(e) => crate::meshsplit::SplitRecord::Refused(e.to_string()),
+    }
+}
+
 impl Shader {
     /// Raw console DXBC container bytes for this shader.
     pub(crate) fn container(&self) -> &[u8] {
@@ -576,15 +599,7 @@ impl Shader {
                     }
                     None => {
                         let _zone = larp_tracy::zone!("shader translation (mesh vertex split)", "{}", self.hash);
-                        let record = match larp_shader::emit::translate_mesh_split(&self.container, pixel) {
-                            Ok(split) => SplitRecord::Split(crate::meshsplit::SplitCode {
-                                vs: split.vs.dxil,
-                                cs: split.index_cs.dxil,
-                                lanes: split.lanes,
-                                max_prims: split.max_prims,
-                            }),
-                            Err(e) => SplitRecord::Refused(e.to_string()),
-                        };
+                        let record = split_record(&self.container, pixel);
                         if let Some(path) = &path {
                             crate::meshsplit::cache_write(path, &record.encode());
                         }

@@ -5523,8 +5523,9 @@ void main(float4 pos : SV_Position) {
     }
 
     /// Makes, for every case under `LARP_REPLAY_CASES` (a directory of
-    /// `<ms>_<ps>/` with the programs' `.dxil`, `<stage>.host.txt` and
-    /// `case.json`), the mesh pipeline and its split's pipelines as the host
+    /// `<ms>_<ps>/` with the programs' `.dxil`, `<stage>.host.txt`,
+    /// `case.json` and, for the split the host makes (`crate::pipeline::split_record`),
+    /// the title's mesh program `ms.container`), the mesh pipeline and its split's pipelines as the host
     /// makes them (`root_keys_for_stage`, `mesh_pipeline`, `split_pipelines`)
     /// on a device with the debug layer, and writes what each came to with
     /// the debug layer's messages to `LARP_REPLAY_CSV` (default
@@ -5634,14 +5635,30 @@ void main(float4 pos : SV_Position) {
                 row("case", "no ms or ps".to_owned(), Vec::new());
                 continue;
             };
-            let split = match (read("vs.dxil"), read("cs.dxil")) {
+            // The split as the host makes it, from the title's mesh program
+            // when the case has it; else the case's own.
+            let runtime = read("ms.container").map(|c| crate::pipeline::split_record(&c, None));
+            if let Some(record) = &runtime {
+                let same = match record {
+                    crate::meshsplit::SplitRecord::Split(code) => {
+                        format!("vs same as vs.dxil: {}; cs same as cs.dxil: {}", read("vs.dxil").as_ref() == Some(&code.vs), read("cs.dxil").as_ref() == Some(&code.cs))
+                    }
+                    crate::meshsplit::SplitRecord::Refused(why) => format!("refused: {why}"),
+                };
+                row("runtime_split", same, Vec::new());
+            }
+            let split = match runtime {
+                Some(crate::meshsplit::SplitRecord::Split(code)) => Some(code),
+                Some(crate::meshsplit::SplitRecord::Refused(_)) => None,
+                None => match (read("vs.dxil"), read("cs.dxil")) {
                 (Some(vs), Some(cs)) => Some(crate::meshsplit::SplitCode {
                     vs,
                     cs,
                     lanes: field("lanes").and_then(|v| v.parse().ok()).unwrap_or(0),
                     max_prims: field("max_prims").and_then(|v| v.parse().ok()).unwrap_or(0),
                 }),
-                _ => None,
+                    _ => None,
+                },
             };
             let over = larp_shader::emit::mesh_outputs_over_limit(&ms.dxil);
             let mut pixels = vec![("", ps)];

@@ -321,7 +321,7 @@ pub(crate) fn cache_path(kind: &str, program: &[u8; 32], pixel: Option<&[u8; 32]
     h.update(kind.as_bytes());
     h.update(program);
     h.update(pixel.unwrap_or(&[0; 32]));
-    Some(dir.join("mesh-split-v1").join(format!("{}.bin", &h.finalize().to_hex()[..32])))
+    Some(dir.join("mesh-split-v2").join(format!("{}.bin", &h.finalize().to_hex()[..32])))
 }
 
 /// The bytes kept at `path`, if any.
