@@ -1567,6 +1567,12 @@ pub fn feed_watchdog_at(at: usize) {
     make::feed_watchdog_at(at);
 }
 
+/// Runs `f`, a long hold of the title's frame by the layer, with the
+/// title's watchdog fed meanwhile (`make::fed_while`).
+pub(crate) fn fed_while<R>(f: impl FnOnce() -> R) -> R {
+    make::fed_while(f)
+}
+
 /// Whether the title is kept at its menu while its pipelines are made
 /// (`make::holding_input`).
 pub fn holding_input() -> bool {

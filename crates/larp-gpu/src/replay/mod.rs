@@ -396,7 +396,7 @@ pub(crate) fn frame_presented() {
         }
     };
     if reads && capturing() {
-        gate::closed(step);
+        crate::pipeline::fed_while(|| gate::closed(step));
     } else {
         step();
     }

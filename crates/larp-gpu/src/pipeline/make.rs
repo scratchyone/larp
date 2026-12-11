@@ -2172,6 +2172,7 @@ fn feeder() {
                     && (WAITING.load(Ordering::Relaxed) != 0
                         || IN_WAIT.load(Ordering::Relaxed) != 0
                         || AT_PHASES.load(Ordering::Relaxed)
+                        || HELD_BY_LAYER.load(Ordering::Relaxed) != 0
                         || feeds_always())
                 {
                     // SAFETY: the heartbeat of this build of the title
@@ -2742,6 +2743,22 @@ const HOLD_EMPTY: Duration = Duration::from_secs(3);
 /// The title's render phases are built ([`wait_until_all_made`] returned):
 /// its creations from then are in play.
 static PHASES_DONE: AtomicBool = AtomicBool::new(false);
+
+/// How many of the layer's own long holds of the title's frame are under
+/// way ([`fed_while`]).
+static HELD_BY_LAYER: AtomicUsize = AtomicUsize::new(0);
+
+/// Runs `f`, a hold of the title's frame by the layer itself (a replay
+/// capture's window and golden oracle read the whole card), with the
+/// title's watchdog fed meanwhile ([`feeder`]): a hold past its limit
+/// is taken for a hung title, which then crashes itself.
+pub(crate) fn fed_while<R>(f: impl FnOnce() -> R) -> R {
+    feeder();
+    HELD_BY_LAYER.fetch_add(1, Ordering::Relaxed);
+    let r = f();
+    HELD_BY_LAYER.fetch_sub(1, Ordering::Relaxed);
+    r
+}
 
 /// Whether the title stands in [`wait_until_all_made`] (its watchdog is
 /// fed meanwhile, [`feeder`]).
