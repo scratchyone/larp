@@ -442,6 +442,9 @@ fn env_values(s: &Setting) -> String {
         Target::FirstPerson => format!("{}, or 0 or 1", names()),
         Target::NvapiCvv => "on, off, 1, 0, true, false, yes, no".to_owned(),
         Target::Language => format!("auto, system, {}", names()),
+        Target::AutoQuality => "on, off, 1, 0, true, false, yes, no".to_owned(),
+        Target::AutoQualityTarget => format!("{}, cap, 0, or a frame rate from 15 to 240", names()),
+        Target::Preset => format!("{}, or its number (0 custom)", names()),
     }
 }
 
