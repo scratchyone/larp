@@ -107,7 +107,9 @@ fn one(boot: &std::path::Path, out: &std::path::Path, name: &str, c: &[u8], pack
     };
     let rep = validate(&e, policy);
     let diff = rep.diff.as_ref().map(|d| clean(&format!("{d:?}"))).unwrap_or_default();
-    let ship = matches!(rep.verdict, Verdict::Proven) || (policy.ship_tested && matches!(rep.verdict, Verdict::Tested { .. }));
+    // Tested ships only on a differential where every run finished and agreed.
+    let ran_same = matches!(rep.diff, Some(larp_shader::emit::bitcode::check_bridge::Diff::Same { .. }));
+    let ship = matches!(rep.verdict, Verdict::Proven) || (policy.ship_tested && matches!(rep.verdict, Verdict::Tested { .. }) && ran_same);
     if ship {
         std::fs::write(out.join(format!("{name}.dxil")), &k.shader.dxil).unwrap();
     }
