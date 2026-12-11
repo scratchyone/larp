@@ -140,6 +140,45 @@ pub(crate) fn stale() {
     STALE.fetch_add(1, Ordering::Relaxed);
 }
 
+thread_local! {
+    /// The draw.rs line that last made a dispatch's access unknown
+    /// ([`unknown_at`]; 0: a record read otherwise by the bind, `stale`).
+    static UNKNOWN_AT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// An unknown access, noting the line of `crate::draw::State::dispatch_access`
+/// that found it so ([`unknown_lines`]).
+pub(crate) fn unknown_at(line: u32) -> Access {
+    UNKNOWN_AT.set(line);
+    Access::unknown()
+}
+
+/// Held dispatches with an unknown access, by the line that made it so,
+/// since the last report.
+static UNKNOWN_LINES: Mutex<Vec<(u32, u64)>> = Mutex::new(Vec::new());
+
+fn note_unknown() {
+    let line = UNKNOWN_AT.get();
+    let mut u = UNKNOWN_LINES.lock().unwrap_or_else(|e| e.into_inner());
+    match u.iter_mut().find(|e| e.0 == line) {
+        Some(e) => e.1 += 1,
+        None => u.push((line, 1)),
+    }
+}
+
+/// The counts of the shadow that also takes unknown accesses as empty.
+static SHADOW_KNOWN: Mutex<Counts> = Mutex::new(Counts {
+    windows: 0,
+    dispatches: 0,
+    unknown: 0,
+    absorbed: 0,
+    recorded: 0,
+    levels: 0,
+    moved: 0,
+    switches_title: 0,
+    switches: 0,
+});
+
 /// Past this many held dispatches, the window is recorded.
 const MOST_HELD: usize = 4096;
 
@@ -335,6 +374,9 @@ struct Inner {
     /// `crate::barriers::NOT_OWABLE`), as one barrier each: what admitting
     /// them would give at most. Counted only, never recorded.
     shadow: Window<(), ()>,
+    /// As `shadow`, with every unknown access taken as empty: what resolving
+    /// all of them would give at most (an upper bound, not exact).
+    known: Window<(), ()>,
     watch: Watch,
     real: Real,
     counts: Counts,
@@ -361,7 +403,7 @@ impl Sched {
             list: list.clone(),
             list7: list7.clone(),
             holds: AtomicBool::new(false),
-            inner: Mutex::new(Inner { window: Window::default(), shadow: Window::default(), watch: Watch::default(), real: Real::default(), counts: Counts::default(), why: [0; 4] }),
+            inner: Mutex::new(Inner { window: Window::default(), shadow: Window::default(), known: Window::default(), watch: Watch::default(), real: Real::default(), counts: Counts::default(), why: [0; 4] }),
         })
     }
 
@@ -372,6 +414,12 @@ impl Sched {
         inner.watch.add(records);
         inner.window.dispatch(access, group, node);
         inner.shadow.dispatch(access, group, ());
+        if access.unknown {
+            note_unknown();
+            inner.known.dispatch(&Access::default(), group, ());
+        } else {
+            inner.known.dispatch(access, group, ());
+        }
         self.holds.store(true, Ordering::Relaxed);
         if inner.window.len() >= MOST_HELD {
             self.record(&mut inner, Why::Full);
@@ -383,6 +431,7 @@ impl Sched {
     pub(crate) fn barrier(&self, globals: &[Global]) -> Option<Vec<Global>> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let _ = inner.shadow.barrier(&[()]);
+        let _ = inner.known.barrier(&[()]);
         inner.window.barrier(globals)
     }
 
@@ -398,6 +447,7 @@ impl Sched {
         match end {
             End::Barrier(_) => {
                 let _ = inner.shadow.barrier(&[()]);
+                let _ = inner.known.barrier(&[()]);
             }
             _ => take_shadow(&mut inner),
         }
@@ -451,11 +501,14 @@ impl Sched {
 }
 
 fn take_shadow(inner: &mut Inner) {
-    if inner.shadow.is_empty() {
-        return;
+    if !inner.shadow.is_empty() {
+        let s = inner.shadow.take();
+        SHADOW.lock().unwrap_or_else(|e| e.into_inner()).add(&s.counts);
     }
-    let s = inner.shadow.take();
-    SHADOW.lock().unwrap_or_else(|e| e.into_inner()).add(&s.counts);
+    if !inner.known.is_empty() {
+        let s = inner.known.take();
+        SHADOW_KNOWN.lock().unwrap_or_else(|e| e.into_inner()).add(&s.counts);
+    }
 }
 
 /// A host list's command list, through which every recording first records
@@ -578,6 +631,10 @@ fn publish(counts: &mut Counts, why: &mut [u64; 4]) {
         .map(|(l, n)| format!("{}:{} {:.0}", l.file().rsplit(['/', '\\']).next().unwrap_or(""), l.line(), *n as f64 / secs.as_secs_f64()))
         .collect();
     tracing::info!("framec sched commands that ended windows, per second, by where the layer recorded them: {}", at.join(", "));
+    let known = std::mem::take(&mut *SHADOW_KNOWN.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut lines = std::mem::take(&mut *UNKNOWN_LINES.lock().unwrap_or_else(|e| e.into_inner()));
+    lines.sort_by_key(|e| std::cmp::Reverse(e.1));
+    tracing::info!("{}", known_report(&known, &lines, secs.as_secs_f64()));
 }
 
 /// The census line: counts per second.
@@ -632,6 +689,28 @@ pub(crate) fn ends_report(ended: &[(usize, u64)], shadow: &Counts, secs: f64) ->
         per(shadow.absorbed),
         per(shadow.recorded),
         per(shadow.absorbed.saturating_sub(shadow.recorded)),
+    )
+}
+
+/// The fourth census line: the shadow that takes in every title barrier
+/// call and takes unknown accesses as empty (an upper bound on what
+/// resolving them would give), and the held dispatches with an unknown
+/// access by the line of `dispatch_access` that found it (0: stale).
+pub(crate) fn known_report(k: &Counts, lines: &[(u32, u64)], secs: f64) -> String {
+    let per = |n: u64| n as f64 / secs.max(1e-9);
+    let width = if k.levels == 0 { 0.0 } else { k.dispatches as f64 / k.levels as f64 };
+    let at: Vec<String> = lines.iter().take(10).map(|&(l, n)| format!("draw.rs:{l} {:.0}", per(n))).collect();
+    format!(
+        "framec sched bound, per second over {secs:.1} s: admitting every title barrier call and taking unknown accesses as \
+         empty (counted only, not exact): {:.0} windows of {:.0} dispatches, {:.0} levels, mean width {width:.2}, barrier \
+         calls {:.0} taken in, {:.0} recorded ({:.0} saved); unknown accesses by where dispatch_access found them: {}",
+        per(k.windows),
+        per(k.dispatches),
+        per(k.levels),
+        per(k.absorbed),
+        per(k.recorded),
+        per(k.absorbed.saturating_sub(k.recorded)),
+        if at.is_empty() { "none".to_owned() } else { at.join(", ") },
     )
 }
 

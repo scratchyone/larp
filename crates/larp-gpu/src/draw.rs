@@ -3752,11 +3752,11 @@ impl State {
                     || stage.shader.hot_reloaded()
                     || t.host.slot_views.iter().any(|v| v.1 == larp_shader::emit::EVERY_ENTRY)
                 {
-                    return Access::unknown();
+                    return crate::framec::unknown_at(line!());
                 }
                 match stage.shader.table_reach() {
                     Ok(reach) => Some(reach),
-                    Err(_) => return Access::unknown(),
+                    Err(_) => return crate::framec::unknown_at(line!()),
                 }
             } else {
                 None
@@ -3770,7 +3770,7 @@ impl State {
                 || stage.heap_structures
                 || plan.tables.iter().any(|tp| !tp.indexed.is_empty())
             {
-                return Access::unknown();
+                return crate::framec::unknown_at(line!());
             }
             let writes = t.stores || t.stores_images;
             let mut unordered = 0;
@@ -3782,25 +3782,25 @@ impl State {
                     (RootType::Descriptor, ResourceType::Srv | ResourceType::Uav | ResourceType::Cbv) => {
                         let rooted = |views: &[(u8, u32)]| views.iter().any(|v| v.0 == u.slot);
                         if !(rooted(&stage.root_cbvs) || rooted(&stage.root_srvs) || rooted(&stage.root_uavs)) {
-                            return Access::unknown();
+                            return crate::framec::unknown_at(line!());
                         }
                     }
                     // The entries the code reads, below.
                     (RootType::Table, ResourceType::Srv | ResourceType::Uav | ResourceType::Cbv) if reach.is_some() => {}
                     (RootType::Table, kind @ (ResourceType::Srv | ResourceType::Uav | ResourceType::Cbv)) => {
                         let Some(&Root::Table(table)) = roots.get(usize::from(u.slot)) else {
-                            return Access::unknown();
+                            return crate::framec::unknown_at(line!());
                         };
                         let Some(view) = crate::framec::noted_view(table + u64::from(u.table_offset_dwords) * 4) else {
-                            return Access::unknown();
+                            return crate::framec::unknown_at(line!());
                         };
                         let uav = kind == ResourceType::Uav;
                         unordered += usize::from(uav);
                         if !view_spans(&view, uav && writes, &mut a) {
-                            return Access::unknown();
+                            return crate::framec::unknown_at(line!());
                         }
                     }
-                    _ => return Access::unknown(),
+                    _ => return crate::framec::unknown_at(line!()),
                 }
             }
             if let Some(reach) = reach {
@@ -3808,7 +3808,7 @@ impl State {
                     [&stage.root_cbvs, &stage.root_srvs, &stage.root_uavs].iter().any(|vs| vs.iter().any(|v| v.0 == *slot))
                 };
                 if !reach.roots.iter().all(rooted) {
-                    return Access::unknown();
+                    return crate::framec::unknown_at(line!());
                 }
                 let table = |slot: u8| match roots.get(usize::from(slot)) {
                     Some(&Root::Table(table)) => Some(table),
@@ -3823,7 +3823,7 @@ impl State {
                     &mut a,
                 ) {
                     Some(n) => unordered += n,
-                    None => return Access::unknown(),
+                    None => return crate::framec::unknown_at(line!()),
                 }
             }
             let views = stage.root_cbvs.iter().chain(&stage.root_srvs).map(|v| (v.0, false));
@@ -3834,10 +3834,10 @@ impl State {
                     continue;
                 }
                 if slot >= larp_shader::emit::sites::SLOT_RTAS {
-                    return Access::unknown();
+                    return crate::framec::unknown_at(line!());
                 }
                 let Some(&Root::View(address, size)) = roots.get(usize::from(slot)) else {
-                    return Access::unknown();
+                    return crate::framec::unknown_at(line!());
                 };
                 // No size stored by the setter: all memory from the address.
                 let len = if size == 0 { u64::MAX - address } else { size };
@@ -3850,7 +3850,7 @@ impl State {
                 }
             }
             if writes && unordered == 0 {
-                return Access::unknown();
+                return crate::framec::unknown_at(line!());
             }
         }
         a
@@ -3888,7 +3888,7 @@ impl State {
         // A record the bind read otherwise than the spans did: no spans known.
         if !access.unknown && records.changed(crate::framec::record_words) {
             crate::framec::stale();
-            access = crate::render_graph::Access::unknown();
+            access = crate::framec::unknown_at(0);
         }
         let args = self.sent.had[1]
             .iter()
