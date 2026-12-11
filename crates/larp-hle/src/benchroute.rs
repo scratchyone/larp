@@ -956,6 +956,47 @@ fn ground_z(x: f32, y: f32) -> Step<Option<f32>> {
     ground_below(x, y, 1000.0)
 }
 
+/// From how long into the wait for the spawn's ground, and how far round
+/// it (m), ground is looked for around the spawn as well as under it: some
+/// places never give a ground under them (a probe that finds no ground
+/// surface there; seen at the golf club's spawn and at (1968, 380) on
+/// Shore Drive, 2 of 2 boots each) while the ground a few metres off has
+/// streamed in.
+const GROUND_AROUND_AFTER: Duration = Duration::from_secs(20);
+const GROUND_AROUND: [f32; 3] = [15.0, 30.0, 60.0];
+
+/// The places looked at round (x, y): eight directions at each distance.
+fn around(x: f32, y: f32) -> impl Iterator<Item = (f32, f32)> {
+    GROUND_AROUND.into_iter().flat_map(move |r| {
+        (0..8).map(move |k| {
+            let a = k as f32 * std::f32::consts::FRAC_PI_4;
+            (x + r * a.cos(), y + r * a.sin())
+        })
+    })
+}
+
+/// The ground at the spawn, or (after [`GROUND_AROUND_AFTER`]) the first
+/// found round it (said in the log), its height taken for the spawn's.
+fn ground_near(x: f32, y: f32, waited: Duration) -> Step<Option<f32>> {
+    if let Some(z) = ground_z(x, y)? {
+        return Ok(Some(z));
+    }
+    if waited < GROUND_AROUND_AFTER {
+        return Ok(None);
+    }
+    for (px, py) in around(x, y) {
+        if let Some(z) = ground_z(px, py)? {
+            tracing::info!(
+                "bench route: no ground under the spawn ({x:.0}, {y:.0}) after {} s; using the ground at ({px:.0}, {py:.0}), {:.0} m off, {z:.1} m",
+                waited.as_secs(),
+                (px - x).hypot(py - y)
+            );
+            return Ok(Some(z));
+        }
+    }
+    Ok(None)
+}
+
 /// The highest ground under (x, y) below `from`.
 fn ground_below(x: f32, y: f32, from: f32) -> Step<Option<f32>> {
     let mut z = 0f32;
@@ -1550,7 +1591,7 @@ impl Driver {
                 let (x, y) = scene.spawn;
                 let v = vector(x, y, HOLD_Z - 200.0);
                 call(REQUEST_COLLISION_AT_COORD, &[v[0], v[1]])?;
-                match ground_z(x, y)? {
+                match ground_near(x, y, since.elapsed())? {
                     Some(z) => {
                         let loaded = since.elapsed().as_secs_f32();
                         let me = player()?;
@@ -2377,6 +2418,16 @@ mod tests {
             out = y;
         }
         assert_eq!(out, 4_123_659_995);
+    }
+
+    #[test]
+    fn the_ground_is_looked_for_round_the_spawn_nearest_first() {
+        let points: Vec<(f32, f32)> = around(100.0, 200.0).collect();
+        assert_eq!(points.len(), 24);
+        let d = |p: &(f32, f32)| (p.0 - 100.0).hypot(p.1 - 200.0);
+        assert!((d(&points[0]) - 15.0).abs() < 1e-3);
+        assert!((d(&points[23]) - 60.0).abs() < 1e-3);
+        assert!(points.windows(2).all(|w| d(&w[0]) <= d(&w[1]) + 1e-3));
     }
 
     #[test]
