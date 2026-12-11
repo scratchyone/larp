@@ -48,13 +48,18 @@ const BLOCKED: [&str; 2] = ["nvtelemetryapi64.dll", "nvtelemetrybridge64.dll"];
 
 /// Whether `name` (a path or a file name, UTF-16) is one of [`BLOCKED`].
 pub(crate) fn blocked_name(name: &[u16]) -> bool {
-    let file = match name.iter().rposition(|&c| c == u16::from(b'\\') || c == u16::from(b'/')) {
+    let file = match name
+        .iter()
+        .rposition(|&c| c == u16::from(b'\\') || c == u16::from(b'/'))
+    {
         Some(at) => &name[at + 1..],
         None => name,
     };
     BLOCKED.iter().any(|b| {
         b.len() == file.len()
-            && b.bytes().zip(file).all(|(b, &c)| u8::try_from(c).is_ok_and(|c| c.to_ascii_lowercase() == b))
+            && b.bytes()
+                .zip(file)
+                .all(|(b, &c)| u8::try_from(c).is_ok_and(|c| c.to_ascii_lowercase() == b))
     })
 }
 
@@ -67,7 +72,10 @@ pub fn nv_telemetry_from_env() {
         Some(Mode::Block) => place_block(),
         None => {
             if let Some(v) = value.filter(|v| !v.trim().is_empty()) {
-                tracing::warn!(value = v, "nv telemetry: LARP_NV_TELEMETRY is idle or block; nothing done");
+                tracing::warn!(
+                    value = v,
+                    "nv telemetry: LARP_NV_TELEMETRY is idle or block; nothing done"
+                );
             }
         }
     }
@@ -80,23 +88,27 @@ pub fn nv_telemetry_from_env() {
 static IDLED: AtomicU32 = AtomicU32::new(0);
 
 fn start_idle_watcher() {
-    tracing::info!("nv telemetry: threads of NvTelemetryAPI64.dll run at idle priority (LARP_NV_TELEMETRY=idle)");
-    let spawned = std::thread::Builder::new().name("larp nv telemetry watch".into()).spawn(|| {
-        let mut done = std::collections::HashSet::new();
-        loop {
-            idle_threads_of("nvtelemetryapi64.dll", &mut done);
-            std::thread::sleep(std::time::Duration::from_secs(2));
-        }
-    });
+    tracing::info!(
+        "nv telemetry: threads of NvTelemetryAPI64.dll run at idle priority (LARP_NV_TELEMETRY=idle)"
+    );
+    let spawned = std::thread::Builder::new()
+        .name("larp nv telemetry watch".into())
+        .spawn(|| {
+            let mut done = std::collections::HashSet::new();
+            loop {
+                idle_threads_of("nvtelemetryapi64.dll", &mut done);
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            }
+        });
     if let Err(e) = spawned {
         tracing::warn!(error = %e, "nv telemetry: the watcher could not start");
     }
 }
 
 /// Sets every thread that starts in the module named `module` (lower case)
-/// and is not in `done` to idle priority; returns how many it set.
-pub(crate) fn idle_threads_of(module: &str, done: &mut std::collections::HashSet<u32>) -> u32 {
-    let mut set = 0;
+/// and is not in `done` to idle priority; returns the threads it set.
+pub(crate) fn idle_threads_of(module: &str, done: &mut std::collections::HashSet<u32>) -> Vec<u32> {
+    let mut set = Vec::new();
     for tid in crate::sampler::thread_ids(0) {
         if done.contains(&tid) {
             continue;
@@ -119,7 +131,7 @@ pub(crate) fn idle_threads_of(module: &str, done: &mut std::collections::HashSet
             // SAFETY: as above, with THREAD_QUERY_INFORMATION.
             let now = unsafe { GetThreadPriority(thread) };
             if ok {
-                set += 1;
+                set.push(tid);
                 IDLED.fetch_add(1, Ordering::Relaxed);
             }
             tracing::info!(
@@ -234,10 +246,20 @@ fn place_block() {
     // are two whole instructions with no branch and nothing RIP-relative;
     // `hook` has its signature and lives as long as the process. Placed at the
     // start of the run, before the DLSS runtime or the title load anything.
-    let placed = unsafe { crate::detour::detour(target as usize, &LDR_LOAD_DLL_ENTRY, &[], hook as usize, &ORIGINAL) };
+    let placed = unsafe {
+        crate::detour::detour(
+            target as usize,
+            &LDR_LOAD_DLL_ENTRY,
+            &[],
+            hook as *const () as usize,
+            &ORIGINAL,
+        )
+    };
     match placed {
         Ok(()) => {
-            tracing::info!("nv telemetry: loads of NvTelemetryAPI64.dll and NvTelemetryBridge64.dll are refused (LARP_NV_TELEMETRY=block)");
+            tracing::info!(
+                "nv telemetry: loads of NvTelemetryAPI64.dll and NvTelemetryBridge64.dll are refused (LARP_NV_TELEMETRY=block)"
+            );
             std::thread::Builder::new()
                 .name("larp nv telemetry say".into())
                 .spawn(|| {
@@ -271,7 +293,14 @@ mod tests {
     fn mode_reads_its_two_words_in_any_case() {
         assert_eq!(mode_of(Some("idle")), Some(Mode::Idle));
         assert_eq!(mode_of(Some(" BLOCK ")), Some(Mode::Block));
-        for other in [None, Some(""), Some("1"), Some("on"), Some("off"), Some("blocked")] {
+        for other in [
+            None,
+            Some(""),
+            Some("1"),
+            Some("on"),
+            Some("off"),
+            Some("blocked"),
+        ] {
             assert_eq!(mode_of(other), None, "{other:?}");
         }
     }
@@ -314,17 +343,25 @@ mod tests {
 
     fn call(name: &str) -> (i32, usize) {
         let words = w(name);
-        let s = UnicodeString { length: (words.len() * 2) as u16, maximum: (words.len() * 2) as u16, buffer: words.as_ptr() };
+        let s = UnicodeString {
+            length: (words.len() * 2) as u16,
+            maximum: (words.len() * 2) as u16,
+            buffer: words.as_ptr(),
+        };
         let mut handle = 0x9999 as *mut c_void;
         // SAFETY: a valid UNICODE_STRING and out pointer; `fake` has the signature.
-        let status = unsafe { load_or_refuse(fake, std::ptr::null(), std::ptr::null(), &s, &mut handle) };
+        let status =
+            unsafe { load_or_refuse(fake, std::ptr::null(), std::ptr::null(), &s, &mut handle) };
         (status, handle as usize)
     }
 
     #[test]
     fn refused_loads_never_reach_the_loader_and_others_pass_through() {
         let before = FORWARDED.load(Ordering::SeqCst);
-        assert_eq!(call(r"C:\Program Files\NVIDIA Corporation\NvTelemetry\NvTelemetryAPI64.dll"), (DLL_NOT_FOUND, 0));
+        assert_eq!(
+            call(r"C:\Program Files\NVIDIA Corporation\NvTelemetry\NvTelemetryAPI64.dll"),
+            (DLL_NOT_FOUND, 0)
+        );
         assert_eq!(call("NvTelemetryBridge64.dll"), (DLL_NOT_FOUND, 0));
         assert_eq!(FORWARDED.load(Ordering::SeqCst), before);
         assert_eq!(call(r"C:\Windows\System32\nvapi64.dll"), (0, 0x1234));
@@ -336,7 +373,15 @@ mod tests {
         let before = FORWARDED.load(Ordering::SeqCst);
         let mut handle = std::ptr::null_mut();
         // SAFETY: a null name (the loader's own check answers it) and an out pointer.
-        let status = unsafe { load_or_refuse(fake, std::ptr::null(), std::ptr::null(), std::ptr::null(), &mut handle) };
+        let status = unsafe {
+            load_or_refuse(
+                fake,
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                &mut handle,
+            )
+        };
         assert_eq!(status, 0);
         assert_eq!(FORWARDED.load(Ordering::SeqCst), before + 1);
     }
@@ -345,31 +390,42 @@ mod tests {
     /// module and set to idle priority, once.
     #[test]
     fn a_thread_starting_in_the_named_module_goes_to_idle_priority_once() {
-        let module = crate::crash::locate(a_thread_starting_in_the_named_module_goes_to_idle_priority_once as usize)
-            .split('+')
-            .next()
-            .unwrap()
-            .to_ascii_lowercase();
+        let module = crate::crash::locate(
+            a_thread_starting_in_the_named_module_goes_to_idle_priority_once as usize,
+        )
+        .split('+')
+        .next()
+        .unwrap()
+        .to_ascii_lowercase();
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (tx, rx) = std::sync::mpsc::channel();
         let worker = {
             let stop = std::sync::Arc::clone(&stop);
             std::thread::spawn(move || {
                 // SAFETY: plain query.
-                tx.send(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }).unwrap();
+                tx.send(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() })
+                    .unwrap();
                 while !stop.load(Ordering::Relaxed) {
                     std::thread::sleep(std::time::Duration::from_millis(1));
                 }
                 // SAFETY: the current thread's pseudo handle.
-                unsafe { GetThreadPriority(windows_sys::Win32::System::Threading::GetCurrentThread()) }
+                unsafe {
+                    GetThreadPriority(windows_sys::Win32::System::Threading::GetCurrentThread())
+                }
             })
         };
         let tid = rx.recv().unwrap();
         let mut done = std::collections::HashSet::new();
         let set = idle_threads_of(&module, &mut done);
-        assert!(done.contains(&tid), "the worker (start in {module}) was not found");
-        assert!(set >= 1);
-        assert_eq!(idle_threads_of(&module, &mut done), 0, "a thread is set once");
+        assert!(
+            done.contains(&tid),
+            "the worker (start in {module}) was not found"
+        );
+        assert!(set.contains(&tid));
+        assert!(
+            !idle_threads_of(&module, &mut done).contains(&tid),
+            "a thread is set once"
+        );
         stop.store(true, Ordering::Relaxed);
         assert_eq!(worker.join().unwrap(), THREAD_PRIORITY_IDLE);
     }
