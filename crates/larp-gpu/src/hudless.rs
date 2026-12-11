@@ -101,7 +101,7 @@ pub(crate) fn wanted() -> bool {
     static OFF: AtomicBool = AtomicBool::new(false);
     static CHECKED: AtomicBool = AtomicBool::new(false);
     if !CHECKED.load(Ordering::Relaxed) {
-        let off = std::env::var("LARP_FG_HUDLESS")
+        let off = larp_core::switch::var("LARP_FG_HUDLESS")
             .is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no"));
         OFF.store(off, Ordering::Relaxed);
         CHECKED.store(true, Ordering::Relaxed);
@@ -220,7 +220,7 @@ fn extra_composite_hashes() -> Option<&'static [String; 2]> {
     static EXTRA: OnceLock<Option<[String; 2]>> = OnceLock::new();
     EXTRA
         .get_or_init(|| {
-            let parsed = parse_composite_hashes(std::env::var("LARP_FG_HUDLESS_HASHES").ok().as_deref());
+            let parsed = parse_composite_hashes(larp_core::switch::var("LARP_FG_HUDLESS_HASHES").ok().as_deref());
             if let Some(pair) = &parsed {
                 tracing::info!(hashes = ?pair, "hudless: LARP_FG_HUDLESS_HASHES active");
             }

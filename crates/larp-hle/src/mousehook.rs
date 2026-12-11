@@ -100,6 +100,53 @@ static CAMERA_SENS: LazyLock<f32> = LazyLock::new(|| {
         .unwrap_or(DEFAULT_CAMERA_SENS)
 });
 
+/// Whether a mouse turn stamps the block's "looked lately" fields as a
+/// stick moved all the way (`LARP_LOOK_STAMP`, on unless `0`).
+static STAMP: LazyLock<bool> =
+    LazyLock::new(|| !std::env::var("LARP_LOOK_STAMP").is_ok_and(|v| matches!(v.trim(), "0" | "off")));
+/// `LARP_LOOKDIAG=1`: a line a second about the mouse turns handed out.
+static LOOK_DIAG: LazyLock<bool> = LazyLock::new(|| std::env::var("LARP_LOOKDIAG").is_ok_and(|v| v.trim() == "1"));
+
+/// A second's mouse turns, for [`LOOK_DIAG`]: start, turns, counts, the
+/// largest stick length squared the title wrote, turns the title already
+/// marked as looked, blocks seen, the last zoom.
+static DIAG: Mutex<(u64, u32, i64, f32, u32, u32, usize, f32)> = Mutex::new((0, 0, 0, 0.0, 0, 0, 0, 0.0));
+
+fn look_diag(block: usize, dx: i32, dy: i32, title_len_sq: f32, title_looked: u8, zoom: f32) {
+    let now = now_us();
+    let mut d = DIAG.lock().unwrap_or_else(|e| e.into_inner());
+    if d.0 == 0 {
+        d.0 = now;
+    }
+    d.1 += 1;
+    d.2 += i64::from(dx.abs()) + i64::from(dy.abs());
+    if title_len_sq.is_finite() {
+        d.3 = d.3.max(title_len_sq);
+    }
+    d.4 += u32::from(title_looked != 0);
+    if d.6 != block {
+        d.5 += 1;
+        d.6 = block;
+    }
+    d.7 = zoom;
+    if now.saturating_sub(d.0) >= 1_000_000 {
+        tracing::info!(
+            turns = d.1,
+            counts = d.2,
+            title_stick_len_sq_max = d.3,
+            title_looked_turns = d.4,
+            block_switches = d.5,
+            zoom = d.7,
+            stamp = *STAMP,
+            aiming = mouse::armed_aiming(),
+            targeting_mode = ?crate::targeting::live_mode(),
+            kbm_device = crate::modules::gameinput::kbm_in_use(),
+            "look diag: mouse turns in the last second"
+        );
+        *d = (now, 0, 0, 0.0, 0, 0, d.6, d.7);
+    }
+}
+
 thread_local! {
     /// Calls of `look_pull` under way on this thread: `(real_ret, block)`.
     static LOOK_CALLS: RefCell<Vec<(u64, u64)>> = const { RefCell::new(Vec::new()) };
@@ -248,11 +295,20 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
             let cur_p = pitch_ptr.read_unaligned();
             heading_ptr.write_unaligned(if cur_h.is_finite() { cur_h + dh } else { dh });
             pitch_ptr.write_unaligned(if cur_p.is_finite() { cur_p + dp } else { dp });
-            // The block's "looked lately" fields, as a stick that moved.
-            let now_ms = ((base + ENGINE_TIME_MS) as *const u32).read_unaligned();
-            (block as *mut u8).add(0x8c).cast::<f32>().write_unaligned(1.0);
-            (block as *mut u8).add(0x90).cast::<u32>().write_unaligned(now_ms);
-            (block as *mut u8).add(0x94).write(1);
+            // `+0x8c` is the stick's length squared, which the title just
+            // wrote; `+0x90`/`+0x94` say it looked lately. Stamped as a
+            // stick moved all the way unless `LARP_LOOK_STAMP=0`.
+            let title_len_sq = (block as *const u8).add(0x8c).cast::<f32>().read_unaligned();
+            let title_looked = (block as *const u8).add(0x94).read();
+            if *STAMP {
+                let now_ms = ((base + ENGINE_TIME_MS) as *const u32).read_unaligned();
+                (block as *mut u8).add(0x8c).cast::<f32>().write_unaligned(1.0);
+                (block as *mut u8).add(0x90).cast::<u32>().write_unaligned(now_ms);
+                (block as *mut u8).add(0x94).write(1);
+            }
+            if *LOOK_DIAG {
+                look_diag(block as usize, dx, dy, title_len_sq, title_looked, zoom_x);
+            }
         }
     });
 }

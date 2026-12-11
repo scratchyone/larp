@@ -59,7 +59,7 @@ use crate::object::This;
 /// `LARP_UPSCALER=off` (or `0`, its number) leaves the title's own, unhooked.
 pub fn wanted() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| wanted_for(std::env::var("LARP_UPSCALER").ok().as_deref()))
+    *ON.get_or_init(|| wanted_for(larp_core::switch::var("LARP_UPSCALER").ok().as_deref()))
 }
 
 /// [`wanted`] for the variable's value: every value but `off` or `0`, the
@@ -163,6 +163,9 @@ fn upscaler_of(taken: u64) -> u32 {
 /// is ready, else FSR where it is, else the title's own; one asked that is
 /// not ready leaves the title's own ([`status`] says why).
 fn asked_upscaler() -> u32 {
+    if PHOTO_OWN.load(Relaxed) {
+        return OWN;
+    }
     match ASKED_UPSCALER.load(Relaxed) {
         DEFAULT => [DLSS, FSR].into_iter().find(|&u| ready(u)).unwrap_or(OWN),
         u if ready(u) => u,
@@ -172,6 +175,25 @@ fn asked_upscaler() -> u32 {
 
 fn asked_for() -> u64 {
     u64::from(ASKED_SCALE.load(Relaxed)) | u64::from(asked_upscaler()) << UPSCALER_SHIFT
+}
+
+/// A supersampled photo is being taken (`larp_hle`'s screenshots): the
+/// title's own upscaler is asked for in place of the settings' choice, for
+/// it alone resolves a render size above the output size.
+static PHOTO_OWN: AtomicBool = AtomicBool::new(false);
+
+/// Frame resets the title has run (from [`resetting`]).
+static FRAME_RESETS: AtomicU64 = AtomicU64::new(0);
+
+/// While `on`, the title's own upscaler is asked for whatever the settings
+/// ask (a supersampled photo); taken at the title's next frame reset.
+pub fn photo_own(on: bool) {
+    PHOTO_OWN.store(on, Relaxed);
+}
+
+/// The number of frame resets the title has run so far.
+pub fn frame_resets() -> u64 {
+    FRAME_RESETS.load(Relaxed)
 }
 
 /// Asks for an upscaler: [`OWN`], [`DLSS`] or [`FSR`]; `None` (or any other
@@ -352,7 +374,7 @@ fn parse_exact_aspect(value: Option<&str>) -> ExactAspect {
 fn exact_aspect_mode() -> ExactAspect {
     static MODE: OnceLock<ExactAspect> = OnceLock::new();
     *MODE.get_or_init(|| {
-        let mode = parse_exact_aspect(std::env::var("LARP_UPSCALER_EXACT_ASPECT").ok().as_deref());
+        let mode = parse_exact_aspect(larp_core::switch::var("LARP_UPSCALER_EXACT_ASPECT").ok().as_deref());
         if mode != ExactAspect::Off {
             tracing::info!(?mode, "upscaler: LARP_UPSCALER_EXACT_ASPECT active");
         }
@@ -412,7 +434,7 @@ fn crop_padding_on_from(value: Option<&str>) -> bool {
 fn crop_padding_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = crop_padding_on_from(std::env::var("LARP_DLSS_CROP_PADDING").ok().as_deref());
+        let on = crop_padding_on_from(larp_core::switch::var("LARP_DLSS_CROP_PADDING").ok().as_deref());
         if !on {
             tracing::info!("DLSS: LARP_DLSS_CROP_PADDING=0; keeping padded render subrect");
         }
@@ -977,7 +999,7 @@ fn export(module: usize, name: &std::ffi::CStr) -> Result<usize, String> {
 /// The model folder (`LARP_DLSS_PATH`), or `dlss\` beside `larp.exe` if present:
 /// NGX looks for its models there after the program's own folder.
 pub(crate) fn model_folder() -> Option<String> {
-    folder_of(std::env::var("LARP_DLSS_PATH").ok()).or_else(|| {
+    folder_of(larp_core::switch::var("LARP_DLSS_PATH").ok()).or_else(|| {
         std::env::current_exe()
             .ok()
             .and_then(|e| e.parent().map(|d| d.join("dlss")))
@@ -1045,7 +1067,7 @@ fn probe(allocate: GetParams, destroy: DestroyParams) -> Option<Layout> {
 /// number), else [`PRESET_BY_MODE`]: [`mode_preset`].
 /// Read once, at NGX's start: a value it does not know is said once.
 fn preset() -> u32 {
-    let value = std::env::var("LARP_DLSS_PRESET").ok();
+    let value = larp_core::switch::var("LARP_DLSS_PRESET").ok();
     parse_preset(value.as_deref()).unwrap_or_else(|v| {
         tracing::warn!(
             "LARP_DLSS_PRESET=\"{v}\" is no preset NGX has (A to O, or 0 to 15): each mode's own preset is asked (K; M for Performance, L for Ultra Performance)"
@@ -1148,7 +1170,7 @@ pub fn prepare() -> Result<String, String> {
     let paths: &'static [*const u16] = Box::leak(
         model.as_deref().map(|p| Box::leak(wide(p).into_boxed_slice()).as_ptr()).into_iter().collect(),
     );
-    let log = std::env::var_os("LARP_DLSS_LOG").is_some_and(|v| v == "1");
+    let log = larp_core::switch::on("LARP_DLSS_LOG");
     let info: &'static CommonInfo = Box::leak(Box::new(CommonInfo {
         paths: if paths.is_empty() { std::ptr::null() } else { paths.as_ptr() },
         path_count: paths.len() as u32,
@@ -1219,7 +1241,7 @@ pub fn prepare() -> Result<String, String> {
         format!("unavailable (Available {rr_avail_val:?}, FeatureInitResult {})", init_result_text(rr_init_result))
     };
     let preset = preset();
-    let negate_jitter = parse_negate_jitter(std::env::var("LARP_DLSS_JITTER").ok().as_deref());
+    let negate_jitter = parse_negate_jitter(larp_core::switch::var("LARP_DLSS_JITTER").ok().as_deref());
     let _ = NGX.set(Ngx {
         capability: get_capability,
         allocate,
@@ -1957,7 +1979,7 @@ fn bias_mask_on_from(value: Option<&str>) -> bool {
 /// not use it; legacy Preset F only).
 fn bias_mask_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| bias_mask_on_from(std::env::var("LARP_DLSS_BIAS_MASK").ok().as_deref()))
+    *ON.get_or_init(|| bias_mask_on_from(larp_core::switch::var("LARP_DLSS_BIAS_MASK").ok().as_deref()))
 }
 
 const FFX_LEGACY_STATE_MAP: [(u32, u32); 9] = [

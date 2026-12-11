@@ -1,7 +1,7 @@
 //! The measures auto quality runs on (`larp_game::autoq`,
 //! `larp_hle::autoq`): for each of the title's presents, the time since the
 //! one before and the card's busy time in it, by the card's clock of every
-//! run (`host` [`CARD_CLOCK_US`](crate::host)): the time with something of
+//! run (`host::card_idle_total_us`): the time with something of
 //! ours queued on either host queue. That counts what the card runs for the
 //! frame, ours included (DLSS, frame generation on the graphics queue), and
 //! nothing of the wait at the frame-rate cap.
@@ -13,10 +13,6 @@ use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
-
-/// Microseconds the card had nothing of ours queued, since the start
-/// (never reset, unlike the frame line's sums).
-static IDLE_US: AtomicU64 = AtomicU64::new(0);
 
 /// Upscaler evaluations since the start: a present with none since the one
 /// before showed no world (a loading screen, a menu).
@@ -49,15 +45,10 @@ static SAMPLES: Mutex<VecDeque<Sample>> = Mutex::new(VecDeque::new());
 /// Samples kept for the controller at most (it takes them every frame).
 const KEEP: usize = 32;
 
-/// The card's clock counted `us` with nothing of ours queued.
-pub(crate) fn idle(us: u64) {
-    IDLE_US.fetch_add(us, Relaxed);
-}
-
 /// The card's idle microseconds and the upscaler's evaluations since the
 /// start (`crate::drsdiag`'s per-side card time).
 pub(crate) fn totals() -> (u64, u64) {
-    (IDLE_US.load(Relaxed), UPSCALED.load(Relaxed))
+    (crate::host::card_idle_total_us(), UPSCALED.load(Relaxed))
 }
 
 /// The upscaler evaluated a frame.
@@ -73,7 +64,7 @@ pub(crate) fn presented() {
         return;
     }
     let now = Instant::now();
-    let idle_us = IDLE_US.load(Relaxed);
+    let idle_us = crate::host::card_idle_total_us();
     let upscaled = UPSCALED.load(Relaxed);
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(l) = last.as_ref() {

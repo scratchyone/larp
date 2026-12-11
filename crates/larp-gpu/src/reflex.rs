@@ -372,7 +372,7 @@ fn parse_sleep_enabled(value: Option<&str>) -> bool {
 fn sleep_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = parse_sleep_enabled(std::env::var("LARP_REFLEX_SLEEP").ok().as_deref());
+        let on = parse_sleep_enabled(larp_core::switch::var("LARP_REFLEX_SLEEP").ok().as_deref());
         if !on {
             tracing::info!(
                 "Reflex: pre-tick CPU sleep disabled (LARP_REFLEX_SLEEP=0); Streamline Reflex & PCL markers remain active for frame generation"

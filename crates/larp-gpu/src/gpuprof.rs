@@ -614,7 +614,7 @@ fn finish(state: &mut State, open: u64) -> report::Capture {
 
 /// The folder `last.log` is in: `logs` beside larp's folder or in it, else
 /// `LARP_DATA_DIR`'s `logs` or the folder itself, else the working folder.
-fn folder() -> PathBuf {
+pub(crate) fn folder() -> PathBuf {
     let exe = std::env::current_exe().ok();
     let bin = exe.as_deref().and_then(std::path::Path::parent);
     let mut tried: Vec<PathBuf> = Vec::new();
@@ -624,7 +624,7 @@ fn folder() -> PathBuf {
         }
         tried.push(bin.join("logs"));
     }
-    if let Some(data) = std::env::var_os("LARP_DATA_DIR").filter(|v| !v.is_empty()) {
+    if let Some(data) = larp_core::switch::var_os("LARP_DATA_DIR").filter(|v| !v.is_empty()) {
         let data = PathBuf::from(data);
         tried.push(data.join("logs"));
         tried.push(data);

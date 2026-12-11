@@ -219,7 +219,7 @@ fn tier(device: &ID3D12Device) -> i32 {
     // mapping node` and `gpu_vaspace.c:1846/4155` asserts: the GPU virtual address space
     // map/unmap paths that vkd3d's sparse binding (UpdateTileMappings -> vkQueueBindSparse)
     // drives at every chunk map/unmap. Whole buffers take no such path.
-    let no_sparse = match std::env::var("LARP_WINE_NO_SPARSE") {
+    let no_sparse = match larp_core::switch::var("LARP_WINE_NO_SPARSE") {
         Ok(v) => v != "0",
         Err(_) => crate::host::on_wine(),
     };
@@ -291,13 +291,97 @@ fn span_chunks(width: u64, chunk: u64, at: u64, len: u64) -> Option<(u32, u32)> 
     Some(((at / chunk) as u32, ((end - 1) / chunk) as u32))
 }
 
+/// Dedicated VRAM threshold for committing streamed geometry buffers whole:
+/// 14 GiB.
+///
+/// Using 14 GiB instead of an exact `16 << 30` includes 16 GB GPUs whose
+/// driver/OS reserves a few dozen MiB (for example, cards reporting ~16,064 to
+/// 16,338 MiB instead of 16,384 MiB), while keeping 8–12 GB GPUs on sparse
+/// tile-mapped buffers.
+const GEOMETRY_WHOLE_VRAM: u64 = 14 << 30;
+
+/// Whether an adapter with `dedicated_vram` bytes has enough dedicated VRAM to
+/// commit streamed geometry buffers whole instead of tile-mapping them.
+#[inline]
+fn geometry_whole_fits(dedicated_vram: u64) -> bool {
+    dedicated_vram >= GEOMETRY_WHOLE_VRAM
+}
+
+/// `LARP_GEOMETRY_TILED=1`: keep streamed geometry tile-mapped even on a
+/// card with [`GEOMETRY_WHOLE_VRAM`] or more (the behaviour before #5499), for
+/// an A/B of its VRAM cost against the tile-mapping stalls it removes.
+fn geometry_tiled_forced() -> bool {
+    static FORCED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FORCED.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_GEOMETRY_TILED");
+        if on {
+            tracing::info!("streamed geometry: tile-mapped on every card (LARP_GEOMETRY_TILED)");
+        }
+        on
+    })
+}
+
+/// Whether one more streamed-geometry buffer of `size` bytes may be committed
+/// whole with the card's memory at `figures` (`(used, target)`, the system's
+/// count and `crate::cardmem::Figures::target`): only while it keeps the use at
+/// or under the target. Whole buffers are never given back while the session
+/// runs (a large buffer of `crate::pieces` lives to the end), so past the target
+/// they would push the card over its budget, where the system moves memory out
+/// of the card and the GPU waits on it; tile-mapped ones hold only the chunks
+/// pieces lie on. With no figures, it may.
+fn geometry_whole_room(figures: Option<(u64, u64)>, size: u64) -> bool {
+    figures.is_none_or(|(used, target)| used.saturating_add(size) <= target)
+}
+
+/// `LARP_GEOMETRY_WHOLE_GUARD` (default on; `0` turns it off): streamed
+/// geometry is committed whole on a large card only while
+/// [`geometry_whole_room`] says so; past that the next large buffers are
+/// tile-mapped, as on every card before #5499.
+fn geometry_whole_guarded() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::flag("LARP_GEOMETRY_WHOLE_GUARD", true))
+}
+
 impl Sparse {
     /// A reserved buffer of `size` bytes (on `chunk`, whole tiles) starting in `state`, with
     /// unordered access, nothing mapped. `None` below the tiled resources tier its class needs
-    /// ([`Class::tier`]) or where it cannot be made (said once): the caller makes the buffer
-    /// whole.
+    /// ([`Class::tier`]), for streamed geometry on GPUs with at least 14 GiB dedicated VRAM
+    /// while the card has room for it whole ([`geometry_whole_room`]), or
+    /// where it cannot be made (said once): the caller makes the buffer whole.
     pub(crate) fn new(size: u64, chunk: u64, state: D3D12_RESOURCE_STATES, class: Class) -> Option<Arc<Sparse>> {
         let host = crate::host::host()?;
+        // Streamed geometry on a card with >= 14 GiB dedicated VRAM: commit
+        // whole in VRAM instead of tile-mapping. Each `UpdateTileMappings` on
+        // the graphics queue stalls the copy queue (`Host::copies_behind_tiles`),
+        // causing streaming hitches; `pieces` commits a DEFAULT VRAM buffer
+        // whole when `None` is returned (zero system RAM commit).
+        if class == Class::Geometry && !geometry_tiled_forced() {
+            let vram = host.adapter_memory();
+            let room = || geometry_whole_room(crate::cardmem::figures().map(|f| (f.used, f.target())), size);
+            if geometry_whole_fits(vram) && geometry_whole_guarded() && !room() {
+                static SAID_NEAR: std::sync::Once = std::sync::Once::new();
+                SAID_NEAR.call_once(|| {
+                    let f = crate::cardmem::last_figures();
+                    tracing::info!(
+                        used_mb = f.as_ref().map_or(0, |f| f.used >> 20),
+                        target_mb = f.as_ref().map_or(0, |f| f.target() >> 20),
+                        size_mb = size >> 20,
+                        "streamed geometry: the card is near its budget, so large buffers from now on are \
+                         tile-mapped, not committed whole (LARP_GEOMETRY_WHOLE_GUARD=0 to keep them whole)"
+                    );
+                });
+            } else if geometry_whole_fits(vram) {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    tracing::info!(
+                        vram_mb = vram >> 20,
+                        "streamed geometry: buffers committed whole in VRAM, not tile-mapped \
+                         (dedicated VRAM >= 14 GiB)"
+                    );
+                });
+                return None;
+            }
+        }
         if tier(&host.device) < class.tier() || chunk == 0 || !chunk.is_multiple_of(TILE) {
             return None;
         }
@@ -628,7 +712,38 @@ pub(crate) fn counts(class: Class) -> Counts {
 
 #[cfg(test)]
 mod span_tests {
-    use super::{round_up_to_chunk, span_chunks};
+    use super::{geometry_whole_fits, geometry_whole_room, round_up_to_chunk, span_chunks};
+
+    #[test]
+    fn geometry_whole_only_while_the_card_stays_under_its_target() {
+        const MB: u64 = 1 << 20;
+        let large = 256 * MB;
+        // No figures: whole, as before the guard.
+        assert!(geometry_whole_room(None, large));
+        // A 5070 Ti's session: 14,118 MB budget, target 13,236 MB.
+        let target = 13_236 * MB;
+        assert!(geometry_whole_room(Some((11_400 * MB, target)), large));
+        assert!(geometry_whole_room(Some((target - large, target)), large));
+        assert!(!geometry_whole_room(Some((target - large + 1, target)), large));
+        assert!(!geometry_whole_room(Some((14_000 * MB, target)), large));
+        // Use past the target already, and sizes that would wrap.
+        assert!(!geometry_whole_room(Some((u64::MAX, target)), large));
+        assert!(!geometry_whole_room(Some((target, target)), u64::MAX));
+    }
+
+    #[test]
+    fn geometry_whole_threshold_includes_16gb_cards_with_os_reserve_and_excludes_12gb() {
+        // Unknown (0), 8 GB, and 12 GB cards stay sparse/tiled.
+        assert!(!geometry_whole_fits(0));
+        assert!(!geometry_whole_fits(8 << 30));
+        assert!(!geometry_whole_fits(12 << 30));
+        assert!(!geometry_whole_fits((14 << 30) - 1));
+        // 14 GiB boundary and 16 GB cards with slightly < 16,384 MiB reported VRAM.
+        assert!(geometry_whole_fits(14 << 30));
+        assert!(geometry_whole_fits(16_064 << 20));
+        assert!(geometry_whole_fits(16_338 << 20));
+        assert!(geometry_whole_fits(24 << 30));
+    }
 
     #[test]
     fn rounds_nonempty_width_without_overflow() {

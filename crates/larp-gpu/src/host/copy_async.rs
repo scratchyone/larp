@@ -44,26 +44,87 @@ pub(super) struct Job {
 // submitting thread hands over and no longer touches.
 unsafe impl Send for Job {}
 
-struct Line {
-    jobs: VecDeque<Job>,
+/// The sender thread's name.
+const SENDER_NAME: &str = "larp copy sender";
+
+struct Line<J> {
+    jobs: VecDeque<J>,
     /// Jobs taken and not yet sent (in `jobs` or being sent).
     pending: usize,
 }
 
-struct Sender {
-    line: Mutex<Line>,
+/// A first-in, first-out line of jobs and the one thread that sends them.
+struct Sender<J> {
+    line: Mutex<Line<J>>,
     /// Signalled when a job arrives and when the line empties.
     changed: Condvar,
 }
 
-fn sender() -> &'static Sender {
-    static SENDER: OnceLock<&'static Sender> = OnceLock::new();
+impl<J> Sender<J> {
+    const fn new() -> Self {
+        Self {
+            line: Mutex::new(Line {
+                jobs: VecDeque::new(),
+                pending: 0,
+            }),
+            changed: Condvar::new(),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Line<J>> {
+        self.line.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn push(&self, job: J) {
+        let mut line = self.lock();
+        line.pending += 1;
+        line.jobs.push_back(job);
+        self.changed.notify_all();
+    }
+
+    /// Waits until every job pushed so far has been sent; `waiting` is
+    /// called (and what it returns held) only if there is one to wait for.
+    fn drain<T>(&self, waiting: impl FnOnce() -> T) {
+        let mut line = self.lock();
+        if line.pending == 0 {
+            return;
+        }
+        let _w = waiting();
+        while line.pending != 0 {
+            line = self.changed.wait(line).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// Sends the jobs in the order pushed, one at a time, forever; a job
+    /// stays pending until `send` has returned.
+    fn run(&self, mut send: impl FnMut(J)) -> ! {
+        loop {
+            let job = {
+                let mut line = self.lock();
+                loop {
+                    if let Some(job) = line.jobs.pop_front() {
+                        break job;
+                    }
+                    line = self.changed.wait(line).unwrap_or_else(|e| e.into_inner());
+                }
+            };
+            send(job);
+            let mut line = self.lock();
+            line.pending -= 1;
+            if line.pending == 0 {
+                self.changed.notify_all();
+            }
+        }
+    }
+}
+
+fn sender() -> &'static Sender<Job> {
+    static SENDER: OnceLock<&'static Sender<Job>> = OnceLock::new();
     SENDER.get_or_init(|| {
-        let sender: &'static Sender =
-            Box::leak(Box::new(Sender { line: Mutex::new(Line { jobs: VecDeque::new(), pending: 0 }), changed: Condvar::new() }));
+        let sender: &'static Sender<Job> = Box::leak(Box::new(Sender::new()));
         std::thread::Builder::new()
-            .name("larp copy sender".to_owned())
-            .spawn(move || run(sender))
+            .name(SENDER_NAME.to_owned())
+            .spawn(move || sender.run(send_or_fail))
             .expect("the copy sender thread could not start");
         sender
     })
@@ -71,11 +132,7 @@ fn sender() -> &'static Sender {
 
 /// Hands `job` to the sender.
 pub(super) fn push(job: Job) {
-    let s = sender();
-    let mut line = s.line.lock().unwrap_or_else(|e| e.into_inner());
-    line.pending += 1;
-    line.jobs.push_back(job);
-    s.changed.notify_all();
+    sender().push(job);
 }
 
 /// Waits until every batch handed over so far is on the copy queue with
@@ -84,42 +141,44 @@ pub(super) fn drain() {
     if !crate::perf_flags::opt_async_copy() {
         return;
     }
-    let s = sender();
-    let mut line = s.line.lock().unwrap_or_else(|e| e.into_inner());
-    if line.pending == 0 {
-        return;
-    }
-    let _p = crate::submitzones::part(crate::submitzones::Part::AsyncDrain);
-    while line.pending != 0 {
-        line = s.changed.wait(line).unwrap_or_else(|e| e.into_inner());
+    debug_assert!(
+        std::thread::current().name() != Some(SENDER_NAME),
+        "the copy sender waited for itself"
+    );
+    sender().drain(|| crate::submitzones::part(crate::submitzones::Part::AsyncDrain));
+}
+
+/// [`send`]; a panic in it ends the process as a failure does: the batch
+/// would otherwise stay pending, and the next [`drain`] (under the
+/// submission lock) would wait for it forever.
+fn send_or_fail(job: Job) {
+    send_catching(job, send, |what| super::fail(format_args!("the copy sender panicked sending a batch ({what})")));
+}
+
+/// Sends `job` with `send`; a panic in it is caught and handed, as text, to
+/// `failed` (which ends the process in [`send_or_fail`]).
+fn send_catching<J>(job: J, send: impl FnOnce(J), failed: impl FnOnce(String)) {
+    if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| send(job))) {
+        let what = panic
+            .downcast_ref::<&str>()
+            .map(|s| (*s).to_owned())
+            .or_else(|| panic.downcast_ref::<String>().cloned())
+            .unwrap_or_default();
+        failed(what);
     }
 }
 
-fn run(s: &'static Sender) {
-    loop {
-        let job = {
-            let mut line = s.line.lock().unwrap_or_else(|e| e.into_inner());
-            loop {
-                if let Some(job) = line.jobs.pop_front() {
-                    break job;
-                }
-                line = s.changed.wait(line).unwrap_or_else(|e| e.into_inner());
-            }
-        };
-        let Some(host) = host() else {
-            super::fail(format_args!("the copy sender has a batch and no host"));
-        };
-        {
-            let _p = crate::submitzones::part(crate::submitzones::Part::Sender);
-            if let Some(tiles) = job.tiles {
-                host.copy_queue_behind_tiles(tiles);
-            }
-            host.send_copy_batch(job.number, job.pieces, job.up, job.heap, Some(job.value));
-        }
-        let mut line = s.line.lock().unwrap_or_else(|e| e.into_inner());
-        line.pending -= 1;
-        if line.pending == 0 {
-            s.changed.notify_all();
-        }
+fn send(job: Job) {
+    let Some(host) = host() else {
+        super::fail(format_args!("the copy sender has a batch and no host"));
+    };
+    let _p = crate::submitzones::part(crate::submitzones::Part::Sender);
+    if let Some(tiles) = job.tiles {
+        host.copy_queue_behind_tiles(tiles);
     }
+    host.send_copy_batch(job.number, job.pieces, job.up, job.heap, Some(job.value));
 }
+
+#[cfg(test)]
+#[path = "copy_async_tests.rs"]
+mod tests;

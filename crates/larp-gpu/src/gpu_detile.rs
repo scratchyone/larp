@@ -106,7 +106,7 @@ pub(crate) fn parse_min_bytes(value: Option<&str>) -> u64 {
 pub(crate) fn is_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = parse_opt_in(std::env::var("LARP_GPU_DETILE").ok().as_deref());
+        let on = parse_opt_in(larp_core::switch::var("LARP_GPU_DETILE").ok().as_deref());
         if on {
             tracing::info!(min_bytes = min_bytes(), "gpu_detile: RDNA2 GPU compute texture detiling enabled (LARP_GPU_DETILE=1)");
         }
@@ -118,7 +118,7 @@ pub(crate) fn is_enabled() -> bool {
 #[inline]
 pub(crate) fn min_bytes() -> u64 {
     static MIN: OnceLock<u64> = OnceLock::new();
-    *MIN.get_or_init(|| parse_min_bytes(std::env::var("LARP_GPU_DETILE_MIN_BYTES").ok().as_deref()))
+    *MIN.get_or_init(|| parse_min_bytes(larp_core::switch::var("LARP_GPU_DETILE_MIN_BYTES").ok().as_deref()))
 }
 
 struct Pipeline {

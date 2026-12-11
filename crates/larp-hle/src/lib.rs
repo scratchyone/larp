@@ -42,6 +42,7 @@ pub mod mapmouse;
 pub mod benchroute;
 pub mod settings;
 pub mod spatial_fallback;
+pub mod targeting;
 pub mod vehicle;
 
 pub use host::HostPolicy;

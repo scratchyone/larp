@@ -53,7 +53,7 @@ static WAKE: AtomicBool = AtomicBool::new(false);
 /// At the start of `larp run`: watching on with `LARP_SHADER_REPLACE_WATCH`
 /// (`1`, `on`, `true`).
 pub fn start() {
-    if watch_from(std::env::var("LARP_SHADER_REPLACE_WATCH").ok().as_deref()) {
+    if watch_from(larp_core::switch::var("LARP_SHADER_REPLACE_WATCH").ok().as_deref()) {
         tracing::info!("shader replacements: watching the folder (LARP_SHADER_REPLACE_WATCH)");
         set_watching(true);
     }

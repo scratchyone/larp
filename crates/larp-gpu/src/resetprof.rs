@@ -414,7 +414,7 @@ static ENABLED: OnceLock<bool> = OnceLock::new();
 
 /// Whether `LARP_RESET_PROFILE` asks for it.
 pub fn enabled() -> bool {
-    *ENABLED.get_or_init(|| std::env::var("LARP_RESET_PROFILE").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true" | "yes")))
+    *ENABLED.get_or_init(|| larp_core::switch::on("LARP_RESET_PROFILE"))
 }
 
 /// Times a layer entry of `class` during a profiled reset or its

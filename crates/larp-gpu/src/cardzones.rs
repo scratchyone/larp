@@ -120,11 +120,12 @@ pub(crate) const START: &str = "list start, before a draw or dispatch";
 /// hold otherwise.
 pub(crate) const AFTER_UPSCALER: &str = "the title's work behind its upscaler dispatch";
 
-/// Whether the card's time is summed by what ran (`LARP_CARD_TIMES`
-/// set and not 0).
+/// Whether the card's time is summed by what ran (`LARP_CARD_TIMES` on, in
+/// the switch words of `larp_core::switch`: `set LARP_CARD_TIMES=0 && ...`
+/// stores `"0 "`, which is off).
 pub(crate) fn times() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0"))
+    *ON.get_or_init(|| larp_core::switch::on("LARP_CARD_TIMES"))
 }
 
 /// Whether lists take timestamps at all now: in this run, or for the
@@ -1230,7 +1231,7 @@ pub(crate) fn pipeline(p: &crate::pipeline::host::HostPipeline) -> Cow<'static, 
 pub(crate) fn program(stage: &str, hash: &str) -> Cow<'static, str> {
     static NAMES: OnceLock<std::collections::HashMap<String, String>> = OnceLock::new();
     let names = NAMES.get_or_init(|| {
-        let text = std::env::var_os("LARP_SHADER_NAMES").and_then(|path| std::fs::read_to_string(path).ok());
+        let text = larp_core::switch::var_os("LARP_SHADER_NAMES").and_then(|path| std::fs::read_to_string(path).ok());
         text.iter()
             .flat_map(|t| t.lines())
             .filter_map(|line| {

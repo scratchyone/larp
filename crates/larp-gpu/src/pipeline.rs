@@ -370,7 +370,7 @@ impl Shader {
         }
         // `LARP_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
         // translated (`.dxil`), by the hash crash reports name it with
-        if let Some(dir) = std::env::var_os("LARP_SHADER_SAVE") {
+        if let Some(dir) = larp_core::switch::var_os("LARP_SHADER_SAVE") {
             let dir = std::path::PathBuf::from(dir);
             let _ = std::fs::create_dir_all(&dir);
             let stem = format!("{}.{}", self.hash, self.stage);
@@ -1119,7 +1119,7 @@ fn parse_skip_hashes(value: &str) -> Vec<String> {
 fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
     static HASHES: OnceLock<Vec<String>> = OnceLock::new();
     let hashes = HASHES.get_or_init(|| {
-        let value = std::env::var("LARP_SKIP_PIPELINES").unwrap_or_default();
+        let value = larp_core::switch::var("LARP_SKIP_PIPELINES").unwrap_or_default();
         parse_skip_hashes(&value)
     });
     if hashes.is_empty() {
@@ -1403,9 +1403,10 @@ pub(crate) extern "system" fn create_stream(
             return E_INVALIDARG;
         };
         if let Some(stage) = stage {
-            // SAFETY: a shader subobject has its bytecode at +8.
-            let code = unsafe { &*desc.stream.add(at + 8).cast::<Bytecode>() };
-            shaders.extend(copy(stage, code));
+            // SAFETY: `subobject_end` checked that the 24-byte shader
+            // subobject fits in `desc.stream`, with its `Bytecode` at +8.
+            let code = unsafe { desc.stream.add(at + 8).cast::<Bytecode>().read_unaligned() };
+            shaders.extend(copy(stage, &code));
         }
         // SAFETY: the subobject's data bytes, `data_size`, were checked above.
         unsafe {
@@ -1488,6 +1489,12 @@ pub fn holding_input() -> bool {
     make::holding_input()
 }
 
+/// Whether the keys that end the shader warm-up early (Enter, Space, the
+/// pad's A or Menu) are held, at each input poll (`make::warmup_skip_input`).
+pub fn warmup_skip_input(held: bool) {
+    make::warmup_skip_input(held);
+}
+
 /// Holds the calling title thread until every queued pipeline is made
 /// (`make::wait_until_all_made`).
 pub fn wait_until_all_made() {
@@ -1508,7 +1515,7 @@ pub use host::run_blob_compiler;
 /// `false`/`off`) restores the previous behavior.
 pub(crate) fn ram_fix_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| parse_ram_fix(std::env::var("LARP_PIPELINE_RAM_FIX").ok().as_deref()))
+    *ON.get_or_init(|| parse_ram_fix(larp_core::switch::var("LARP_PIPELINE_RAM_FIX").ok().as_deref()))
 }
 
 pub(crate) fn parse_ram_fix(raw: Option<&str>) -> bool {
@@ -1602,7 +1609,28 @@ pub(crate) fn live_quads_report() {
 
 #[cfg(test)]
 mod stream_tests {
-    use super::{subobject_data_size, subobject_end};
+    use super::{PIPELINE_IIDS, StreamDesc, create_stream, release, subobject_data_size, subobject_end};
+
+    #[test]
+    fn create_stream_reads_unaligned_shader_bytecode_without_ub() {
+        // Place a 24-byte vertex shader subobject (kind = 1, empty Bytecode at +8)
+        // at unaligned offsets (+1 and +4) inside an aligned backing buffer.
+        #[repr(align(8))]
+        struct Backing([u8; 32]);
+
+        for offset in [1usize, 4usize] {
+            let mut backing = Backing([0u8; 32]);
+            let subobject = &mut backing.0[offset..offset + 24];
+            subobject[0..4].copy_from_slice(&1u32.to_le_bytes()); // vertex shader
+
+            let desc = StreamDesc { size: 24, stream: subobject.as_ptr() };
+            let mut out = std::ptr::null();
+            let hr = create_stream(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut out);
+            assert_eq!(hr, 0, "offset {offset}: expected S_OK");
+            assert!(!out.is_null());
+            assert_eq!(release(out), 0);
+        }
+    }
 
     #[test]
     fn stream_subobject_bounds_allow_only_missing_final_padding() {

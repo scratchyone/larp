@@ -63,6 +63,9 @@ pub(super) enum Item {
     ShaderReload,
     /// Watches the shader replacements' folder (`larp_gpu::shader_reload`).
     ShaderWatch,
+    /// Runs the built-in benchmark, or cancels the one running
+    /// (`crate::benchroute::benchmark`).
+    Benchmark,
 }
 
 struct Section {
@@ -90,6 +93,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.output", &["+stretch"]),
             ("look.section.menu", &["*style", "*see", "*text", "*export", "*import", "*restart"]),
             ("look.section.shaders", &["*shader_reload", "*shader_watch"]),
+            ("look.section.warmup", &["+shader_warmup", "+shader_threads"]),
         ],
     ),
     (
@@ -104,6 +108,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "look.tab.hud",
         &[
+            ("look.section.benchmark", &["*benchmark"]),
             ("look.section.indicators", &["+advisor"]),
             (
                 "look.section.panels",
@@ -188,6 +193,9 @@ fn tabs(s: &State) -> Vec<Tab> {
                             }
                             if k == "*export" {
                                 return Some(Item::Export);
+                            }
+                            if k == "*benchmark" {
+                                return Some(Item::Benchmark);
                             }
                             if k == "*import" {
                                 return Some(Item::Import);
@@ -301,7 +309,7 @@ fn set_to(s: &mut State, item: Item, to: usize) {
         }
         Item::KeyboardDriving => menu::set_keyboard_driving(s, to != 0),
         Item::ShaderWatch => larp_gpu::shader_reload::set_watching(to != 0),
-        Item::Restart | Item::Export | Item::Import | Item::ShaderReload => {}
+        Item::Restart | Item::Export | Item::Import | Item::ShaderReload | Item::Benchmark => {}
     }
 }
 
@@ -371,6 +379,12 @@ pub(super) fn act_on(s: &mut State, act: u32) {
             Some(Item::Export) => {
                 if act & CONFIRM != 0 {
                     s.menu.note = Some(super::share::export(s));
+                }
+            }
+            Some(Item::Benchmark) => {
+                if act & CONFIRM != 0 {
+                    menu::benchmark_pressed(s);
+                    return;
                 }
             }
             Some(Item::Import) => {
@@ -596,6 +610,17 @@ fn view(s: &State) -> View {
                     dim: false,
                     pending: false,
                 },
+                Item::Benchmark => {
+                    let value = menu::benchmark_value().to_owned();
+                    Line::Row {
+                        label: t("bench.menu.label").to_owned(),
+                        value: value.clone(),
+                        values: vec![value],
+                        control: Control::Choice,
+                        dim: !crate::benchroute::benchmark::available(),
+                        pending: false,
+                    }
+                }
                 Item::Export => Line::Row {
                     label: t("look.share.export.label").to_owned(),
                     value: t("look.share.export.value").to_owned(),
@@ -748,6 +773,12 @@ fn view(s: &State) -> View {
             t("look.menu_style.label").to_owned(),
             t("look.menu_style.about").to_owned(),
             vec![(style_words[0].clone(), !menu::classic(s)), (style_words[1].clone(), menu::classic(s))],
+            Vec::new(),
+        ),
+        Some(Item::Benchmark) => (
+            t("bench.menu.label").to_owned(),
+            menu::benchmark_about(),
+            Vec::new(),
             Vec::new(),
         ),
         Some(Item::Export) => (

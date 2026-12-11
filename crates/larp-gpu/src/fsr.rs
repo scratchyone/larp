@@ -119,7 +119,7 @@ fn parse_without_auto_exposure(value: Option<&str>) -> bool {
 
 fn without_auto_exposure() -> bool {
     *WITHOUT_AUTO_EXPOSURE.get_or_init(|| {
-        parse_without_auto_exposure(std::env::var("LARP_FSR_AUTO_EXPOSURE").ok().as_deref())
+        parse_without_auto_exposure(larp_core::switch::var("LARP_FSR_AUTO_EXPOSURE").ok().as_deref())
     })
 }
 
@@ -133,7 +133,7 @@ fn parse_pre_exposure(value: Option<&str>) -> Option<f32> {
 
 fn pre_exposure_override() -> Option<f32> {
     *PRE_EXPOSURE
-        .get_or_init(|| parse_pre_exposure(std::env::var("LARP_FSR_PRE_EXPOSURE").ok().as_deref()))
+        .get_or_init(|| parse_pre_exposure(larp_core::switch::var("LARP_FSR_PRE_EXPOSURE").ok().as_deref()))
 }
 
 /// Each runtime's answer ([`ffx::Library`]), at the first ask.

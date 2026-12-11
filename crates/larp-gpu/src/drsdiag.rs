@@ -49,13 +49,13 @@ const GRID: u32 = 16;
 
 /// The scale asked for in `LARP_DRS_DIAG`, if it is one in (0.25, 1).
 pub fn asked() -> Option<f64> {
-    let v = std::env::var("LARP_DRS_DIAG").ok()?;
+    let v = larp_core::switch::var("LARP_DRS_DIAG").ok()?;
     let s: f64 = v.trim().parse().ok()?;
     (s.is_finite() && (0.25..1.0).contains(&s)).then_some(s)
 }
 
 fn seconds(name: &str, default: f64) -> Duration {
-    let s = std::env::var(name).ok().and_then(|v| v.trim().parse::<f64>().ok()).filter(|s| s.is_finite() && *s > 0.0);
+    let s = larp_core::switch::var(name).ok().and_then(|v| v.trim().parse::<f64>().ok()).filter(|s| s.is_finite() && *s > 0.0);
     Duration::from_secs_f64(s.unwrap_or(default))
 }
 

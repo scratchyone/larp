@@ -7,6 +7,13 @@
 //! `...CloseScreenshotStream` give the file's bytes back to the title (the
 //! title keeps a copy in its own gallery that way).
 //!
+//! The call answers once the frame is read back and the shot is encoded
+//! and saved after it (with `LARP_PHOTO_SUPERSAMPLE`, the frame is first
+//! drawn above the output size by the title's own scaling modes); an HDR frame
+//! is also saved as it was shown, as `<stem>.jxr` and `<stem>.hdr.png`
+//! beside the SDR `<stem>.png` (the title is told of the SDR file only).
+//! A note at the top of the picture says when a shot is saved.
+//!
 //! The folder is `LARP_SCREENSHOT_DIR`, else `Larp\<title>` in the user's
 //! Pictures folder.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -95,8 +102,13 @@ pub fn valid_local_id(id: &str) -> bool {
 }
 
 /// `Screenshot <date> <time>.png` in local time, `(2)`, `(3)`... after it
-/// if the folder has the name already.
+/// if the folder has the name already or a shot not yet saved holds it.
 fn new_local_id(folder: &Path) -> String {
+    new_local_id_skipping(folder, &[])
+}
+
+/// [`new_local_id`], also passing over the ids in `taken`.
+fn new_local_id_skipping(folder: &Path, taken: &[String]) -> String {
     // SAFETY: plain query into a local.
     let t = unsafe {
         let mut t = std::mem::zeroed();
@@ -107,13 +119,13 @@ fn new_local_id(folder: &Path) -> String {
         "Screenshot {:04}-{:02}-{:02} {:02}-{:02}-{:02}",
         t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
     );
-    unique_local_id(folder, &stem)
+    unique_local_id(folder, &stem, taken)
 }
 
-fn unique_local_id(folder: &Path, stem: &str) -> String {
+fn unique_local_id(folder: &Path, stem: &str, taken: &[String]) -> String {
     let mut id = format!("{stem}.png");
     let mut n = 2;
-    while folder.join(&id).exists() {
+    while folder.join(&id).exists() || taken.contains(&id) {
         id = format!("{stem} ({n}).png");
         n += 1;
     }
@@ -131,6 +143,29 @@ pub fn save(folder: &Path, id: &str, png: &[u8]) -> std::io::Result<PathBuf> {
         let _ = std::fs::remove_file(&part);
     })?;
     Ok(path)
+}
+
+/// Saves `shot` as `id` in `folder`, and an HDR shot's two HDR files beside
+/// it (`<stem>.jxr`, `<stem>.hdr.png`) before it, each whole or not at all;
+/// the path of the SDR file. An HDR file that cannot be written is logged
+/// and left out.
+pub fn save_shot(folder: &Path, id: &str, shot: &larp_gpu::screenshot::Shot) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(folder)?;
+    let stem = id.strip_suffix(".png").unwrap_or(id);
+    for (name, bytes) in [(format!("{stem}.jxr"), &shot.jxr), (format!("{stem}.hdr.png"), &shot.hdr_png)] {
+        if let Some(bytes) = bytes
+            && let Err(error) = save(folder, &name, bytes)
+        {
+            tracing::warn!(%error, path = %folder.join(&name).display(), "screenshot: HDR file not saved");
+        }
+    }
+    save(folder, id, &shot.png)
+}
+
+/// The note shown at the top once `shot` is saved as `id`.
+pub fn saved_note(id: &str, shot: &larp_gpu::screenshot::Shot) -> String {
+    let hdr = shot.jxr.is_some() || shot.hdr_png.is_some();
+    larp_core::i18n::format(if hdr { "screenshot.saved_hdr" } else { "screenshot.saved" }, &[&id])
 }
 
 /// Takes a shot with `take` (blocking), saves it in `folder` and fills
@@ -152,7 +187,7 @@ pub fn take_into(
         return E_FAIL;
     }
     let id = new_local_id(folder);
-    match save(folder, &id, &shot.png) {
+    match save_shot(folder, &id, &shot) {
         Ok(path) => {
             tracing::info!(
                 path = %path.display(),
@@ -160,6 +195,7 @@ pub fn take_into(
                 height = shot.height,
                 hdr = shot.hdr,
                 bytes = shot.png.len(),
+                hdr_files = shot.jxr.is_some() as u8 + shot.hdr_png.is_some() as u8,
                 "screenshot: saved"
             );
             write_result(result, &id);
@@ -179,32 +215,125 @@ fn write_result(result: &mut TakeScreenshotResult, id: &str) {
     result.available_formats = FORMAT_SDR;
 }
 
-/// `XAppCaptureTakeScreenshot(user, result)`. Blocks until the next frame
-/// is presented and saved. Called on the thread that presents (where that
-/// present cannot come while it waits), the shot is taken and saved after
-/// the call returns, under the id it gives.
+/// `LARP_PHOTO_SUPERSAMPLE`: render a photo's frame above the output size
+/// with the title's own scaling modes 11 to 15 (`5/4`, `3/2`, `7/4`, `2`,
+/// `5/2`), resolved to the output by its own temporal upscaler; off when
+/// unset. The mode for a value, and the ratio it names.
+pub fn supersample_mode(value: Option<&str>) -> Option<(i32, &'static str)> {
+    let v = value?.trim().trim_end_matches(['x', 'X']).replace(' ', "");
+    [(11, "5/4"), (12, "3/2"), (13, "7/4"), (14, "2"), (15, "5/2")]
+        .into_iter()
+        .find(|(_, ratio)| *ratio == v || (*ratio == "2" && (v == "2/1" || v == "2.0")) || (*ratio == "3/2" && v == "1.5"))
+}
+
+/// The ratio for the next shot: `supersample.txt` in the screenshots folder
+/// when it is there (its text as `LARP_PHOTO_SUPERSAMPLE`'s; `off` for none,
+/// so a session can switch without a restart), else `LARP_PHOTO_SUPERSAMPLE`.
+fn supersample(folder: &Path) -> Option<(i32, &'static str)> {
+    let text = std::fs::read_to_string(folder.join("supersample.txt")).ok();
+    let mode = match text {
+        Some(text) => supersample_mode(Some(&text)),
+        None => supersample_mode(std::env::var("LARP_PHOTO_SUPERSAMPLE").ok().as_deref()),
+    };
+    if let Some((mode, ratio)) = mode {
+        tracing::info!(mode, ratio, "photo: this shot is supersampled");
+    }
+    mode
+}
+
+/// Frames the title draws at a photo's render size before its shot: its
+/// temporal upscaler gathers them (the world stands still in Photo Mode).
+const SETTLE_FRAMES: u64 = 30;
+
+fn wait_until(timeout: Duration, done: impl Fn() -> bool) -> bool {
+    let until = Instant::now() + timeout;
+    while !done() {
+        if Instant::now() >= until {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(4));
+    }
+    true
+}
+
+/// A photo's frame at `mode`: the title's scaling mode and its own upscaler
+/// asked for, its frame reset waited for (it makes every render-size
+/// target again), then [`SETTLE_FRAMES`] frames. Blocks the calling thread
+/// (not the one that presents) for that long.
+fn supersample_begin(mode: i32, ratio: &str) {
+    let started = Instant::now();
+    let resets = larp_gpu::dlss::frame_resets();
+    let given = crate::settings::photo_scalings_given();
+    crate::settings::photo_scaling(Some(mode));
+    let taken = wait_until(Duration::from_secs(2), || crate::settings::photo_scalings_given() != given);
+    larp_gpu::dlss::photo_own(true);
+    let reset = taken && wait_until(Duration::from_secs(5), || larp_gpu::dlss::frame_resets() != resets);
+    let from = larp_gpu::frame::current();
+    let settled = wait_until(Duration::from_secs(5), || larp_gpu::frame::current() >= from + SETTLE_FRAMES);
+    tracing::info!(
+        mode,
+        ratio,
+        taken,
+        reset,
+        settled,
+        frames = larp_gpu::frame::current() - from,
+        ms = started.elapsed().as_millis() as u64,
+        "photo: supersampled frame asked for"
+    );
+}
+
+/// The title's scaling mode and upscaler given back after a supersampled
+/// photo; the title takes them at its next frame reset.
+fn supersample_end() {
+    crate::settings::photo_scaling(None);
+    larp_gpu::dlss::photo_own(false);
+    tracing::info!("photo: scaling mode and upscaler given back");
+}
+
+/// `XAppCaptureTakeScreenshot(user, result)`. Answers once the next frame
+/// presented has been read back, with the id the shot will have; it is
+/// encoded and saved after the call returns, and a stream opened on the id
+/// waits for the file. Called on the thread that presents (where a wait
+/// would be for a present that cannot come) it answers at once. With
+/// `LARP_PHOTO_SUPERSAMPLE` the frame is first drawn above the output size
+/// ([`supersample_begin`]). A note at the top says when it is saved.
 extern "system" fn take_screenshot(_: *const Object, _user: *const c_void, result: *mut TakeScreenshotResult) -> HRESULT {
     // SAFETY: the title passes room for the result, or null.
     let Some(result) = (unsafe { result.as_mut() }) else {
         return E_INVALIDARG;
     };
     let folder = folder();
-    let ticket = larp_gpu::screenshot::request();
-    if !larp_gpu::screenshot::on_presenting_thread() {
-        let hr = take_into(|| larp_gpu::screenshot::wait(ticket, TAKING), &folder, result);
-        if hr != S_OK {
-            larp_gpu::screenshot::cancel(ticket);
-        }
-        return hr;
-    }
     if let Err(error) = std::fs::create_dir_all(&folder) {
         tracing::warn!(%error, folder = %folder.display(), "screenshot: no folder for it");
-        larp_gpu::screenshot::cancel(ticket);
         return E_FAIL;
     }
-    let id = new_local_id(&folder);
+    let presenting = larp_gpu::screenshot::on_presenting_thread();
+    let supersampled = if presenting { None } else { supersample(&folder) };
+    if let Some((mode, ratio)) = supersampled {
+        supersample_begin(mode, ratio);
+    }
+    let ticket = larp_gpu::screenshot::request();
+    // Chosen and held under one lock: a second shot asked for before the
+    // first is saved gets a name of its own.
+    let id = {
+        let mut saving = saving();
+        let id = new_local_id_skipping(&folder, &saving);
+        saving.push(id.clone());
+        id
+    };
+    if !presenting {
+        let read = larp_gpu::screenshot::wait_read(ticket, TAKING);
+        if supersampled.is_some() {
+            supersample_end();
+        }
+        if !read {
+            tracing::warn!("screenshot: no frame was read back in time");
+            larp_gpu::screenshot::cancel(ticket);
+            saving().retain(|saving| *saving != id);
+            return E_FAIL;
+        }
+    }
     write_result(result, &id);
-    saving().push(id.clone());
     let later = {
         let id = id.clone();
         move || {
@@ -212,18 +341,26 @@ extern "system" fn take_screenshot(_: *const Object, _user: *const c_void, resul
             if shot.is_err() {
                 larp_gpu::screenshot::cancel(ticket);
             }
-            let saved = shot.and_then(|shot| {
-                save(&folder, &id, &shot.png).map_err(|e| e.to_string())?;
-                Ok(shot)
-            });
+            let saved = shot.and_then(|shot| save_shot(&folder, &id, &shot).map(|path| (path, shot)).map_err(|e| e.to_string()));
             match saved {
-                Ok(_) => tracing::info!(path = %folder.join(&id).display(), "screenshot: saved (after the call)"),
-                Err(error) => tracing::warn!(%error, "screenshot: not taken (after the call)"),
+                Ok((path, shot)) => {
+                    tracing::info!(
+                        path = %path.display(),
+                        width = shot.width,
+                        height = shot.height,
+                        hdr = shot.hdr,
+                        supersampled = supersampled.map_or("", |(_, ratio)| ratio),
+                        bytes = shot.png.len(),
+                        hdr_files = shot.jxr.is_some() as u8 + shot.hdr_png.is_some() as u8,
+                        "screenshot: saved"
+                    );
+                    larp_gpu::screenshot::toast(&saved_note(&id, &shot));
+                }
+                Err(error) => tracing::warn!(%error, "screenshot: not taken"),
             }
             saving().retain(|saving| *saving != id);
         }
     };
-    tracing::debug!(%id, "screenshot: asked on the presenting thread; saved at its next present");
     match std::thread::Builder::new().name("screenshot save".into()).spawn(later) {
         Ok(_) => S_OK,
         Err(error) => {
@@ -417,7 +554,7 @@ mod tests {
 
     fn shot() -> Arc<Shot> {
         let rgb: Vec<u8> = (0..4 * 3 * 3).map(|i| i as u8 * 7).collect();
-        Arc::new(Shot { width: 4, height: 3, hdr: false, png: encode_png(4, 3, &rgb) })
+        Arc::new(Shot { width: 4, height: 3, hdr: false, png: encode_png(4, 3, &rgb), hdr_png: None, jxr: None })
     }
 
     fn empty() -> TakeScreenshotResult {
@@ -454,6 +591,26 @@ mod tests {
         assert_eq!(take_into(|| Ok(taken.clone()), &folder, &mut again), S_OK);
         assert_ne!(id_of(&again), id);
         assert!(folder.join(id_of(&again)).exists());
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn an_hdr_shot_saves_its_hdr_files_beside_the_png() {
+        let folder = temp("hdr");
+        let mut hdr = (*shot()).clone();
+        hdr.hdr = true;
+        hdr.jxr = Some(b"II\xbc\x01jxr".to_vec());
+        hdr.hdr_png = Some(b"pq png".to_vec());
+        let path = save_shot(&folder, "Screenshot 1.png", &hdr).unwrap();
+        assert_eq!(path, folder.join("Screenshot 1.png"));
+        assert_eq!(std::fs::read(&path).unwrap(), hdr.png);
+        assert_eq!(std::fs::read(folder.join("Screenshot 1.jxr")).unwrap(), b"II\xbc\x01jxr");
+        assert_eq!(std::fs::read(folder.join("Screenshot 1.hdr.png")).unwrap(), b"pq png");
+        assert!(saved_note("Screenshot 1.png", &hdr).contains("Screenshot 1.png"));
+        let sdr = shot();
+        save_shot(&folder, "Screenshot 2.png", &sdr).unwrap();
+        assert!(!folder.join("Screenshot 2.jxr").exists() && !folder.join("Screenshot 2.hdr.png").exists());
+        assert_ne!(saved_note("Screenshot 2.png", &sdr), saved_note("Screenshot 2.png", &hdr));
         let _ = std::fs::remove_dir_all(&folder);
     }
 
@@ -522,13 +679,28 @@ mod tests {
     }
 
     #[test]
+    fn supersample_ratios_name_the_titles_modes() {
+        assert_eq!(supersample_mode(None), None);
+        assert_eq!(supersample_mode(Some("")), None);
+        assert_eq!(supersample_mode(Some("off")), None);
+        assert_eq!(supersample_mode(Some("5/4")), Some((11, "5/4")));
+        assert_eq!(supersample_mode(Some("1.5")), Some((12, "3/2")));
+        assert_eq!(supersample_mode(Some("2x")), Some((14, "2")));
+        assert_eq!(supersample_mode(Some(" 2/1 ")), Some((14, "2")));
+        assert_eq!(supersample_mode(Some("5/2")), Some((15, "5/2")));
+        assert_eq!(supersample_mode(Some("3")), None);
+    }
+
+    #[test]
     fn unique_ids_count_up() {
         let folder = temp("unique");
         std::fs::create_dir_all(&folder).unwrap();
-        assert_eq!(unique_local_id(&folder, "S"), "S.png");
+        assert_eq!(unique_local_id(&folder, "S", &[]), "S.png");
         std::fs::write(folder.join("S.png"), b"x").unwrap();
         std::fs::write(folder.join("S (2).png"), b"x").unwrap();
-        assert_eq!(unique_local_id(&folder, "S"), "S (3).png");
+        assert_eq!(unique_local_id(&folder, "S", &[]), "S (3).png");
+        // A shot not saved yet holds its name too.
+        assert_eq!(unique_local_id(&folder, "S", &["S (3).png".to_owned()]), "S (4).png");
         let _ = std::fs::remove_dir_all(&folder);
     }
 
