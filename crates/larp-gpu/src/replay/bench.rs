@@ -30,6 +30,14 @@ use std::time::Duration;
 /// once the card is done (they land on threads of their own).
 const PATIENCE: Duration = Duration::from_secs(5);
 
+/// Whether frames' oracles hash the card's state of every title resource:
+/// always in a capture (its golden oracle), in a replay only with
+/// `LARP_REPLAY_CARD=1`.
+fn card_hashes() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !super::replaying() || std::env::var("LARP_REPLAY_CARD").is_ok_and(|v| v == "1"))
+}
+
 /// How long a frame's end waits for its lists' times. The title records a
 /// frame's lists up to a present ahead, so some of a frame's lists are
 /// submitted only in the next: waiting the full patience for them cost
@@ -99,7 +107,10 @@ impl Bench {
         }
         self.timed = false;
         let mut checked: Vec<super::oracle::Entry> = Vec::new();
-        if repeat == 0 {
+        // The card's state of every title resource (hundreds of MB read
+        // back, a second a frame) only where asked: `LARP_REPLAY_CARD=1`, or
+        // a capture's golden oracle.
+        if repeat == 0 && card_hashes() {
             let mut sink = super::card::HashSink::default();
             match super::card::snapshot(&mut sink) {
                 Ok(()) => {
@@ -148,7 +159,18 @@ impl Bench {
                         };
                         self.oracle.write_all(super::oracle::lines(std::slice::from_ref(&e)).as_bytes())?;
                         checked.push(e);
-                        std::fs::write(self.out.join("present").join(format!("{frame:06}.png")), &shot.png)?;
+                        let path = self.out.join("present").join(format!("{frame:06}.png"));
+                        std::fs::write(&path, &shot.png)?;
+                        // A line at once per frame, for a smoke check that
+                        // stops at its first verdict.
+                        if let Ok(image) = super::png::decode(&shot.png) {
+                            println!(
+                                "replay: frame {frame} png={} nonblack={:.1}% trivial={}",
+                                path.display(),
+                                image.nonblack_share() * 100.0,
+                                if image.trivial().is_some() { "y" } else { "n" }
+                            );
+                        }
                     }
                 }
                 Err(e) => {

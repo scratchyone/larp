@@ -19,6 +19,16 @@ pub const ZERO_SHARE: f64 = 0.99;
 pub const DARK_MEAN: f64 = 2.0;
 
 impl Image {
+    /// The share of pixels that are not black (r = g = b = 0).
+    pub fn nonblack_share(&self) -> f64 {
+        let n = self.width as usize * self.height as usize;
+        if n == 0 {
+            return 0.0;
+        }
+        let black = (0..n).filter(|i| self.pixels[i * self.channels..i * self.channels + 3] == [0, 0, 0]).count();
+        1.0 - black as f64 / n as f64
+    }
+
     /// Why the picture is trivial ([`ZERO_SHARE`], [`DARK_MEAN`]), if it is.
     pub fn trivial(&self) -> Option<String> {
         let n = self.width as usize * self.height as usize;

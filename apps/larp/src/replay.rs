@@ -76,7 +76,11 @@ pub(crate) fn run(
         larp_gpu::replay::verify::start(&out, dir)?;
     }
     let options = larp_gpu::replay::play::Options {
-        last_frame: frames.map_or(0, |(_, end)| end),
+        // `--frames a:b`, else `LARP_REPLAY_FRAMES=<n>`: stop after frame n.
+        last_frame: frames.map_or_else(
+            || std::env::var("LARP_REPLAY_FRAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
+            |(_, end)| end,
+        ),
         trim: std::env::var_os("LARP_REPLAY_TRIM").is_some_and(|v| v == "1"),
         window: std::env::var("LARP_REPLAY_WINDOW_INDEX").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
     };
