@@ -102,7 +102,7 @@ pub(crate) fn parse(value: &str) -> Option<Schedule> {
 /// Reads `LARP_CPU_SAMPLE` and, if it is set, starts the sampling thread.
 /// `beside` is a file whose folder the output goes to (`crashes.log`).
 pub fn sample_cpu_on_schedule(beside: &Path) {
-    let Ok(value) = larp_core::switch::var("LARP_CPU_SAMPLE") else {
+    let Ok(value) = std::env::var("LARP_CPU_SAMPLE") else {
         return;
     };
     let Some(schedule) = parse(&value) else {
@@ -112,7 +112,7 @@ pub fn sample_cpu_on_schedule(beside: &Path) {
         );
         return;
     };
-    let out = larp_core::switch::var_os("LARP_CPU_SAMPLE_OUT")
+    let out = std::env::var_os("LARP_CPU_SAMPLE_OUT")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| {
