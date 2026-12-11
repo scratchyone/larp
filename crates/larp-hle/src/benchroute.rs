@@ -527,7 +527,7 @@ fn set_route(route: Route) {
 }
 
 fn flying() -> Option<&'static Scene> {
-    match route() {
+    match self::route() {
         Some(Route::Fly(s)) => Some(s),
         _ => None,
     }
@@ -2146,7 +2146,7 @@ unsafe fn install_route(blake3_hex: &str, base: usize, size: usize) -> &'static 
         // Idle until the menu asks: no route flies.
         return "none";
     }
-    match route() {
+    match self::route() {
         Some(Route::Fly(s)) => s.cinema.camera.mode(),
         Some(Route::Scout) => "scout",
         None => "off",
