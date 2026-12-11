@@ -360,20 +360,12 @@ impl Watch {
 }
 
 fn flag_on(value: Option<&std::ffi::OsStr>) -> bool {
-    value
-        .and_then(|v| v.to_str())
-        .map(str::trim)
-        .is_none_or(|v| {
-            v != "0"
-                && !v.eq_ignore_ascii_case("off")
-                && !v.eq_ignore_ascii_case("false")
-                && !v.eq_ignore_ascii_case("no")
-        })
+    larp_core::switch::value_flag("LARP_SESSION_WATCH", value, true)
 }
 
 fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| flag_on(std::env::var_os("LARP_SESSION_WATCH").as_deref()))
+    *ON.get_or_init(|| flag_on(larp_core::switch::var_os("LARP_SESSION_WATCH").as_deref()))
 }
 
 /// The account's figures as they stand: the system's count, the layer's

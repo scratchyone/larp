@@ -79,14 +79,16 @@ pub fn enabled() -> bool {
 }
 
 pub(crate) fn parse_off(value: Option<&str>) -> bool {
-    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
+    value.is_some_and(|v| {
+        !v.trim().is_empty() && !larp_core::switch::value_flag("LARP_MFG_UNLOCKER", Some(std::ffi::OsStr::new(v)), true)
+    })
 }
 
 /// Whether `LARP_MFG_UNLOCKER` says off in so many words (`0`, `false`, `off`, `no`). Unset is
 /// not that: an MFG Unlocker the user put in larp's own folder is then used without being asked
 /// for (`larp run` identifies the file by its version resource); this is how to keep it out.
 pub fn explicitly_off() -> bool {
-    parse_off(std::env::var("LARP_MFG_UNLOCKER").ok().as_deref())
+    parse_off(larp_core::switch::var("LARP_MFG_UNLOCKER").ok().as_deref())
 }
 
 /// What `larp run` found of OptiScaler beside `larp.exe`, in a sentence for the menu's status.

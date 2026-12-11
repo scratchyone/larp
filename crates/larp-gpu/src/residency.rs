@@ -124,7 +124,7 @@ pub(crate) fn enabled() -> bool {
 pub(crate) fn alias_pool() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = enabled() && flag_on(std::env::var_os("LARP_RESIDENCY_ALIAS_POOL").as_deref());
+        let on = enabled() && flag_on(larp_core::switch::var_os("LARP_RESIDENCY_ALIAS_POOL").as_deref());
         tracing::info!(on, "residency: the shared alias pool's heaps at the render targets' priority (LARP_RESIDENCY_ALIAS_POOL)");
         on
     })

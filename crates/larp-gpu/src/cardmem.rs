@@ -598,7 +598,7 @@ pub(crate) fn share_pool() -> bool {
 /// the run, whatever the card.
 pub(crate) fn pack_copies() -> bool {
     static ASKED: std::sync::LazyLock<Option<bool>> =
-        std::sync::LazyLock::new(|| match std::env::var("LARP_PACK_COPIES").as_deref() {
+        std::sync::LazyLock::new(|| match larp_core::switch::var("LARP_PACK_COPIES").as_deref() {
             Ok("1") => Some(true),
             Ok("0") => Some(false),
             _ => None,
