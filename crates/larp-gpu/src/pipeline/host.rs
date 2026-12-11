@@ -3208,16 +3208,8 @@ pub(crate) struct LazySplit {
     samplers: Vec<StaticSamplerKey>,
     first: (usize, usize),
     bound: Vec<Stage>,
-    blend: D3D12_BLEND_DESC,
-    targets: D3D12_RT_FORMAT_ARRAY,
-    rasterizer: D3D12_RASTERIZER_DESC,
-    depth: D3D12_DEPTH_STENCIL_DESC,
-    depth1: D3D12_DEPTH_STENCIL_DESC1,
-    depth_format: DXGI_FORMAT,
-    samples: DXGI_SAMPLE_DESC,
+    look: SplitLook,
     title_sample_mask: u32,
-    sample_mask: u32,
-    state: String,
     shaders: Vec<Arc<Shader>>,
     queued: std::sync::atomic::AtomicBool,
     made: OnceLock<Option<Box<crate::meshsplit::SplitHost>>>,
@@ -3260,16 +3252,8 @@ impl LazySplit {
             samplers: samplers.to_vec(),
             first,
             bound: bound.to_vec(),
-            blend: g.blend,
-            targets: g.targets,
-            rasterizer: g.rasterizer,
-            depth: g.depth,
-            depth1: g.depth1(),
-            depth_format: g.depth_format,
-            samples: g.samples,
+            look: SplitLook::new(g, sample_mask, state),
             title_sample_mask: g.sample_mask,
-            sample_mask,
-            state: state.to_owned(),
             shaders: shaders.to_vec(),
             queued: std::sync::atomic::AtomicBool::new(false),
             made: OnceLock::new(),
@@ -3339,53 +3323,71 @@ impl LazySplit {
     }
 }
 
-/// The vertex split of a mesh pipeline (`crate::meshsplit`) from what it
-/// keeps for it (`l`): its mesh stage's split for the pixel stage's code
-/// `pixel` (`Shader::split_code`, kept on the disk), the split's root
-/// signatures ([`split_root_keys`]), its index program's compute pipeline
-/// and its graphics pipeline (the vertex program, the pixel stage, the
-/// title's state), each through the pipeline cache.
-fn mesh_split(l: &LazySplit, pixel: Option<&[u8]>) -> Made {
-    use windows::core::Interface;
-    let (device, shaders, g_samples) = (&l.device, &l.shaders, l.samples);
-    // The split's first-lane reads are proven for host waves of 32 that run
-    // aligned runs of the group's threads.
-    if !larp_shader::emit::host_uses_wave32() {
-        crate::meshsplit::MADE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        crate::meshsplit::refused_at(4, &l.ms.hash);
-        return Made::Refused;
-    }
-    // (A refusal of the split translation is counted where it is made.)
-    let Some(split) = l.ms.split_code(None) else {
-        return Made::Refused;
-    };
-    let refused = |what: &str, e: Option<&windows::core::Error>| {
-        if super::blobs::passed_over() {
-            return Made::Later;
+/// The title's graphics state a split's graphics pipeline is made with.
+struct SplitLook {
+    blend: D3D12_BLEND_DESC,
+    targets: D3D12_RT_FORMAT_ARRAY,
+    rasterizer: D3D12_RASTERIZER_DESC,
+    depth: D3D12_DEPTH_STENCIL_DESC,
+    depth1: D3D12_DEPTH_STENCIL_DESC1,
+    depth_format: DXGI_FORMAT,
+    samples: DXGI_SAMPLE_DESC,
+    sample_mask: u32,
+    state: String,
+}
+
+impl SplitLook {
+    fn new(g: &GraphicsState, sample_mask: u32, state: &str) -> SplitLook {
+        SplitLook {
+            blend: g.blend,
+            targets: g.targets,
+            rasterizer: g.rasterizer,
+            depth: g.depth,
+            depth1: g.depth1(),
+            depth_format: g.depth_format,
+            samples: g.samples,
+            sample_mask,
+            state: state.to_owned(),
         }
-        crate::meshsplit::MADE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let step = match what {
-            "index program" => 6,
-            "graphics pipeline" => 7,
-            _ => 5,
-        };
-        crate::meshsplit::refused_at(step, &format!("{what}: {e:?} {shaders:?}"));
-        Made::Refused
+    }
+}
+
+/// A split's root signatures and pipelines ([`split_pipelines`]).
+struct SplitPipelines {
+    groot: Arc<CachedRootSignature>,
+    croot: Arc<CachedRootSignature>,
+    cs: ID3D12PipelineState,
+    gfx: ID3D12PipelineState,
+    /// The mesh stage's root parameters, mirrored first in the index program's.
+    mirrored: u32,
+    /// The index program's root parameter of its output.
+    out_param: u32,
+}
+
+/// The root signatures ([`split_root_keys`]) and the two pipelines of a
+/// mesh pipeline's split `split`: its index program's compute pipeline, and
+/// its graphics pipeline (the vertex program, the pixel stage's code `pixel`,
+/// the title's state `look`), each through the pipeline cache. A refusal
+/// names the step that refused.
+#[allow(clippy::type_complexity)]
+fn split_pipelines(
+    device: &ID3D12Device,
+    params: &[RootParamKey],
+    samplers: &[StaticSamplerKey],
+    first: (usize, usize),
+    look: &SplitLook,
+    split: &crate::meshsplit::SplitCode,
+    pixel: Option<&[u8]>,
+) -> Result<SplitPipelines, (&'static str, Option<windows::core::Error>)> {
+    use windows::core::Interface;
+    let Some(((gp, gs), (cp, cs))) = split_root_keys(params, samplers, first) else {
+        return Err(("root parameters", None));
     };
-    let Some(((gp, gs), (cp, cs))) = split_root_keys(&l.params, &l.samplers, l.first) else {
-        return refused("root parameters", None);
-    };
-    let mirrored = l.first.0 as u32;
+    let mirrored = first.0 as u32;
     let out_param = cp.len() as u32 - 1;
     let key = |compute, params, samplers| RootSignatureKey { device: device.as_raw() as usize, compute, params, samplers };
-    let groot = match cached_root_signature(device, key(false, gp, gs)) {
-        Ok(r) => r,
-        Err(e) => return refused("graphics root signature", Some(&e)),
-    };
-    let croot = match cached_root_signature(device, key(true, cp, cs)) {
-        Ok(r) => r,
-        Err(e) => return refused("compute root signature", Some(&e)),
-    };
+    let groot = cached_root_signature(device, key(false, gp, gs)).map_err(|e| ("graphics root signature", Some(e)))?;
+    let croot = cached_root_signature(device, key(true, cp, cs)).map_err(|e| ("compute root signature", Some(e)))?;
     let code = |b: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: b.as_ptr().cast(), BytecodeLength: b.len() };
     let cs_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
         // SAFETY: a borrowed pointer the description never releases.
@@ -3400,37 +3402,72 @@ fn mesh_split(l: &LazySplit, pixel: Option<&[u8]>) -> Made {
         super::blobs::LibraryLoad::Compute(device, &cs_desc),
         // SAFETY: the description points at live data; the cached blob outlives the call.
         |cached| unsafe { device.CreateComputePipelineState(&*with_cached(&cs_desc, cached, |d, c| d.CachedPSO = c)) },
-    );
-    let cs = match cs {
-        Ok(cs) => cs,
-        Err(e) => return refused("index program", Some(&e)),
-    };
+    )
+    .map_err(|e| ("index program", Some(e)))?;
     let ps_bytes = pixel.unwrap_or_default();
     let null_ps = crate::perf_flags::mesh_null_ps() && !ps_bytes.is_empty();
-    let blend = host_blend(&l.blend, &l.targets);
+    let blend = host_blend(&look.blend, &look.targets);
     let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
         // SAFETY: a borrowed pointer the description never releases.
         pRootSignature: unsafe { std::mem::transmute_copy(&groot.root) },
         VS: code(&split.vs),
         PS: if null_ps || ps_bytes.is_empty() { D3D12_SHADER_BYTECODE::default() } else { code(ps_bytes) },
         BlendState: if null_ps { crate::meshsplit::null_blend(blend) } else { blend },
-        SampleMask: l.sample_mask,
-        RasterizerState: l.rasterizer,
-        DepthStencilState: l.depth,
+        SampleMask: look.sample_mask,
+        RasterizerState: look.rasterizer,
+        DepthStencilState: look.depth,
         IBStripCutValue: D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED,
         PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
-        NumRenderTargets: l.targets.NumRenderTargets,
-        RTVFormats: l.targets.RTFormats,
-        DSVFormat: l.depth_format,
-        SampleDesc: g_samples,
+        NumRenderTargets: look.targets.NumRenderTargets,
+        RTVFormats: look.targets.RTFormats,
+        DSVFormat: look.depth_format,
+        SampleDesc: look.samples,
         ..Default::default()
     };
     let ps_named: &[u8] = if null_ps { &[] } else { ps_bytes };
-    let gfx_name = super::rolling::content_pso_name("mesh split graphics", &groot.blob, &[&split.vs, ps_named], &l.state);
-    let gfx = match graphics_depth_bounds_pipeline(device, &groot.root, &desc, l.depth1, &gfx_name) {
-        Ok(p) => p,
-        Err(e) => return refused("graphics pipeline", Some(&e)),
+    let gfx_name = super::rolling::content_pso_name("mesh split graphics", &groot.blob, &[&split.vs, ps_named], &look.state);
+    let gfx = graphics_depth_bounds_pipeline(device, &groot.root, &desc, look.depth1, &gfx_name)
+        .map_err(|e| ("graphics pipeline", Some(e)))?;
+    Ok(SplitPipelines { groot, croot, cs, gfx, mirrored, out_param })
+}
+
+/// The vertex split of a mesh pipeline (`crate::meshsplit`) from what it
+/// keeps for it (`l`): its mesh stage's split for the pixel stage's code
+/// `pixel` (`Shader::split_code`, kept on the disk), the split's root
+/// signatures ([`split_root_keys`]), its index program's compute pipeline
+/// and its graphics pipeline (the vertex program, the pixel stage, the
+/// title's state), each through the pipeline cache.
+fn mesh_split(l: &LazySplit, pixel: Option<&[u8]>) -> Made {
+    use windows::core::Interface;
+    let (device, shaders, g_samples) = (&l.device, &l.shaders, l.look.samples);
+    // The split's first-lane reads are proven for host waves of 32 that run
+    // aligned runs of the group's threads.
+    if !larp_shader::emit::host_uses_wave32() {
+        crate::meshsplit::MADE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        crate::meshsplit::refused_at(4, &l.ms.hash);
+        return Made::Refused;
+    }
+    // (A refusal of the split translation is counted where it is made.)
+    let Some(split) = l.ms.split_code(None) else {
+        return Made::Refused;
     };
+    let SplitPipelines { groot, croot, cs, gfx, mirrored, out_param } =
+        match split_pipelines(device, &l.params, &l.samplers, l.first, &l.look, &split, pixel) {
+            Ok(made) => made,
+            Err((what, e)) => {
+                if super::blobs::passed_over() {
+                    return Made::Later;
+                }
+                crate::meshsplit::MADE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let step = match what {
+                    "index program" => 6,
+                    "graphics pipeline" => 7,
+                    _ => 5,
+                };
+                crate::meshsplit::refused_at(step, &format!("{what}: {e:?} {shaders:?}"));
+                return Made::Refused;
+            }
+        };
     crate::host::name(&gfx, || format!("{shaders:?} split"));
     crate::host::name(&cs, || format!("{shaders:?} split index"));
     crate::meshsplit::MADE[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -5291,5 +5328,350 @@ void main(float4 pos : SV_Position) {
             assert_eq!(second, quad(0).to_vec(), "the second dispatch's indices, at its own place (batched {batch})");
             assert_eq!(counted, vec![256, 256, 256, 0], "pixels drawn a column (batched {batch})");
         }
+    }
+
+    /// A value of a `{:#?}` print: a struct, a tuple (named or not), a list or a word.
+    #[derive(Debug)]
+    enum Printed {
+        Struct(Vec<(String, Printed)>),
+        Tuple(String, Vec<Printed>),
+        List(Vec<Printed>),
+        Word(String),
+    }
+
+    impl Printed {
+        fn parse(text: &str) -> Printed {
+            let mut tokens = Vec::new();
+            let mut word = String::new();
+            for c in text.chars() {
+                if c.is_alphanumeric() || matches!(c, '_' | '.' | '-' | '+') {
+                    word.push(c);
+                    continue;
+                }
+                if !word.is_empty() {
+                    tokens.push(std::mem::take(&mut word));
+                }
+                if "{}[](),:".contains(c) {
+                    tokens.push(c.to_string());
+                }
+            }
+            if !word.is_empty() {
+                tokens.push(word);
+            }
+            let mut at = 0;
+            Self::value(&tokens, &mut at)
+        }
+
+        fn value(t: &[String], at: &mut usize) -> Printed {
+            let items = |t: &[String], at: &mut usize, close: &str| {
+                let mut v = Vec::new();
+                while t[*at] != close {
+                    v.push(Self::value(t, at));
+                    if t[*at] == "," {
+                        *at += 1;
+                    }
+                }
+                *at += 1;
+                v
+            };
+            let head = t[*at].clone();
+            *at += 1;
+            match head.as_str() {
+                "[" => Printed::List(items(t, at, "]")),
+                "(" => Printed::Tuple(String::new(), items(t, at, ")")),
+                _ if t.get(*at).is_some_and(|n| n == "(") => {
+                    *at += 1;
+                    Printed::Tuple(head, items(t, at, ")"))
+                }
+                _ if t.get(*at).is_some_and(|n| n == "{") => {
+                    *at += 1;
+                    let mut fields = Vec::new();
+                    while t[*at] != "}" {
+                        let name = t[*at].clone();
+                        assert_eq!(t[*at + 1], ":", "a field name before {name}");
+                        *at += 2;
+                        fields.push((name, Self::value(t, at)));
+                        if t[*at] == "," {
+                            *at += 1;
+                        }
+                    }
+                    *at += 1;
+                    Printed::Struct(fields)
+                }
+                _ => Printed::Word(head),
+            }
+        }
+
+        fn field(&self, name: &str) -> &Printed {
+            match self {
+                Printed::Struct(fields) => &fields.iter().find(|(n, _)| n == name).unwrap_or_else(|| panic!("no field {name}")).1,
+                _ => panic!("not a struct: {self:?}"),
+            }
+        }
+
+        fn list(&self) -> &[Printed] {
+            match self {
+                Printed::List(v) => v,
+                _ => panic!("not a list: {self:?}"),
+            }
+        }
+
+        fn num<T: std::str::FromStr>(&self) -> T {
+            match self {
+                Printed::Word(w) => w.parse().unwrap_or_else(|_| panic!("not a number: {w}")),
+                _ => panic!("not a word: {self:?}"),
+            }
+        }
+    }
+
+    /// The bindings of a translated program from its `{:#?}` print
+    /// (`<stage>.host.txt` of a replay case) and its DXIL.
+    fn printed_host(text: &str, dxil: Vec<u8>) -> larp_shader::emit::HostShader {
+        let p = Printed::parse(text.split("\n(dxil").next().unwrap_or(text).trim_start_matches("HostShader"));
+        let bytes = |name: &str| p.field(name).list().iter().map(Printed::num::<u8>).collect::<Vec<u8>>();
+        let stage = match p.field("stage") {
+            Printed::Word(w) => match w.as_str() {
+                "Vs" => larp_shader::HwStage::Vs,
+                "Ps" => larp_shader::HwStage::Ps,
+                "Ms" => larp_shader::HwStage::Ms,
+                "Cs" => larp_shader::HwStage::Cs,
+                other => panic!("stage {other}"),
+            },
+            other => panic!("stage {other:?}"),
+        };
+        let user_data = p
+            .field("user_data")
+            .list()
+            .iter()
+            .map(|u| larp_shader::emit::UserData {
+                index: u.field("index").num(),
+                slot: u.field("slot").num(),
+                root: match u.field("root") {
+                    Printed::Word(w) => match w.as_str() {
+                        "Constants" => larp_shader::RootType::Constants,
+                        "Descriptor" => larp_shader::RootType::Descriptor,
+                        "Table" => larp_shader::RootType::Table,
+                        "ImmediateSampler" => larp_shader::RootType::ImmediateSampler,
+                        "ResourceHeap" => larp_shader::RootType::ResourceHeap,
+                        "SamplerHeap" => larp_shader::RootType::SamplerHeap,
+                        other => panic!("root {other}"),
+                    },
+                    Printed::Tuple(name, v) if name == "Other" => larp_shader::RootType::Other(v[0].num()),
+                    other => panic!("root {other:?}"),
+                },
+                dword: u.field("dword").num(),
+            })
+            .collect();
+        let static_samplers = p
+            .field("static_samplers")
+            .list()
+            .iter()
+            .map(|s| {
+                let address: Vec<u32> = s.field("address").list().iter().map(Printed::num).collect();
+                larp_shader::emit::StaticSampler {
+                    filter: s.field("filter").num(),
+                    address: [address[0], address[1], address[2]],
+                    mip_lod_bias: s.field("mip_lod_bias").num(),
+                    max_anisotropy: s.field("max_anisotropy").num(),
+                    comparison: s.field("comparison").num(),
+                    border: s.field("border").num(),
+                    min_lod: s.field("min_lod").num(),
+                    max_lod: s.field("max_lod").num(),
+                }
+            })
+            .collect();
+        assert!(p.field("root_indexed_views").list().is_empty(), "root indexed views are not replayed");
+        larp_shader::emit::HostShader {
+            stage,
+            dxil,
+            user_data,
+            samplers: Vec::new(),
+            static_samplers,
+            root_cbvs: bytes("root_cbvs"),
+            root_srvs: bytes("root_srvs"),
+            root_uavs: bytes("root_uavs"),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0, 0],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn mesh_split_printed_host_reads_bindings_and_samplers() {
+        let text = "HostShader {\n    stage: Ms,\n    dxil: [],\n    user_data: [\n        UserData {\n            index: 13,\n            slot: 4,\n            root: Constants,\n            dword: 0,\n        },\n        UserData {\n            index: 17,\n            slot: 0,\n            root: Other(\n                266,\n            ),\n            dword: 0,\n        },\n    ],\n    samplers: [],\n    static_samplers: [\n        StaticSampler {\n            filter: 149,\n            address: [\n                4,\n                4,\n                3,\n            ],\n            mip_lod_bias: -0.5,\n            max_anisotropy: 16,\n            comparison: 1,\n            border: 0,\n            min_lod: 0.0,\n            max_lod: 3.4028235e38,\n        },\n    ],\n    root_cbvs: [],\n    root_srvs: [\n        252,\n        3,\n    ],\n    root_uavs: [\n        240,\n    ],\n    root_indexed_views: [],\n    half_views: [],\n    half_accesses: 0,\n    lds_meetings: [\n        0,\n        0,\n    ],\n    constant_reads: [\n        (\n            1,\n            72,\n            480,\n            0,\n        ),\n    ],\n    slot_views: [],\n}\n(dxil: 26698 bytes, in the .dxil file)\n";
+        let h = printed_host(text, vec![1, 2]);
+        assert_eq!(h.stage, larp_shader::HwStage::Ms);
+        assert_eq!(h.user_data_dwords(), 20);
+        assert_eq!(h.user_data[1].root, larp_shader::RootType::Other(266));
+        assert_eq!((h.root_srvs.as_slice(), h.root_uavs.as_slice(), h.dxil.as_slice()), (&[252, 3][..], &[240][..], &[1, 2][..]));
+        assert_eq!(
+            h.static_samplers,
+            vec![larp_shader::emit::StaticSampler {
+                filter: 149,
+                address: [4, 4, 3],
+                mip_lod_bias: -0.5,
+                max_anisotropy: 16,
+                comparison: 1,
+                border: 0,
+                min_lod: 0.0,
+                max_lod: f32::MAX,
+            }]
+        );
+    }
+
+    /// Makes, for every case under `LARP_REPLAY_CASES` (a directory of
+    /// `<ms>_<ps>/` with the programs' `.dxil`, `<stage>.host.txt` and
+    /// `case.json`), the mesh pipeline and its split's pipelines as the host
+    /// makes them (`root_keys_for_stage`, `mesh_pipeline`, `split_pipelines`)
+    /// on a device with the debug layer, and writes what each came to with
+    /// the debug layer's messages to `LARP_REPLAY_CSV` (default
+    /// `replay.csv` in the cases' directory). The title's graphics state is
+    /// not in the cases: one render target of RGBA8, a 32-bit float depth
+    /// target, the rest D3D12's defaults.
+    #[test]
+    #[ignore = "needs a D3D12 GPU with mesh shaders and LARP_REPLAY_CASES (windy)"]
+    fn split_pso_replay() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        let dir = std::path::PathBuf::from(std::env::var("LARP_REPLAY_CASES").expect("LARP_REPLAY_CASES"));
+        let csv_path = std::env::var("LARP_REPLAY_CSV").map_or_else(|_| dir.join("replay.csv"), std::path::PathBuf::from);
+        // SAFETY: plain debug layer and device creation on the default adapter.
+        let (device, queue) = unsafe {
+            let mut debug: Option<ID3D12Debug> = None;
+            D3D12GetDebugInterface(&mut debug).expect("the debug layer");
+            debug.expect("the debug layer").EnableDebugLayer();
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).expect("D3D12CreateDevice");
+            let device = device.unwrap();
+            let queue: ID3D12InfoQueue = device.cast().expect("the debug layer's messages");
+            (device, queue)
+        };
+        let drain = || -> Vec<String> {
+            let mut out = Vec::new();
+            // SAFETY: each message is read into a buffer of the size the queue reports.
+            unsafe {
+                for i in 0..queue.GetNumStoredMessages() {
+                    let mut size = 0;
+                    if queue.GetMessage(i, None, &mut size).is_err() || size == 0 {
+                        continue;
+                    }
+                    let mut buffer = vec![0u64; size.div_ceil(8)];
+                    let m = buffer.as_mut_ptr().cast::<D3D12_MESSAGE>();
+                    if queue.GetMessage(i, Some(m), &mut size).is_ok() {
+                        let m = &*m;
+                        let text = String::from_utf8_lossy(std::slice::from_raw_parts(m.pDescription, m.DescriptionByteLength));
+                        out.push(format!("[{} sev{}] {}", m.ID.0, m.Severity.0, text.trim_end_matches('\0')));
+                    }
+                }
+                queue.ClearStoredMessages();
+            }
+            out
+        };
+        let g = GraphicsState {
+            targets: D3D12_RT_FORMAT_ARRAY {
+                RTFormats: [
+                    DXGI_FORMAT_R8G8B8A8_UNORM,
+                    DXGI_FORMAT_UNKNOWN,
+                    DXGI_FORMAT_UNKNOWN,
+                    DXGI_FORMAT_UNKNOWN,
+                    DXGI_FORMAT_UNKNOWN,
+                    DXGI_FORMAT_UNKNOWN,
+                    DXGI_FORMAT_UNKNOWN,
+                    DXGI_FORMAT_UNKNOWN,
+                ],
+                NumRenderTargets: 1,
+            },
+            depth_format: DXGI_FORMAT_D32_FLOAT,
+            topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+            ..GraphicsState::default()
+        };
+        let look = SplitLook::new(&g, u32::MAX, "replay");
+        let code = |b: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: b.as_ptr().cast(), BytecodeLength: b.len() };
+        let mut rows = vec!["case,pso,result,messages".to_owned()];
+        let mut cases: Vec<_> = std::fs::read_dir(&dir)
+            .expect("the cases")
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.join("case.json").is_file())
+            .collect();
+        cases.sort();
+        let (mut split_ok, mut split_tried) = (0, 0);
+        for case in &cases {
+            let name = case.file_name().unwrap().to_string_lossy().into_owned();
+            let read = |f: &str| std::fs::read(case.join(f)).ok();
+            let host = |stage: &str| {
+                let dxil = read(&format!("{stage}.dxil"))?;
+                let text = std::fs::read_to_string(case.join(format!("{stage}.host.txt"))).ok()?;
+                Some(printed_host(&text, dxil))
+            };
+            let json = String::from_utf8(read("case.json").expect("case.json")).expect("case.json is text");
+            let field = |key: &str| {
+                let at = json.find(&format!("\"{key}\":"))? + key.len() + 3;
+                let rest = &json[at..];
+                Some(rest[..rest.find([',', '}'])?].trim().to_owned())
+            };
+            let mut row = |pso: &str, result: String, messages: Vec<String>| {
+                let messages = messages.join(" | ").replace('"', "'");
+                println!("{name} {pso}: {result} {messages}");
+                rows.push(format!("{name},{pso},\"{result}\",\"{messages}\""));
+            };
+            let (Some(ms), Some(ps)) = (host("ms"), host("ps")) else {
+                row("case", "no ms or ps".to_owned(), Vec::new());
+                continue;
+            };
+            let split = match (read("vs.dxil"), read("cs.dxil")) {
+                (Some(vs), Some(cs)) => Some(crate::meshsplit::SplitCode {
+                    vs,
+                    cs,
+                    lanes: field("lanes").and_then(|v| v.parse().ok()).unwrap_or(0),
+                    max_prims: field("max_prims").and_then(|v| v.parse().ok()).unwrap_or(0),
+                }),
+                _ => None,
+            };
+            let over = larp_shader::emit::mesh_outputs_over_limit(&ms.dxil);
+            let mut pixels = vec![("", ps)];
+            if field("ps_quad").as_deref() == Some("true")
+                && let Some(quad) = host("ps_quad")
+            {
+                pixels.push(("_quad", quad));
+            }
+            for (suffix, ps) in &pixels {
+                let (mut params, mut samplers) = (Vec::new(), Vec::new());
+                root_keys_for_stage(&ms, D3D12_SHADER_VISIBILITY_MESH, &mut params, &mut samplers);
+                let first = (params.len(), samplers.len());
+                root_keys_for_stage(ps, D3D12_SHADER_VISIBILITY_PIXEL, &mut params, &mut samplers);
+                drain();
+                let key = RootSignatureKey { device: device.as_raw() as usize, compute: false, params: params.clone(), samplers: samplers.clone() };
+                let control = cached_root_signature(&device, key).and_then(|root| {
+                    mesh_pipeline(&device, &root.root, code(&ms.dxil), code(&ps.dxil), &g, u32::MAX, false, false, &format!("replay {name} control{suffix}"))
+                });
+                row(&format!("control{suffix}"), match &control {
+                    Ok(_) => "ok".to_owned(),
+                    Err(e) => format!("{:#010x} {}", e.code().0, e.message()),
+                }, drain());
+                let Some(split) = &split else {
+                    row(&format!("split{suffix}"), "no vs/cs in the case".to_owned(), Vec::new());
+                    continue;
+                };
+                let compatible = larp_shader::emit::split_pixel_compatible(&ms.dxil, &ps.dxil);
+                row(&format!("checks{suffix}"), format!("over_limit={over} pixel_compatible={compatible:?}"), Vec::new());
+                for (pso, pixel) in [(format!("split{suffix}"), Some(ps.dxil.as_slice())), (format!("split_vs_only{suffix}"), None)] {
+                    let made = split_pipelines(&device, &params, &samplers, first, &look, split, pixel);
+                    if pixel.is_some() {
+                        split_tried += 1;
+                        split_ok += usize::from(made.is_ok());
+                    }
+                    row(&pso, match &made {
+                        Ok(_) => "ok".to_owned(),
+                        Err((what, Some(e))) => format!("{what}: {:#010x} {}", e.code().0, e.message()),
+                        Err((what, None)) => format!("{what}: refused"),
+                    }, drain());
+                }
+            }
+        }
+        rows.push(format!("summary,split,\"{split_ok} of {split_tried} ok\",\"\""));
+        std::fs::write(&csv_path, rows.join("\n") + "\n").expect("the csv");
+        println!("split pipelines made: {split_ok} of {split_tried}; {}", csv_path.display());
     }
 }
