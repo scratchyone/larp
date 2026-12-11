@@ -273,8 +273,68 @@ pub(crate) enum Why {
     Full,
 }
 
+/// What ends a window, besides [`Why`]: the title's next command, one the
+/// window does not see.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum End {
+    /// A command that flushes the draw batches for this reason first.
+    Batch(crate::draw::Why),
+    /// A title draw.
+    Draw,
+    /// A title barrier call the window may not take in, and why
+    /// (`crate::barriers::NOT_OWABLE`).
+    Barrier(u8),
+    Other,
+}
+
+const ENDS: usize = crate::draw::Why::COUNT + 2 + crate::barriers::NOT_OWABLE.len();
+
+impl End {
+    fn index(self) -> usize {
+        use crate::draw::Why as W;
+        match self {
+            End::Batch(w) => w as usize,
+            End::Draw => W::COUNT,
+            End::Other => W::COUNT + 1,
+            End::Barrier(r) => W::COUNT + 2 + usize::from(r).min(crate::barriers::NOT_OWABLE.len() - 1),
+        }
+    }
+
+    fn name(i: usize) -> &'static str {
+        use crate::draw::Why as W;
+        match i {
+            i if i < W::COUNT => W::name_at(i),
+            i if i == W::COUNT => "draw",
+            i if i == W::COUNT + 1 => "other",
+            i => crate::barriers::NOT_OWABLE[i - W::COUNT - 2],
+        }
+    }
+}
+
+/// Windows ended by each [`End`], since the last report.
+static ENDED: [AtomicU64; ENDS] = [const { AtomicU64::new(0) }; ENDS];
+
+/// The shadow window's counts since the last report: what the windows would
+/// be if every title barrier call were taken in ([`Inner::shadow`]).
+static SHADOW: Mutex<Counts> = Mutex::new(Counts {
+    windows: 0,
+    dispatches: 0,
+    unknown: 0,
+    absorbed: 0,
+    recorded: 0,
+    levels: 0,
+    moved: 0,
+    switches_title: 0,
+    switches: 0,
+});
+
 struct Inner {
     window: Window<Node, Global>,
+    /// The same dispatches in a window that also takes in the title barrier
+    /// calls the real one may not (texture barriers and the rest of
+    /// `crate::barriers::NOT_OWABLE`), as one barrier each: what admitting
+    /// them would give at most. Counted only, never recorded.
+    shadow: Window<(), ()>,
     watch: Watch,
     real: Real,
     counts: Counts,
@@ -301,7 +361,7 @@ impl Sched {
             list: list.clone(),
             list7: list7.clone(),
             holds: AtomicBool::new(false),
-            inner: Mutex::new(Inner { window: Window::default(), watch: Watch::default(), real: Real::default(), counts: Counts::default(), why: [0; 4] }),
+            inner: Mutex::new(Inner { window: Window::default(), shadow: Window::default(), watch: Watch::default(), real: Real::default(), counts: Counts::default(), why: [0; 4] }),
         })
     }
 
@@ -311,6 +371,7 @@ impl Sched {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.watch.add(records);
         inner.window.dispatch(access, group, node);
+        inner.shadow.dispatch(access, group, ());
         self.holds.store(true, Ordering::Relaxed);
         if inner.window.len() >= MOST_HELD {
             self.record(&mut inner, Why::Full);
@@ -321,7 +382,25 @@ impl Sched {
     /// recorded now.
     pub(crate) fn barrier(&self, globals: &[Global]) -> Option<Vec<Global>> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = inner.shadow.barrier(&[()]);
         inner.window.barrier(globals)
+    }
+
+    /// The title's next command is one the window does not see (`end`): what
+    /// is held is recorded. The shadow window takes in a barrier call and
+    /// ends at anything else.
+    pub(crate) fn end(&self, end: End) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !inner.window.is_empty() {
+            ENDED[end.index()].fetch_add(1, Ordering::Relaxed);
+        }
+        self.record(&mut inner, Why::Other);
+        match end {
+            End::Barrier(_) => {
+                let _ = inner.shadow.barrier(&[()]);
+            }
+            _ => take_shadow(&mut inner),
+        }
     }
 
     /// The list is submitted: its held dispatches' records are checked.
@@ -354,6 +433,9 @@ impl Sched {
 
     fn record(&self, inner: &mut Inner, why: Why) {
         self.holds.store(false, Ordering::Relaxed);
+        if matches!(why, Why::Command | Why::Close) {
+            take_shadow(inner);
+        }
         if inner.window.is_empty() {
             return;
         }
@@ -366,6 +448,14 @@ impl Sched {
         inner.why[why as usize] += 1;
         publish(&mut inner.counts, &mut inner.why);
     }
+}
+
+fn take_shadow(inner: &mut Inner) {
+    if inner.shadow.is_empty() {
+        return;
+    }
+    let s = inner.shadow.take();
+    SHADOW.lock().unwrap_or_else(|e| e.into_inner()).add(&s.counts);
 }
 
 /// A host list's command list, through which every recording first records
@@ -451,6 +541,10 @@ fn publish(counts: &mut Counts, why: &mut [u64; 4]) {
         CHECKED_LISTS.swap(0, Ordering::Relaxed),
     ];
     tracing::info!("{}", report(&t, &w, unheld, checks, secs.as_secs_f64()));
+    let ended: Vec<(usize, u64)> =
+        ENDED.iter().enumerate().map(|(i, n)| (i, n.swap(0, Ordering::Relaxed))).filter(|e| e.1 > 0).collect();
+    let shadow = std::mem::take(&mut *SHADOW.lock().unwrap_or_else(|e| e.into_inner()));
+    tracing::info!("{}", ends_report(&ended, &shadow, secs.as_secs_f64()));
 }
 
 /// The census line: counts per second.
@@ -483,6 +577,28 @@ pub(crate) fn report(t: &Counts, why: &[u64; 4], unheld: u64, checks: [u64; 4], 
         checks[1],
         checks[2],
         checks[3],
+    )
+}
+
+/// The second census line: what ended the windows that held dispatches, by
+/// command, and the shadow window's counts.
+pub(crate) fn ends_report(ended: &[(usize, u64)], shadow: &Counts, secs: f64) -> String {
+    let per = |n: u64| n as f64 / secs.max(1e-9);
+    let mut ended = ended.to_vec();
+    ended.sort_by_key(|e| std::cmp::Reverse(e.1));
+    let ends: Vec<String> = ended.iter().map(|&(i, n)| format!("{} {:.0}", End::name(i), per(n))).collect();
+    let width = if shadow.levels == 0 { 0.0 } else { shadow.dispatches as f64 / shadow.levels as f64 };
+    format!(
+        "framec sched ends, per second over {secs:.1} s: windows that held dispatches ended at a command not seen: {}; \
+         admitting every title barrier call (shadow, counted only): {:.0} windows of {:.0} dispatches, {:.0} levels, mean \
+         width {width:.2}, barrier calls {:.0} taken in, {:.0} recorded ({:.0} saved)",
+        if ends.is_empty() { "none".to_owned() } else { ends.join(", ") },
+        per(shadow.windows),
+        per(shadow.dispatches),
+        per(shadow.levels),
+        per(shadow.absorbed),
+        per(shadow.recorded),
+        per(shadow.absorbed.saturating_sub(shadow.recorded)),
     )
 }
 

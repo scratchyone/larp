@@ -1622,9 +1622,10 @@ pub(crate) enum Owe<'a> {
     /// execute-indirect: the graph may owe it. It answers what to record
     /// now.
     Offer(&'a [Global], crate::render_graph::Order),
-    /// Another call follows: the graph answers what it owes, to record
-    /// ahead of it.
-    Settle,
+    /// Another call follows, which the graph may not owe (why:
+    /// [`not_owable`]): the graph answers what it owes, to record ahead of
+    /// it.
+    Settle(u8),
     /// That call was recorded, ordering as said; with `true`, work the
     /// graph does not see came with it (the copies of depth textures'
     /// twins, cleared textures).
@@ -1647,6 +1648,27 @@ pub(crate) fn graph_order(globals: &[Global]) -> crate::render_graph::Order {
                 && g.access[1] != ACCESS_NO_ACCESS
         }),
         all: globals.contains(&FULL),
+    }
+}
+
+/// Why a title barrier call is not offered to the render graph, for
+/// `crate::framec`'s count: on a compute list, with texture barriers (or
+/// depth twins, or cleared textures), with no global barrier, with a value
+/// not known, ordering execute-indirect.
+pub(crate) const NOT_OWABLE: [&str; 5] =
+    ["barrier on a compute list", "texture barrier", "no global barrier", "barrier of unknown values", "barrier ordering indirect"];
+
+fn not_owable(read: &Read, is_compute: bool) -> u8 {
+    if is_compute {
+        0
+    } else if !(read.textures.is_empty() && read.twins.is_empty() && read.zeroed.is_empty()) {
+        1
+    } else if read.kept.is_empty() {
+        2
+    } else if !read.kept.iter().all(|g| g.known()) {
+        3
+    } else {
+        4
     }
 }
 
@@ -1757,7 +1779,7 @@ pub(crate) fn title_groups(
                 read.twins.clear();
                 return read.orders_indirect;
             }
-            if let Some(owed) = owe(Owe::Settle) {
+            if let Some(owed) = owe(Owe::Settle(not_owable(read, is_compute))) {
                 record_owed(list, &owed);
             }
         }

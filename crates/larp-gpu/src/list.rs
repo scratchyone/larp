@@ -371,7 +371,7 @@ fn split_cut(list: &mut List, cut: crate::asyncsplit::Cut) {
 fn flush_pending(this: This, why: crate::draw::Why) {
     with_state(this, |host, state| {
         state.flush_batch(host, why);
-        state.settle_owed(host);
+        state.settle_owed(host, crate::framec::End::Batch(why));
     });
 }
 
@@ -383,7 +383,7 @@ fn flush_pending_barrier(this: This, why: crate::draw::Why) {
     with_state(this, |host, state| {
         state.flush_batch(host, why);
         state.invalidate_vrs_image();
-        state.settle_owed(host);
+        state.settle_owed(host, crate::framec::End::Batch(why));
     });
 }
 
@@ -392,7 +392,7 @@ fn flush_pending_barrier(this: This, why: crate::draw::Why) {
 #[inline]
 fn settle(this: This) {
     if crate::perf_flags::opt_pass_fusion() {
-        with_state(this, |host, state| state.settle_owed(host));
+        with_state(this, |host, state| state.settle_owed(host, crate::framec::End::Other));
     }
 }
 
@@ -476,7 +476,7 @@ pub(crate) fn with_recording<R>(
     // The title's draws held for a batch run before the layer's work.
     state.before_foreign(host, crate::draw::Why::Layer);
     // Work the render graph does not track (`LARP_OPT_PASS_FUSION`).
-    state.settle_owed(host);
+    state.settle_owed(host, crate::framec::End::Batch(crate::draw::Why::Layer));
     Some(f(host, &mut state))
 }
 
@@ -2741,7 +2741,7 @@ mod state {
         super::count_draw();
         with_state(this, |list, s| {
             if !list.is_compute() {
-                s.settle_owed(list);
+                s.settle_owed(list, crate::framec::End::Draw);
                 s.draw(list, vertices, instances, first, first_instance)
             }
         });
@@ -2770,7 +2770,7 @@ mod state {
         }
         with_state(this, |list, s| {
             if !list.is_compute() {
-                s.settle_owed(list);
+                s.settle_owed(list, crate::framec::End::Draw);
                 s.dispatch_mesh(list, x);
             }
         });
@@ -2795,7 +2795,7 @@ mod state {
         }
         with_state(this, |list, s| {
             if !list.is_compute() {
-                s.settle_owed(list);
+                s.settle_owed(list, crate::framec::End::Draw);
                 s.dispatch_mesh(list, x);
             }
         });
@@ -2813,7 +2813,7 @@ mod state {
         super::count_draw();
         with_state(this, |list, s| {
             if !list.is_compute() {
-                s.settle_owed(list);
+                s.settle_owed(list, crate::framec::End::Draw);
                 s.draw_indexed(list, indices, instances, first, base, first_instance)
             }
         });
@@ -3075,8 +3075,14 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     if count > 0 && crate::asyncsplit::on() {
         split_at(this, crate::asyncsplit::Op::Barrier(crate::barriers::split_class(count, groups)));
     }
+    // The barriers the render graph owes, or the dispatches a window holds,
+    // are settled as the call is read (`crate::barriers::title_groups`), not
+    // here: a call it can take in leaves them owed or held.
     if count > 0 {
-        flush_pending_barrier(this, crate::draw::Why::Barrier);
+        with_state(this, |host, state| {
+            state.flush_batch(host, crate::draw::Why::Barrier);
+            state.invalidate_vrs_image();
+        });
     }
     // Diagnostics: counted.
     #[cfg(feature = "diagnostics")]

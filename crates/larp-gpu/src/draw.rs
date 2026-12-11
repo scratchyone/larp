@@ -2506,7 +2506,12 @@ pub(crate) enum Why {
 }
 
 impl Why {
-    const COUNT: usize = Why::Guard as usize + 1;
+    pub(crate) const COUNT: usize = Why::Guard as usize + 1;
+
+    /// The name of the reason at index `i` (`Why as usize`).
+    pub(crate) fn name_at(i: usize) -> &'static str {
+        Self::NAMES[i]
+    }
     const NAMES: [&'static str; Why::COUNT] = [
         "pipeline",
         "root signature",
@@ -3661,7 +3666,7 @@ impl State {
             s.flush(crate::framec::Why::Close);
         }
         if crate::perf_flags::opt_pass_fusion() {
-            self.settle_owed(list);
+            self.settle_owed(list, crate::framec::End::Other);
             crate::render_graph::publish(&mut self.graph.stats);
         }
         if self.kept_list == list.id() && !self.kept_unk.is_empty() {
@@ -3672,9 +3677,9 @@ impl State {
     /// `LARP_OPT_PASS_FUSION`: a command the render graph does not track
     /// follows on `list`: the barriers it owes are recorded first, and the
     /// work since its last ordering is unknown to it from here.
-    pub(crate) fn settle_owed(&mut self, list: &HostList) {
+    pub(crate) fn settle_owed(&mut self, list: &HostList, end: crate::framec::End) {
         if let Some(s) = list.list.sched() {
-            s.flush(crate::framec::Why::Other);
+            s.end(end);
             return;
         }
         if !crate::perf_flags::opt_pass_fusion() {
@@ -3701,8 +3706,8 @@ impl State {
                     }
                     now
                 }
-                Owe::Settle => {
-                    s.flush(crate::framec::Why::Other);
+                Owe::Settle(why) => {
+                    s.end(crate::framec::End::Barrier(why));
                     None
                 }
                 Owe::Recorded(..) => None,
@@ -3710,7 +3715,7 @@ impl State {
         }
         match owe {
             Owe::Offer(globals, order) => self.graph.defer(list.id(), globals, order),
-            Owe::Settle => self.graph.settle(),
+            Owe::Settle(_) => self.graph.settle(),
             Owe::Recorded(order, unseen) => {
                 self.graph.recorded(order);
                 if unseen {
