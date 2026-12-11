@@ -54,10 +54,13 @@ pub fn registry() -> &'static [HleModule] {
 }
 
 pub(crate) fn lookup(dll: &str, name: &str) -> Option<usize> {
-    registry()
+    let (module, export) = registry()
         .iter()
         .filter(|m| m.serves(dll))
-        .flat_map(|m| m.exports.iter())
-        .find(|e| e.name == name)
-        .map(|e| e.address)
+        .flat_map(|m| m.exports.iter().map(move |e| (m, e)))
+        .find(|(_, e)| e.name == name)?;
+    if module.name == modules::benchseed::NAME {
+        modules::benchseed::note_bound(export.name);
+    }
+    Some(export.address)
 }
