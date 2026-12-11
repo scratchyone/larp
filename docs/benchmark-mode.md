@@ -63,9 +63,9 @@ frames) gives one row:
 | `bound` | `cap` when the game slept for at least 20 % of the frame; else `gpu` when the card was busy for at least 90 % of it; else `cpu`. |
 | `draws`, `pipelines_compiling` | Draws in the frame; host pipelines being built at its present. |
 
-Also in the JSON and the log line: each whole second's frame rate (its 5th
-and 25th percentiles and median, as a play log's once-a-second frame lines
-count them), and the draws a frame (median, 86th percentile, and the share
+Also in the JSON and the log line: the frame rate of each whole 5 s window
+(its 5th and 25th percentiles and median, as the play log's frame-rate lines,
+one each 5 s, count them), and the draws a frame (median, 86th percentile, and the share
 of frames over 7,500), to set a run against a play session.
 
 The summary: **average fps** is frames over time (not the mean of per-frame

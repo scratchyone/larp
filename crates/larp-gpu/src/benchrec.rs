@@ -136,12 +136,12 @@ pub struct Summary {
     pub draws: f32,
     /// Frames presented while host pipelines were being made.
     pub compiling_frames: usize,
-    /// The rate of each whole second of the run (frames that ended in it):
-    /// its 5th and 25th percentiles and median, as a play log's
-    /// once-a-second frame lines count them.
-    pub fps_1s_p5: f32,
-    pub fps_1s_p25: f32,
-    pub fps_1s_median: f32,
+    /// The rate of each whole [`WINDOW_S`] of the run (frames that ended
+    /// in it): its 5th and 25th percentiles and median, as a play log's
+    /// frame-rate lines (one each five seconds) count them.
+    pub fps_5s_p5: f32,
+    pub fps_5s_p25: f32,
+    pub fps_5s_median: f32,
     /// Draws a frame: median, 86th percentile, and the share of frames
     /// over [`HEAVY_DRAWS`] (percent).
     pub draws_median: f32,
@@ -161,21 +161,31 @@ fn at_share(sorted: &[f32], share: f32) -> f32 {
     sorted[((sorted.len() - 1) as f32 * share).round() as usize]
 }
 
-/// Each whole second's rate: frames whose present fell in it.
-pub fn per_second_fps(samples: &[Sample]) -> Vec<f32> {
+/// The windows the rate's percentiles are over: the play log's frame-rate
+/// line's, so a run and a session compare like for like.
+pub const WINDOW_S: f32 = 5.0;
+
+/// Each whole window's rate ([`WINDOW_S`]): frames whose present fell in it.
+pub fn window_fps(samples: &[Sample]) -> Vec<f32> {
+    per_window_fps(samples, WINDOW_S)
+}
+
+/// Each whole `window_s`' rate: frames whose present fell in it.
+pub fn per_window_fps(samples: &[Sample], window_s: f32) -> Vec<f32> {
+    let w = window_s * 1000.0;
     let Some(start) = samples.first().map(|s| s.at_ms - s.frame_ms) else { return Vec::new() };
     let mut counts: Vec<u32> = Vec::new();
     for s in samples {
         // A present at a second's end counts in that second.
-        let i = ((s.at_ms - start - 1e-3) / 1000.0).floor().max(0.0) as usize;
+        let i = ((s.at_ms - start - 1e-3) / w).floor().max(0.0) as usize;
         if counts.len() <= i {
             counts.resize(i + 1, 0);
         }
         counts[i] += 1;
     }
-    let whole = ((samples.last().map_or(0.0, |s| s.at_ms) - start) / 1000.0).floor() as usize;
+    let whole = ((samples.last().map_or(0.0, |s| s.at_ms) - start) / w).floor() as usize;
     counts.truncate(whole);
-    counts.into_iter().map(|c| c as f32).collect()
+    counts.into_iter().map(|c| c as f32 / window_s).collect()
 }
 
 /// A hitch is a frame this many times the median, and at least
@@ -201,7 +211,7 @@ pub fn summarize(samples: &[Sample]) -> Option<Summary> {
     let mean = |f: fn(&Sample) -> f32| samples.iter().map(f).sum::<f32>() / n as f32;
     let idle: f32 = samples.iter().map(|s| s.idle_ms.min(s.frame_ms)).sum();
     let fps = |ms: f32| 1000.0 / ms.max(0.001);
-    let mut seconds = per_second_fps(samples);
+    let mut seconds = window_fps(samples);
     seconds.sort_unstable_by(f32::total_cmp);
     let mut draws: Vec<f32> = samples.iter().map(|s| s.draws as f32).collect();
     draws.sort_unstable_by(f32::total_cmp);
@@ -224,9 +234,9 @@ pub fn summarize(samples: &[Sample]) -> Option<Summary> {
         wait_ms: mean(|s| s.wait_ms),
         draws: mean(|s| s.draws as f32),
         compiling_frames: samples.iter().filter(|s| s.compiling > 0).count(),
-        fps_1s_p5: at_share(&seconds, 0.05),
-        fps_1s_p25: at_share(&seconds, 0.25),
-        fps_1s_median: at_share(&seconds, 0.5),
+        fps_5s_p5: at_share(&seconds, 0.05),
+        fps_5s_p25: at_share(&seconds, 0.25),
+        fps_5s_median: at_share(&seconds, 0.5),
         draws_median: at_share(&draws, 0.5),
         draws_p86: at_share(&draws, 0.86),
         heavy_pct: pct(samples.iter().filter(|s| s.draws > HEAVY_DRAWS).count()),
@@ -326,7 +336,7 @@ pub fn finish() {
         let done = report(run, output, generation);
         if let Some(s) = &done.summary {
             tracing::info!(
-                "bench result: avg {:.1} fps, 1% low {:.1}, 0.1% low {:.1}, frames {}, {:.1} s, GPU-bound {:.0}%, CPU-bound {:.0}%, capped {:.0}%, card busy {:.0}%, hitches {}, per-second fps median {:.1} p25 {:.1} p5 {:.1}, draws median {:.0} p86 {:.0}, over {} draws {:.0}%, written {}",
+                "bench result: avg {:.1} fps, 1% low {:.1}, 0.1% low {:.1}, frames {}, {:.1} s, GPU-bound {:.0}%, CPU-bound {:.0}%, capped {:.0}%, card busy {:.0}%, hitches {}, 5-s window fps median {:.1} p25 {:.1} p5 {:.1}, draws median {:.0} p86 {:.0}, over {} draws {:.0}%, written {}",
                 s.avg_fps,
                 s.low1_fps,
                 s.low01_fps,
@@ -337,9 +347,9 @@ pub fn finish() {
                 s.cap_pct,
                 s.card_busy_pct,
                 s.hitches,
-                s.fps_1s_median,
-                s.fps_1s_p25,
-                s.fps_1s_p5,
+                s.fps_5s_median,
+                s.fps_5s_p25,
+                s.fps_5s_p5,
                 s.draws_median,
                 s.draws_p86,
                 HEAVY_DRAWS,
@@ -584,9 +594,9 @@ pub fn json(
                 ("cpu_wait_for_gpu_ms", num(s.wait_ms)),
                 ("draws_per_frame", num(s.draws)),
                 ("compiling_frames", s.compiling_frames.to_string()),
-                ("fps_1s_p5", num(s.fps_1s_p5)),
-                ("fps_1s_p25", num(s.fps_1s_p25)),
-                ("fps_1s_median", num(s.fps_1s_median)),
+                ("fps_5s_p5", num(s.fps_5s_p5)),
+                ("fps_5s_p25", num(s.fps_5s_p25)),
+                ("fps_5s_median", num(s.fps_5s_median)),
                 ("draws_median", num(s.draws_median)),
                 ("draws_p86", num(s.draws_p86)),
                 ("heavy_frames_pct", num(s.heavy_pct)),
@@ -1041,15 +1051,16 @@ mod tests {
                 Sample { draws: if i % 10 == 0 { 9000 } else { 5000 }, ..sample(at, ms, 0.0, 0.0) }
             })
             .collect();
-        let per = per_second_fps(&samples);
+        let per = per_window_fps(&samples, 1.0);
         assert_eq!(per.len(), 11);
         assert!(per[..10].iter().all(|&f| f == 100.0), "{per:?}");
         assert_eq!(per[10], 50.0);
+        // Five-second windows: 100, 100 (the 0.5 s of slow frames is past
+        // the last whole window).
+        assert_eq!(per_window_fps(&samples, 5.0), [100.0, 100.0]);
         let s = summarize(&samples).unwrap();
-        assert_eq!(s.fps_1s_median, 100.0);
-        // One second of eleven is slow: past the nearest-rank 5th percentile.
-        assert_eq!(s.fps_1s_p5, 100.0);
-        assert_eq!(s.fps_1s_p25, 100.0);
+        assert_eq!(s.fps_5s_median, 100.0);
+        assert_eq!(s.fps_5s_p5, 100.0);
         assert_eq!(s.draws_median, 5000.0);
         assert_eq!(s.draws_p86, 5000.0);
         assert!((s.heavy_pct - 10.0).abs() < 0.01, "{}", s.heavy_pct);
