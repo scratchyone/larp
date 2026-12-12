@@ -82,6 +82,7 @@ use std::hash::{Hash, Hasher};
 
 mod guarded_facts;
 mod mesh_pso;
+mod mesh_pressure;
 mod msps;
 
 use super::{
@@ -194,6 +195,8 @@ pub const MS_PS_REMAT: u32 = 8_388_608;
 /// are that value ([`Module::eliminate_uniform_wave_reads`] in its graphics
 /// form).
 pub const MS_PS_UNIFORM: u32 = 16_777_216;
+/// Cache-key bit reserved for LARP_MS_REG_PRESSURE; deliberately outside ALL.
+pub const MS_REG_PRESSURE: u32 = 1 << 25;
 /// The passes over the module.
 pub const MODULE: u32 = DEAD
     | FOLD

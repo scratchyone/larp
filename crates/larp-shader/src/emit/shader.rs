@@ -937,6 +937,12 @@ impl Shader {
         } else {
             self.flags &= !(flags::MIN_PRECISION | flags::NATIVE_16BIT);
         }
+        if self.mesh.is_some()
+            && self.threads == Some([128, 1, 1])
+            && super::shader_opt() & super::bitcode::opt::MS_REG_PRESSURE != 0
+        {
+            self.m.stage_mesh_values(&mut self.lds_dwords);
+        }
         if self.pixel {
             self.drop_unread_inputs();
         }
