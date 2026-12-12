@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, and this switch
 /// itself.
-const RUNTIME_ONLY: [&str; 40] = [
+const RUNTIME_ONLY: [&str; 41] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -92,6 +92,7 @@ const RUNTIME_ONLY: [&str; 40] = [
     "LARP_SCREENSHOT_EXTRAS",
     "LARP_NATIVE_SETTINGS",
     "LARP_TEST_APPLY",
+    "LARP_NV_TELEMETRY",
 ];
 /// Nor do those with these prefixes (the bench routes move the player and
 /// the clock, never a pipeline).
@@ -979,6 +980,7 @@ mod tests {
         let base = parts();
         let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
         for (key, value) in [
+            ("LARP_NV_TELEMETRY", "block"),
             ("LARP_TRACY_FINE", "1"),
             ("LARP_TRACY_WAIT", "10"),
             ("LARP_DSP_REVERB", "0"),
