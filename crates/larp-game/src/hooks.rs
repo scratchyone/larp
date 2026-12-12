@@ -1645,6 +1645,8 @@ pub struct Hooks {
     pub video_planes: Option<VideoPlanes>,
     pub heap_events: Option<HeapEvents>,
     pub rain_height_range: Option<RainHeightRange>,
+    /// The clock and weather hold globals (`crate::weather`).
+    pub clock_weather: Option<crate::weather::ClockWeather>,
     pub speech: Option<Speech>,
     pub audio_mix_unlock: Option<AudioMixUnlock>,
     pub spatial_audio_init: Option<SpatialAudioInit>,
@@ -2462,6 +2464,7 @@ const HOOKS: &[Hooks] = &[Hooks {
         draw_record_at: 0x60,
         draw_record: 92,
     }),
+    clock_weather: Some(crate::weather::CLOCK_WEATHER_1_0_2_1),
     rain_height_range: Some(RainHeightRange {
         // push rsi, rdi; sub rsp, 38h.
         prepare: Function { rva: 0x200_E050, entry: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x38], rip_relative: &[] },
