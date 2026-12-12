@@ -20,10 +20,8 @@
 
 use std::cell::{Cell, RefCell};
 
-use windows::Win32::Graphics::Direct3D12::ID3D12RootSignature;
-
 use super::{
-    Arg, BATCH_CAP, BatchEntry, DrawBatch, RootSink, Sent, Why, pack_batch_records, plan_batch,
+    Arg, BATCH_CAP, BatchEntry, DrawBatch, MeshSource, RootSink, Sent, Why, mesh_candidate, pack_batch_records, plan_batch,
 };
 use crate::host::{BatchArg, BatchKind};
 
@@ -246,13 +244,18 @@ impl RootSink for Model {
         self.put_view(compute, param, kind, value);
     }
 
-    unsafe fn action(&self, kind: BatchKind, args: &[u32; 5]) {
-        self.run(kind, &args[..kind.action_words()]);
+    unsafe fn action(&self, kind: BatchKind, args: &[u32; 5], source: Option<&MeshSource>) {
+        if let Some(MeshSource::Model(words)) = source {
+            let start = args[0] as usize / 4;
+            self.run(kind, &words[start..start + 3]);
+        } else {
+            self.run(kind, &args[..kind.action_words()]);
+        }
     }
 
     unsafe fn execute_batch(
         &self,
-        _root: Option<&ID3D12RootSignature>,
+        batch: &DrawBatch,
         kind: BatchKind,
         args: &[BatchArg],
         stride: u32,
@@ -278,6 +281,16 @@ impl RootSink for Model {
         fill(&mut again);
         if buffer != again {
             self.error("the records leave bytes of the argument memory unwritten".to_owned());
+        }
+        if let Some(MeshSource::Model(words)) = &batch.source {
+            for record in buffer.chunks_exact_mut(stride as usize) {
+                let tail = &mut record[stride as usize - 12..];
+                let offset = u32::from_le_bytes(tail[..4].try_into().unwrap()) as usize;
+                assert_eq!(offset % 4, 0);
+                for (dst, word) in tail.chunks_exact_mut(4).zip(&words[offset / 4..offset / 4 + 3]) {
+                    dst.copy_from_slice(&word.to_le_bytes());
+                }
+            }
         }
         let compute = kind.compute();
         let read = |at: usize, n: usize| -> Option<Vec<u32>> {
@@ -1055,6 +1068,122 @@ fn long_runs_go_out_in_calls_of_at_most_the_cap() {
         );
     }
     cache_holds(&sent, &m).unwrap();
+}
+
+#[test]
+fn mesh_singletons_require_opt_in_fixed_count_and_no_query() {
+    assert!(mesh_candidate(true, (10, 12, 1), false, false));
+    assert!(mesh_candidate(true, (10, 32, 1), false, false));
+    for spec in [(10, 8, 1), (10, 14, 1), (10, 12, 0), (10, 12, 2), (2, 12, 1), (0, 16, 1)] {
+        assert!(!mesh_candidate(true, spec, false, false));
+    }
+    assert!(!mesh_candidate(true, (10, 12, 1), true, false));
+    assert!(!mesh_candidate(true, (10, 12, 1), false, true));
+    assert!(!mesh_candidate(false, (10, 12, 1), false, false));
+}
+
+#[test]
+fn mesh_source_change_and_direct_mesh_split_runs() {
+    let model = Model::new([vec![], vec![]], false);
+    let mut sent = Sent::default();
+    let name = "mesh".into();
+    let mesh = BatchKind::DispatchMesh;
+    for x in [5, 5, 9] {
+        sent.begin_capture();
+        let source = MeshSource::Model(vec![x, 1, 1].into());
+        sent.commit_from(&model, mesh, 1, None, &name, [0; 5], Some(source));
+    }
+    sent.begin_capture();
+    sent.commit_staged(&model, mesh, 1, None, &name, [20, 1, 1, 0, 0]);
+    sent.flush_batch(&model, Why::Close);
+    assert!(model.errors.borrow().is_empty());
+    assert_eq!(model.calls.get(), 1);
+    assert_eq!(model.records.get(), 2);
+    assert_eq!(model.ran.borrow().iter().map(|r| r.args[0]).collect::<Vec<_>>(), [5, 5, 9, 20]);
+}
+
+#[test]
+fn mesh_gather_forces_the_next_compute_root_to_rebind_once() {
+    let mut state = super::State::default();
+    state.bind_root_if_changed(true, 7, || {});
+    state.bind_root_if_changed(false, 8, || {});
+    state.sent.update_constants(true, 0, &[1, 2]);
+    state.sent.compute_root_lost = true;
+    state.bind_root_if_changed(false, 8, || panic!("graphics root was preserved"));
+    let mut rebound = false;
+    state.bind_root_if_changed(true, 7, || rebound = true);
+    assert!(rebound);
+    assert_eq!(state.sent.update_constants(true, 0, &[1, 2]), 0..2);
+    state.bind_root_if_changed(true, 7, || panic!("already restored"));
+}
+
+#[test]
+fn scattered_mesh_records_preserve_roots_xyz_order_and_fallback() {
+    let offset = |i: u32| (i * 437 % 1000) * 32;
+    let mut words = vec![u32::MAX; 8000];
+    for i in 0..1000 {
+        let at = offset(i) as usize / 4;
+        words[at..at + 3].copy_from_slice(&[i, i % 7 + 1, 3]);
+    }
+    let words: std::sync::Arc<[u32]> = words.into();
+    let name = "scattered".into();
+    let run = |enabled, refuse, split| {
+        let model = Model::new([vec![Decl::Constants(2), Decl::Table, Decl::Constants(1)], vec![]], refuse);
+        let mut sent = Sent::default();
+        for i in 0..1000 {
+            if split && i == 100 {
+                sent.flush_batch(&model, Why::Barrier);
+                assert_eq!(model.ran.borrow().len(), 100);
+                model.gpu_work();
+            }
+            let capture = mesh_candidate(enabled, (10, 12, 1), false, false);
+            if capture {
+                sent.begin_capture();
+            }
+            let table = if split && i >= 200 { 2 } else { 1 };
+            // SAFETY: the model validates each argument against its layout.
+            unsafe {
+                sent.constants(&model, false, 2, &[i + 91]);
+                sent.set(&model, false, 1, Arg::Table, table);
+                sent.constants(&model, false, 0, &[17, i]);
+            }
+            let action = [offset(i), 0, 0, 0, 0];
+            let source = MeshSource::Model(words.clone());
+            if capture {
+                let pso = if split && i >= 300 { 2 } else { 1 };
+                sent.commit_from(&model, BatchKind::DispatchMesh, pso, None, &name, action, Some(source));
+                if i == 1 {
+                    let plan = plan_batch(&sent.batch, BatchKind::DispatchMesh).unwrap();
+                    assert_eq!(plan.stride, 24);
+                    let mut records = [0; 48];
+                    pack_batch_records(&sent.batch, &plan, BatchKind::DispatchMesh, &mut records);
+                    let expected = [17u32, 0, 91, offset(0), 0, 0, 17, 1, 92, offset(1), 0, 0];
+                    assert_eq!(records, expected.map(u32::to_le_bytes).as_flattened());
+                }
+            } else {
+                // SAFETY: the model reads one original record with roots set.
+                unsafe { model.action(BatchKind::DispatchMesh, &action, Some(&source)) };
+            }
+        }
+        sent.flush_batch(&model, Why::Close);
+        assert!(model.errors.borrow().is_empty(), "{:?}", model.errors.borrow());
+        cache_holds(&sent, &model).unwrap();
+        assert_eq!(sent.compute_root_lost, enabled && !refuse);
+        assert_eq!(model.calls.get(), if !enabled || refuse { 0 } else if split { 6 } else { 4 });
+        assert_eq!(model.ran.borrow().len(), 1000);
+        model.ran.into_inner()
+    };
+    for split in [false, true] {
+        let original = run(false, false, split);
+        for (i, r) in original.iter().enumerate() {
+            let i = i as u32;
+            assert_eq!(r.args, [i, i % 7 + 1, 3]);
+            assert_eq!(r.roots[0], Slot::Constants(vec![Some(17), Some(i)]));
+            assert_eq!(r.roots[2], Slot::Constants(vec![Some(i + 91)]));
+        }
+        assert_eq!(run(true, false, split), original);
+        assert_eq!(run(true, true, split), original);
+    }
 }
 
 #[test]

@@ -356,6 +356,61 @@ fn make_for(device: &ID3D12Device) -> windows::core::Result<Clamp> {
     make_from(device, SOURCE)
 }
 
+const GATHER_MESH: &str = r#"
+cbuffer Layout : register(b0) { uint stride; uint records; };
+StructuredBuffer<uint> sourceArgs : register(t0);
+StructuredBuffer<uint> templates : register(t1);
+RWStructuredBuffer<uint> packedArgs : register(u0);
+
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= records) return;
+    uint start = id.x * (stride / 4);
+    uint action = start + (stride / 4) - 3;
+    for (uint at = start; at < action; ++at)
+        packedArgs[at] = templates[at];
+    uint src = templates[action] / 4;
+    packedArgs[action] = sourceArgs[src];
+    packedArgs[action + 1] = sourceArgs[src + 1];
+    packedArgs[action + 2] = sourceArgs[src + 2];
+}
+"#;
+
+pub(crate) fn gather_mesh(
+    list: &HostList,
+    source: &ID3D12Resource,
+    graphics: &ID3D12PipelineState,
+    templates: u64,
+    stride: u32,
+    count: u32,
+) -> Option<(ID3D12Resource, u64)> {
+    use crate::barriers::{Wait, wait};
+    static GATHER: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
+    let pass = GATHER.get_or_init(|| {
+        make_from(&host()?.device, GATHER_MESH)
+            .inspect_err(|e| tracing::warn!(error = %e, "mesh gather unavailable; replaying singletons"))
+            .ok()
+    }).as_ref()?;
+    let (dst, at) = list.indirect_slot(u64::from(stride.checked_mul(count)?))?;
+    let l = &list.list;
+    wait(list, Wait::ClampBefore);
+    // SAFETY: Both SRVs live through submission. Each thread owns one
+    // record in a fresh scratch range. Only compute roots are disturbed.
+    unsafe {
+        l.SetComputeRootSignature(&pass.root);
+        l.SetPipelineState(&pass.pso);
+        l.SetComputeRoot32BitConstants(0, 2, [stride, count].as_ptr().cast(), 0);
+        l.SetComputeRootShaderResourceView(1, source.GetGPUVirtualAddress());
+        l.SetComputeRootShaderResourceView(2, templates);
+        l.SetComputeRootUnorderedAccessView(3, dst.GetGPUVirtualAddress() + at);
+        l.Dispatch(count.div_ceil(64), 1, 1);
+        l.SetPipelineState(graphics);
+    }
+    list.note_gpu_work();
+    wait(list, Wait::ClampAfter);
+    Some((dst, at))
+}
+
 /// The clamp compiled from `source`.
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
     let mut code: Option<ID3DBlob> = None;
@@ -842,6 +897,20 @@ mod clamp_shader_tests {
     use windows::core::{Interface, PCSTR, s};
 
     use super::{IN_PARTS, SOURCE, make_for, record_clamp_at};
+
+    #[test]
+    fn mesh_gather_compiles_as_cs_5_1() {
+        let mut code = None;
+        let source = super::GATHER_MESH;
+        // SAFETY: static source and entry/target literals, owned output.
+        unsafe {
+            D3DCompile(
+                source.as_ptr().cast(), source.len(), PCSTR::null(), None, None,
+                s!("main"), s!("cs_5_1"), 0, 0, &mut code, None,
+            ).expect("mesh gather");
+        }
+        assert!(code.is_some());
+    }
 
     #[test]
     fn clamp_shader_compiles_and_uses_group_aggregated_atomics() {
