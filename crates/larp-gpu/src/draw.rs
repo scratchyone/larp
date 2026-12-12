@@ -2472,6 +2472,43 @@ struct Had {
 /// Most draws one held batch takes before it is sent ([`DrawBatch`]).
 const BATCH_CAP: usize = 256;
 
+fn compact_mesh() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    !cfg!(feature = "diagnostics")
+        && crate::perf_flags::env_bool_default_off(&ENABLED, "LARP_MESH_INDIRECT_COMPACT", "gather indirect mesh singletons")
+        && !BATCH_TRIPPED.load(Ordering::Relaxed)
+}
+
+static MESH_GATHERED: AtomicU64 = AtomicU64::new(0);
+static MESH_GATHERS: AtomicU64 = AtomicU64::new(0);
+static MESH_REPLAYED: AtomicU64 = AtomicU64::new(0);
+
+fn mesh_candidate(enabled: bool, spec: (u32, u32, u32), counted: bool, query: bool) -> bool {
+    let (kind, stride, max) = spec;
+    enabled && kind == 10 && max == 1 && stride >= 12 && stride.is_multiple_of(4) && !counted && !query
+}
+
+#[derive(PartialEq)]
+enum MeshSource {
+    Host {
+        buffer: ID3D12Resource,
+        single: ID3D12CommandSignature,
+        graphics: ID3D12PipelineState,
+    },
+    #[cfg(test)]
+    Model(std::sync::Arc<[u32]>),
+}
+
+impl MeshSource {
+    fn host(&self) -> (&ID3D12Resource, &ID3D12CommandSignature, &ID3D12PipelineState) {
+        match self {
+            Self::Host { buffer, single, graphics } => (buffer, single, graphics),
+            #[cfg(test)]
+            Self::Model(_) => unreachable!(),
+        }
+    }
+}
+
 /// What [`State::hold_graphics`] did with a draw.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Held {
@@ -2635,7 +2672,7 @@ fn batch_guard_tripped(list_moved: bool) {
         tracing::warn!(
             list_moved,
             "draw batching: work or a barrier was recorded on a list while draws were held ahead of it (or the held \
-             draws' list changed); batching is off for the rest of the run (LARP_OPT_DRAW_BATCH)"
+             draws' list changed); batching and mesh compaction are off for the rest of the run"
         );
     }
 }
@@ -2645,6 +2682,16 @@ fn batch_guard_tripped(list_moved: bool) {
 /// one by one and why, and what ended the batches.
 pub(crate) fn batch_line(frames: f64) {
     let take = |a: &AtomicU64| a.swap(0, Ordering::Relaxed);
+    let gathered = take(&MESH_GATHERED);
+    let calls = take(&MESH_GATHERS);
+    let replay = take(&MESH_REPLAYED);
+    if gathered + replay != 0 {
+        let per = |n: u64| n as f64 / frames.max(1.0);
+        tracing::info!(
+            "mesh compaction: {:.0} eligible -> {:.0} gathered calls + {:.0} singletons per frame",
+            per(gathered + replay), per(calls), per(replay)
+        );
+    }
     let b: [u64; 13] = std::array::from_fn(|i| take(&BATCH[i]));
     let why: [u64; Why::COUNT] = std::array::from_fn(|i| take(&BATCH_WHY[i]));
     if !crate::perf_flags::opt_draw_batch() {
@@ -2714,7 +2761,7 @@ trait RootSink {
     ///
     /// # Safety
     /// An open list with everything the draw reads set.
-    unsafe fn action(&self, kind: crate::host::BatchKind, args: &[u32; 5]);
+    unsafe fn action(&self, kind: crate::host::BatchKind, args: &[u32; 5], source: Option<&MeshSource>);
     /// One `ExecuteIndirect` of `count` records of `stride` bytes under the
     /// command signature of `args` and the action `kind`; `fill` writes the
     /// records into the argument memory (exactly `stride * count` bytes).
@@ -2727,7 +2774,7 @@ trait RootSink {
     #[allow(clippy::too_many_arguments)]
     unsafe fn execute_batch(
         &self,
-        root: Option<&ID3D12RootSignature>,
+        batch: &DrawBatch,
         kind: crate::host::BatchKind,
         args: &[crate::host::BatchArg],
         stride: u32,
@@ -2785,7 +2832,13 @@ impl RootSink for HostList {
     }
 
     #[inline]
-    unsafe fn action(&self, kind: crate::host::BatchKind, a: &[u32; 5]) {
+    unsafe fn action(&self, kind: crate::host::BatchKind, a: &[u32; 5], source: Option<&MeshSource>) {
+        if let Some(source) = source {
+            let (buffer, single, _) = source.host();
+            // SAFETY: the original validated signature and list-held argument buffer.
+            unsafe { self.list.ExecuteIndirect(single, 1, buffer, u64::from(a[0]), None, 0) };
+            return;
+        }
         use crate::host::BatchKind;
         // SAFETY: the caller's.
         unsafe {
@@ -2800,7 +2853,7 @@ impl RootSink for HostList {
 
     unsafe fn execute_batch(
         &self,
-        root: Option<&ID3D12RootSignature>,
+        batch: &DrawBatch,
         kind: crate::host::BatchKind,
         args: &[crate::host::BatchArg],
         stride: u32,
@@ -2808,18 +2861,29 @@ impl RootSink for HostList {
         fill: &mut dyn FnMut(&mut [u8]),
     ) -> bool {
         let Some(host) = crate::host::host() else { return false };
-        let Some(signature) = host.batch_signature(root, kind, args, stride) else { return false };
+        let Some(signature) = host.batch_signature(batch.root.as_ref(), kind, args, stride) else { return false };
         let bytes = u64::from(stride) * u64::from(count);
-        let Some((buffer, offset, _, data)) = self.scratch_view(bytes) else { return false };
+        let Some((buffer, offset, gpu, data)) = self.scratch_view(bytes) else { return false };
         // SAFETY: `data` is `bytes` of upload memory (256-byte aligned, so the
         // offset is on 4 bytes) that the list holds until it is reset.
         fill(unsafe { std::slice::from_raw_parts_mut(data, bytes as usize) });
+        let gathered;
+        let (buffer, offset) = if let Some(source) = &batch.source {
+            let (src, _, graphics) = source.host();
+            let Some((dst, at)) = crate::indirect::gather_mesh(self, src, graphics, gpu, stride, count) else {
+                return false;
+            };
+            gathered = dst;
+            (&gathered, at)
+        } else {
+            (&*buffer, offset)
+        };
         self.keep(&signature);
         // SAFETY: the caller's; the signature lives while the list holds it,
         // the argument memory (in GENERIC_READ upload memory, which holds
         // INDIRECT_ARGUMENT) until the list is reset, and the records end
         // inside it.
-        unsafe { self.list.ExecuteIndirect(&signature, count, &*buffer, offset, None, 0) };
+        unsafe { self.list.ExecuteIndirect(&signature, count, buffer, offset, None, 0) };
         true
     }
 
@@ -2874,6 +2938,8 @@ struct BatchEntry {
 /// (`LARP_OPT_DRAW_BATCH`).
 #[derive(Default)]
 struct DrawBatch {
+    /// When present, args[0] is the source byte offset, not a CPU group count.
+    source: Option<MeshSource>,
     list_id: u64,
     kind: Option<crate::host::BatchKind>,
     compute: bool,
@@ -2891,6 +2957,7 @@ struct DrawBatch {
 
 impl DrawBatch {
     fn clear(&mut self) {
+        self.source = None;
         self.list_id = 0;
         self.kind = None;
         self.pso = 0;
@@ -2945,6 +3012,7 @@ fn minimal_const_diff(old: &[u32], new: &[u32]) -> Option<(usize, usize)> {
 /// until something the held draws do not share comes ([`Why`]).
 #[derive(Default)]
 struct Sent {
+    compute_root_lost: bool,
     had: [Vec<Had>; 2],
     capturing: bool,
     staged: StagedDraw,
@@ -3014,6 +3082,20 @@ impl Sent {
         name: &std::sync::Arc<str>,
         args: [u32; 5],
     ) {
+        self.commit_from(list, kind, pso, root, name, args, None);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn commit_from<L: RootSink + ?Sized>(
+        &mut self,
+        list: &L,
+        kind: crate::host::BatchKind,
+        pso: usize,
+        root: Option<&ID3D12RootSignature>,
+        name: &std::sync::Arc<str>,
+        args: [u32; 5],
+        source: Option<MeshSource>,
+    ) {
         self.capturing = false;
         let compute = kind.compute();
         if !self.batch.is_empty() {
@@ -3021,7 +3103,7 @@ impl Sent {
             let why = if list_moved || self.batch.seq != list.inline_seq() {
                 batch_guard_tripped(list_moved);
                 Some(Why::Guard)
-            } else if self.batch.kind != Some(kind) || self.batch.compute != compute {
+            } else if self.batch.kind != Some(kind) || self.batch.compute != compute || self.batch.source != source {
                 Some(Why::Kind)
             } else if self.batch.pso != pso {
                 Some(Why::Pipeline)
@@ -3033,6 +3115,7 @@ impl Sent {
             }
         }
         if self.batch.is_empty() {
+            self.batch.source = source;
             self.batch.list_id = list.sink_id();
             self.batch.kind = Some(kind);
             self.batch.compute = compute;
@@ -3210,11 +3293,16 @@ impl Sent {
         // binds that held its draws found them set, and anything that
         // changes them sends the batch first), and its invariant arguments
         // just above.
-        let sent = unsafe { list.execute_batch(batch.root.as_ref(), kind, &plan.args, plan.stride, n as u32, &mut fill) };
+        let sent = unsafe { list.execute_batch(batch, kind, &plan.args, plan.stride, n as u32, &mut fill) };
         if !sent {
             batch_add(B_NO_SIGNATURE, n as u64);
             self.send_direct(list, batch, kind);
             return;
+        }
+        if batch.source.is_some() {
+            self.compute_root_lost = true;
+            MESH_GATHERED.fetch_add(n as u64, Ordering::Relaxed);
+            MESH_GATHERS.fetch_add(1, Ordering::Relaxed);
         }
         list.gpu_work();
         // D3D12 "State leakage": after the call every root constant the
@@ -3228,6 +3316,9 @@ impl Sent {
     /// The held draws one by one, each with its staged arguments, as an
     /// unbatched bind and draw would have recorded them.
     fn send_direct<L: RootSink + ?Sized>(&mut self, list: &L, batch: &DrawBatch, kind: crate::host::BatchKind) {
+        if batch.source.is_some() {
+            MESH_REPLAYED.fetch_add(batch.draws.len() as u64, Ordering::Relaxed);
+        }
         let compute = batch.compute;
         for draw in &batch.draws {
             list.breadcrumb(&|| format!("{} {}", kind_name(kind), batch.name.as_deref().unwrap_or("")));
@@ -3240,7 +3331,7 @@ impl Sent {
                 unsafe { self.set(list, compute, param, arg, value) };
             }
             // SAFETY: everything the draw reads is set.
-            unsafe { list.action(kind, &draw.args) };
+            unsafe { list.action(kind, &draw.args, batch.source.as_ref()) };
         }
         list.gpu_work();
     }
@@ -3635,6 +3726,9 @@ fn set(roots: &mut Vec<Root>, slot: u32, root: Root) {
 
 impl State {
     fn bind_root_if_changed(&mut self, compute: bool, root: usize, set: impl FnOnce()) {
+        if compute && std::mem::take(&mut self.sent.compute_root_lost) {
+            self.host_roots[1] = 0;
+        }
         if self.host_roots[usize::from(compute)] != root {
             set();
             self.host_roots[usize::from(compute)] = root;
@@ -9397,7 +9491,11 @@ impl State {
         if kind != DISPATCH && self.masked_out() {
             return Prepare::MaskedOut;
         }
-        self.flush_batch(list, Why::Indirect);
+        let enabled = kind == MESH && compact_mesh();
+        let compact = mesh_candidate(enabled, (kind, stride, max), count.is_some(), enabled && list.queries().open());
+        if !compact || self.sent.batch.source.is_none() {
+            self.flush_batch(list, Why::Indirect);
+        }
         #[cfg(feature = "diagnostics")]
         let why = |what: &str| crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
         #[cfg(not(feature = "diagnostics"))]
@@ -9554,6 +9652,33 @@ impl State {
             // scratch buffer, or in the host copy itself.
             (bounded, at)
         };
+        if compact && at.is_multiple_of(4) && at <= u64::from(u32::MAX) - 11 {
+            // SAFETY: a live host copy resolved for this singleton above.
+            let desc = unsafe { bounded.GetDesc() };
+            if !desc.Flags.contains(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) && at + 12 <= desc.Width {
+                let p = self.quad_pipeline(&p).unwrap_or(p);
+                self.sent.begin_capture();
+                if !self.bind(list, &p, false) || !self.input_buffers(list, p.slots, false) {
+                    self.sent.abort_capture();
+                    return Prepare::Dropped;
+                }
+                self.targets_used(list);
+                self.sent.commit_from(
+                    list,
+                    crate::host::BatchKind::DispatchMesh,
+                    p.pso.as_raw() as usize,
+                    Some(&p.root),
+                    &p.name,
+                    [at as u32, 0, 0, 0, 0],
+                    Some(MeshSource::Host { buffer: bounded, single: signature, graphics: p.pso.clone() }),
+                );
+                DRAWN.fetch_add(1, Ordering::Relaxed);
+                return Prepare::Ready;
+            }
+        }
+        if compact {
+            self.flush_batch(list, Why::Indirect);
+        }
         let prepared = match kind {
             DRAW | INDEXED => self.prepare(list, kind == INDEXED),
             MESH => self.prepare_for(list, false, true),
