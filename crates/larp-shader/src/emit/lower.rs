@@ -20519,7 +20519,8 @@ mod int_image_load_tests {
         let mul = vop2(0x08, 6, 2, V + 6); // v6 = v6 * v2
         let ceil = vop1(0x22, 0, V + 6); // v0 = ceil(v6)
         let mov = vop1(0x01, 0, V + 6); // v0 = v6
-        let ceiled = binops(&emit_image_load_cs(&[rcp(0x2A), mul, ceil]));
+        let corrected = emit_image_load_cs(&[rcp(0x2A), mul, ceil]);
+        let ceiled = binops(&corrected);
         let plain = binops(&emit_image_load_cs(&[rcp(0x2A), mul, mov]));
         let far = binops(&emit_image_load_cs(&[rcp(0x2A), mul, mul, ceil]));
         let iflag = binops(&emit_image_load_cs(&[rcp(0x2B), mul, ceil]));
@@ -20533,7 +20534,9 @@ mod int_image_load_tests {
         let selected = binops(&emit_image_load_cs(&[cmp, rcp(0x2A), sel, mul, sel, ceil]));
         let sel_plain = binops(&emit_image_load_cs(&[cmp, rcp(0x2A), sel, mul, sel, mov]));
         // The correction's own binary operations: the estimate and the check.
-        const CORRECTION: usize = 21;
+        assert_eq!(intrinsic_args::<3>(&corrected, "dx.op.tertiary.i32"), [[52, 8, 23]]);
+        assert_eq!(intrinsic_args::<1>(&corrected, "dx.op.unary.f32"), [[6], [26], [28]]);
+        const CORRECTION: usize = 18;
         assert_eq!(ceiled - plain, CORRECTION, "ceil(x * rcp(y)): {ceiled} vs {plain} binops");
         assert_eq!(selected - sel_plain, CORRECTION, "rcp, select, mul, select, ceil");
         assert!(far <= plain + 2, "two multiplies before the ceil: {far} vs {plain}");
@@ -20758,6 +20761,46 @@ mod int_image_load_tests {
         n
     }
 
+    fn intrinsic_args<const N: usize>(dxil: &[u8], name: &str) -> Vec<[u32; N]> {
+        let mut void = None;
+        let mut returns_void = Vec::new();
+        let mut values = Vec::new();
+        let mut callee = None;
+        let mut calls = Vec::new();
+        dxil_records(dxil, |blk, code, ops| match (blk, code) {
+            (Some(17), 1 | 19) => {}
+            (Some(17), _) => {
+                if code == 2 {
+                    void = Some(returns_void.len() as u64);
+                }
+                returns_void.push(code == 21 && Some(ops[1]) == void);
+            }
+            (Some(8), 7 | 8) | (Some(11), 3 | 6 | 7) => values.push(None),
+            (Some(11), 4) => {
+                let v = (ops[0] >> 1) as u32;
+                values.push(Some(if ops[0] & 1 == 0 { v } else { v.wrapping_neg() }));
+            }
+            (Some(14), 1) if ops[1..].iter().copied().eq(name.bytes().map(u64::from)) => {
+                callee = Some(ops[0]);
+            }
+            (Some(12), 1 | 10 | 11 | 44) => {}
+            (Some(12), 34) => {
+                let current = values.len();
+                if Some((current as u64) - ops[3]) == callee {
+                    calls.push(std::array::from_fn(|i| {
+                        values[current - ops[4 + i] as usize].expect("constant intrinsic argument")
+                    }));
+                }
+                if !returns_void[ops[2] as usize] {
+                    values.push(None);
+                }
+            }
+            (Some(12), _) => values.push(None),
+            _ => {}
+        });
+        calls
+    }
+
     /// The `ret void` terminators of the emitted function (FUNCTION_BLOCK `INST_RET` records).
     pub(super) fn dxil_rets(dxil: &[u8]) -> usize {
         let mut n = 0;
@@ -20780,8 +20823,8 @@ mod int_image_load_tests {
         // moved up 16 bits, and no mask that keeps the old high half.
         assert!(!kh.contains(&0xFFFF_0000), "high: {kh:x?}");
         assert!(kh.contains(&0xFFFF) && kh.contains(&16), "high: {kh:x?}");
-        let shl = |d: &[u8]| dxil_binops(d, 7);
-        assert_eq!(shl(&high), shl(&low) + 1, "`shl`s: high {}, low {}", shl(&high), shl(&low));
+        assert!(intrinsic_args::<3>(&low, "dx.op.quaternary.i32").is_empty());
+        assert_eq!(intrinsic_args::<3>(&high, "dx.op.quaternary.i32"), [[53, 16, 16]]);
     }
 
     #[test]
@@ -20790,15 +20833,17 @@ mod int_image_load_tests {
         // `dx.op.unary.f32` saturate call); omod scales it first (one `fmul` more).
         let plain = emit_interp_f16_ps(0, false, 0);
         let clamped = emit_interp_f16_ps(0, true, 0);
-        assert!(!dxil_names(&plain).iter().any(|n| n == "dx.op.unary.f32"));
-        assert!(dxil_names(&clamped).iter().any(|n| n == "dx.op.unary.f32"));
+        assert_eq!(intrinsic_args::<1>(&plain, "dx.op.unary.f32"), [[6]]);
+        assert_eq!(intrinsic_args::<1>(&clamped, "dx.op.unary.f32"), [[7], [6]]);
         assert_eq!(dxil_calls(&clamped), dxil_calls(&plain) + 1);
         // FMul is LLVM binop 2 on floats (the same code as `mul`).
         let doubled = emit_interp_f16_ps(0, false, 1);
         assert_eq!(dxil_binops(&doubled, 2), dxil_binops(&plain, 2) + 1);
         // Clamp and the high half together.
         let both = emit_interp_f16_ps(8, true, 0);
-        assert_eq!(dxil_calls(&both), dxil_calls(&plain) + 1);
+        assert_eq!(intrinsic_args::<1>(&both, "dx.op.unary.f32"), [[7], [6]]);
+        assert_eq!(intrinsic_args::<3>(&both, "dx.op.quaternary.i32"), [[53, 16, 16]]);
+        assert_eq!(dxil_calls(&both), dxil_calls(&plain) + 2);
         assert!(!dxil_int_constants(&both).contains(&0xFFFF_0000));
     }
 

@@ -86,6 +86,9 @@ fn f16_round_exact(x: f64) -> u16 {
     }
     let sign = if x.is_sign_negative() { 0x8000u16 } else { 0 };
     let a = x.abs();
+    if a.is_infinite() {
+        return sign | 0x7C00;
+    }
     if a == 0.0 {
         return sign;
     }
@@ -377,6 +380,40 @@ fn native_i16_ops_and_opt_folds_match_i32_emulation() {
             run(&nat, seed, 200).effects,
             "i16 native vs emulated mismatch on seed {seed}"
         );
+    }
+}
+
+#[test]
+fn native_umin_survives_elision_of_redundant_wide_clamp() {
+    let mut m = Module::default();
+    let (void, i16t, i32t) = (m.void(), m.int(16), m.int(32));
+    let main = m.func_ty(void, vec![]);
+    m.function("main", main, None, true);
+    let tid_ty = m.func_ty(i32t, vec![i32t, i32t]);
+    let tid = m.function("dx.op.threadId.i32", tid_ty, Some(Attr::ReadNone), false);
+    let narrow_ty = m.func_ty(i16t, vec![i32t, i16t, i16t]);
+    let narrow = m.function("dx.op.binary.i16", narrow_ty, Some(Attr::ReadNone), false);
+    let wide_ty = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+    let wide = m.function("dx.op.binary.i32", wide_ty, Some(Attr::ReadNone), false);
+    let store_ty = m.func_ty(void, vec![i32t; 5]);
+    let store = m.function("dx.op.rawBufferStore.i32", store_ty, Some(Attr::NoUnwind), false);
+    let b = m.new_block();
+    let (zero, op, id, bound, guard) = (m.i32(0), m.i32(40), m.i32(93), m.i16(127), m.i32(0x7fff_ffc0));
+    let x = m.call(b, tid, vec![id, zero]);
+    let low = m.cast(b, Cast::Trunc, x, i16t);
+    let limited = m.call(b, narrow, vec![op, low, bound]);
+    let extended = m.cast(b, Cast::ZExt, limited, i32t);
+    let clamped = m.call(b, wide, vec![op, extended, guard]);
+    m.call(b, store, vec![zero, zero, zero, zero, clamped]);
+    m.terminate(b, Term::Ret);
+
+    let expected: Vec<_> = (0..128).map(|seed| run(&m, seed, 100).effects).collect();
+    m.optimise(super::opt::ALL);
+    assert!(m.usage().native_16bit);
+    assert!(m.funcs.iter().any(|f| f.name == "dx.op.binary.i16"));
+    assert!(!m.funcs.iter().any(|f| f.name == "dx.op.binary.i32"));
+    for (seed, effects) in expected.into_iter().enumerate() {
+        assert_eq!(run(&m, seed as u64, 100).effects, effects, "seed {seed}");
     }
 }
 
